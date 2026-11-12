@@ -1,0 +1,75 @@
+//! Compiles the HLSL shaders to bytecode at build time with d3dcompiler_47.dll (part of Windows), so the
+//! library loads ready-made bytecode and never compiles at run time. No SDK needed.
+
+use std::ffi::c_void;
+use std::path::PathBuf;
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn LoadLibraryW(name: *const u16) -> *mut c_void;
+    fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
+}
+
+type D3DCompile = unsafe extern "system" fn(
+    src: *const c_void,
+    len: usize,
+    name: *const u8,
+    defines: *const c_void,
+    include: *const c_void,
+    entry: *const u8,
+    target: *const u8,
+    flags1: u32,
+    flags2: u32,
+    code: *mut *mut c_void,
+    errors: *mut *mut c_void,
+) -> i32;
+
+const OPTIMIZATION_LEVEL3: u32 = 1 << 15;
+
+/// ID3DBlob: GetBufferPointer (3), GetBufferSize (4), Release (2).
+unsafe fn blob(p: *mut c_void) -> Vec<u8> {
+    let vtbl = *(p as *const *const usize);
+    let ptr: unsafe extern "system" fn(*mut c_void) -> *const u8 = std::mem::transmute(*vtbl.add(3));
+    let size: unsafe extern "system" fn(*mut c_void) -> usize = std::mem::transmute(*vtbl.add(4));
+    let release: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(*vtbl.add(2));
+    let out = std::slice::from_raw_parts(ptr(p), size(p)).to_vec();
+    release(p);
+    out
+}
+
+fn main() {
+    let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+    let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    let src_path = manifest.join("shaders").join("nv12.hlsl");
+    println!("cargo:rerun-if-changed={}", src_path.display());
+    let src = std::fs::read(&src_path).expect("shaders/nv12.hlsl");
+    let name: Vec<u16> = "d3dcompiler_47.dll\0".encode_utf16().collect();
+    // SAFETY: a system DLL loaded by name; D3DCompile is called with valid buffers and its blobs released
+    unsafe {
+        let module = LoadLibraryW(name.as_ptr());
+        assert!(!module.is_null(), "d3dcompiler_47.dll not found (it ships with Windows 10 and 11)");
+        let f = GetProcAddress(module, b"D3DCompile\0".as_ptr());
+        assert!(!f.is_null(), "D3DCompile not found in d3dcompiler_47.dll");
+        let compile: D3DCompile = std::mem::transmute(f);
+        for (entry, target, file) in [("vs_main\0", "vs_4_0\0", "nv12_vs.cso"), ("ps_main\0", "ps_4_0\0", "nv12_ps.cso")]
+        {
+            let (mut code, mut errors) = (std::ptr::null_mut(), std::ptr::null_mut());
+            let hr = compile(
+                src.as_ptr().cast(),
+                src.len(),
+                b"nv12.hlsl\0".as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                entry.as_ptr(),
+                target.as_ptr(),
+                OPTIMIZATION_LEVEL3,
+                0,
+                &mut code,
+                &mut errors,
+            );
+            let message = if errors.is_null() { String::new() } else { String::from_utf8_lossy(&blob(errors)).into_owned() };
+            assert!(hr >= 0 && !code.is_null(), "{entry} failed to compile ({hr:#x}): {message}");
+            std::fs::write(out.join(file), blob(code)).unwrap();
+        }
+    }
+}

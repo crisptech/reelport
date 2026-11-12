@@ -1,0 +1,11 @@
+[package]
+name = "reelport"
+description = "Plays sound and video without FFmpeg (today: the start-up spike, a window that shows a first frame early)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
