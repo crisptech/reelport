@@ -1,63 +1,154 @@
-//! reelport: plays sound and video without FFmpeg. Today it holds the M1 start-up spike: a window that
-//! shows a video's first frame on its own threads, before the host (a Python app, say) has finished starting.
+//! reelport: plays sound and video without FFmpeg. Today: H.264 in MP4, decoded on the graphics card
+//! (Direct3D 11 video), the pictures staying on the card from the decoder to the screen, shown on the
+//! vertical blank against the sound device's clock. Sound itself is not decoded yet (the clock runs on a
+//! stream of silence).
 //!
 //! C interface (also usable from Rust and from Python's ctypes):
 //!
 //! ```c
-//! void*    rp_quickstart(const wchar_t* video, const wchar_t* raw_or_null, uint32_t flags);
+//! void*    rp_quickstart(const wchar_t* video, const wchar_t* reserved, uint32_t flags); // opens and plays
 //! intptr_t rp_window(void* h);                  // the HWND (waits up to 5 s for it; 0 if there is none)
 //! int      rp_is_open(void* h);                 // 1 until the window is closed
 //! int      rp_wait(void* h, uint32_t ms);       // waits for the window to close: 1 closed, 0 still open
+//! void     rp_play(void* h);
+//! void     rp_pause(void* h);
+//! int      rp_seek(void* h, double seconds);    // keyframe at or before at once, then the exact frame
+//! double   rp_position(void* h);                // seconds, from the playback clock
+//! size_t   rp_stats(void* h, char* buf, size_t cap); // JSON: frames shown/late/dropped, decoder, seek times
 //! void     rp_mark(void* h, const char* name);  // adds a moment to the trace (UTF-8)
 //! size_t   rp_trace(void* h, char* buf, size_t cap); // the trace as text; returns its full length
 //! void     rp_close(void* h);                   // closes the window, ends the threads, frees h
+//! int      rp_decode_frames(const wchar_t* video, double start, uint32_t count, uint32_t flags,
+//!                           rp_frame_cb cb, void* ctx);  // test aid: decoded frames back as NV12
+//! size_t   rp_last_error(char* buf, size_t cap);
 //! ```
 //!
 //! `rp_quickstart` returns at once. A render thread loads Direct3D 11 and creates the device while a window
-//! thread creates and shows the window and runs its message loop, and a loader thread reads the frame. The
-//! render thread then makes a flip-model swap chain, draws the frame and presents it. The window answers
-//! moves, resizes, Space and Esc (Esc closes it) whatever the calling thread is doing.
+//! thread creates and shows the window, a loader thread opens the file and reads its first sample and a sound
+//! thread opens the sound device. The render thread then makes the decoder, decodes the first keyframe,
+//! makes a flip-model swap chain and presents it, and plays on. The window answers moves, resizes, Space
+//! (pause) and Esc (close) whatever the calling thread is doing.
 //!
-//! The spike's frame comes from `<video stem>.first.nv12` next to the video (see frame.rs), not from decoding.
 //! With the environment variable REELPORT_TRACE set to a file path, the trace is written there once the first
 //! frame is up and again on every later moment.
 
-mod frame;
+pub mod clock;
+pub mod dxva;
+pub mod h264;
+pub mod mp4;
+#[cfg(test)]
+mod mutate;
+pub mod player;
 mod render;
 mod sys;
 mod trace;
 
-use std::ffi::{c_char, CStr};
+use std::ffi::{c_char, c_void, CStr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Once};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use sys::*;
 
-/// Options for rp_quickstart's `flags`: experiments and controls of the spike, 0 for the default path.
+/// Options for rp_quickstart's `flags`: 0 for the default path. Most are start-up experiments kept from M1.
 pub mod flags {
-    /// Control: present a black frame instead of the picture.
+    /// Control: present black frames instead of the pictures (decoding and timing go on as usual).
     pub const BLACK: u32 = 1;
     /// Create the device only after the window is shown (no overlap).
     pub const SEQUENTIAL: u32 = 2;
     /// Show the window only after the first present (no black window first).
     pub const SHOW_AFTER_PRESENT: u32 = 4;
-    /// Device without D3D11_CREATE_DEVICE_VIDEO_SUPPORT (hardware decoding needs it).
+    /// Device without D3D11_CREATE_DEVICE_VIDEO_SUPPORT (then hardware decoding fails: a control).
     pub const NO_VIDEO_SUPPORT: u32 = 8;
-    /// SINGLETHREADED | PREVENT_INTERNAL_THREADING_OPTIMIZATIONS.
-    pub const NO_DRIVER_THREADS: u32 = 16;
+    /// Let the driver use its own worker threads (no SINGLETHREADED | PREVENT_INTERNAL_THREADING_OPTIMIZATIONS,
+    /// which are the default since M2: with them off, presents spin-wait for the driver's thread).
+    pub const DRIVER_THREADS: u32 = 16;
     /// Ask for feature level 11_0 only (default: 11_1, 11_0).
     pub const LEVEL_11_0: u32 = 32;
     /// Pick the adapter through a DXGI factory first instead of passing none.
     pub const EXPLICIT_ADAPTER: u32 = 64;
-    /// The WARP software rasteriser instead of the GPU (no GPU driver load; no hardware decoding, so it is
-    /// created without VIDEO_SUPPORT).
+    /// The WARP software rasteriser (no hardware decoding there, so playback fails: M1 experiment only).
     pub const WARP: u32 = 128;
     /// WS_EX_NOREDIRECTIONBITMAP: no GDI surface for the window, only the swap chain.
     pub const NO_REDIRECTION: u32 = 256;
     /// Create the window only once the device is ready (device first, no overlap).
     pub const WINDOW_AFTER_DEVICE: u32 = 512;
+    /// Decode and draw on the Intel graphics adapter (the first adapter with vendor id 0x8086).
+    pub const INTEGRATED_GPU: u32 = 1024;
+}
+
+pub enum Command {
+    Pause,
+    Play,
+    Toggle,
+    Seek(f64, Instant),
+}
+
+/// Playback numbers for rp_stats.
+#[derive(Default)]
+pub struct Stats {
+    pub shown: u64,
+    pub late: u64,
+    pub dropped: u64,
+    pub decoded: u64,
+    pub skipped: u64,
+    pub order_errors: u64,
+    pub position: f64,
+    pub shown_pts: f64,
+    pub duration: f64,
+    pub paused: bool,
+    pub ended: bool,
+    pub seeks: u64,
+    pub seek_first_ms: f64,
+    pub seek_exact_ms: f64,
+    pub seek_landed: f64,
+    pub decoder: String,
+    pub clock: &'static str,
+    pub size: (u32, u32),
+}
+
+fn json_str(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+impl Stats {
+    pub fn json(&self) -> String {
+        format!(
+            "{{\"shown\":{},\"late\":{},\"dropped\":{},\"decoded\":{},\"skipped\":{},\"order_errors\":{},\"position\":{:.4},\"shown_pts\":{:.4},\
+             \"duration\":{:.4},\"paused\":{},\"ended\":{},\"seeks\":{},\"seek_first_ms\":{:.2},\"seek_exact_ms\":{:.2},\
+             \"seek_landed\":{:.4},\"width\":{},\"height\":{},\"decoder\":{},\"clock\":{}}}",
+            self.shown,
+            self.late,
+            self.dropped,
+            self.decoded,
+            self.skipped,
+            self.order_errors,
+            self.position,
+            self.shown_pts,
+            self.duration,
+            self.paused,
+            self.ended,
+            self.seeks,
+            self.seek_first_ms,
+            self.seek_exact_ms,
+            self.seek_landed,
+            self.size.0,
+            self.size.1,
+            json_str(&self.decoder),
+            json_str(self.clock),
+        )
+    }
 }
 
 pub struct Shared {
@@ -69,6 +160,9 @@ pub struct Shared {
     hwnd: AtomicIsize,
     state: Mutex<State>,
     wake: Condvar,
+    /// Set on every state change (a command, a resize, closing): wakes the render thread's waits.
+    kick: Event,
+    pub stats: Mutex<Stats>,
 }
 
 #[derive(Default)]
@@ -77,7 +171,10 @@ struct State {
     window_done: bool,
     shown: bool,
     device_ready: bool,
-    frame: Option<Result<frame::Frame, String>>,
+    source: Option<Result<player::Source, String>>,
+    /// Some(None): there is no sound device (the clock uses the performance counter).
+    sound: Option<Option<Arc<clock::Sound>>>,
+    commands: Vec<Command>,
     resize: Option<(u32, u32)>,
     closing: bool,
 }
@@ -104,6 +201,7 @@ impl Shared {
             f(&mut s);
         }
         self.wake.notify_all();
+        self.kick.set();
     }
 
     /// Waits until `ready` holds or the window is closing; returns the state lock.
@@ -113,6 +211,17 @@ impl Shared {
             s = self.wake.wait(s).unwrap_or_else(|e| e.into_inner());
         }
         s
+    }
+
+    /// Waits up to `d` for the window to close; true once it is closing.
+    fn wait_closing(&self, d: Duration) -> bool {
+        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (s, _) = self.wake.wait_timeout_while(s, d, |s| !s.closing).unwrap_or_else(|e| e.into_inner());
+        s.closing
+    }
+
+    fn command(&self, c: Command) {
+        self.update(|s| s.commands.push(c));
     }
 }
 
@@ -145,6 +254,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: usize, l: isize) -> i
         }
         WM_KEYDOWN if w == VK_SPACE => {
             shared.mark("space");
+            shared.command(Command::Toggle);
             0
         }
         render::MSG_SHOW => {
@@ -221,20 +331,8 @@ fn window_thread(shared: Arc<Shared>, title: String) {
         let style = WS_OVERLAPPEDWINDOW;
         let ex = WS_EX_APPWINDOW | if f & flags::NO_REDIRECTION != 0 { WS_EX_NOREDIRECTIONBITMAP } else { 0 };
         let (x, y, w, h) = placement(style, ex);
-        let hwnd = CreateWindowExW(
-            ex,
-            class.as_ptr(),
-            wide(&title).as_ptr(),
-            style,
-            x,
-            y,
-            w,
-            h,
-            0,
-            0,
-            instance,
-            std::ptr::null_mut(),
-        );
+        let hwnd =
+            CreateWindowExW(ex, class.as_ptr(), wide(&title).as_ptr(), style, x, y, w, h, 0, 0, instance, std::ptr::null_mut());
         if hwnd == 0 {
             shared.mark("window failed");
             shared.open.store(false, Ordering::Release);
@@ -269,68 +367,20 @@ fn window_thread(shared: Arc<Shared>, title: String) {
     }
 }
 
-// ---- render thread -----------------------------------------------------------------------------------------------
+// ---- render and loader threads -----------------------------------------------------------------------------------
 fn render_thread(shared: Arc<Shared>) {
-    if let Err(e) = render(&shared) {
+    if let Err(e) = player::run(&shared) {
         shared.mark(&format!("render failed: {e}"));
         shared.write_trace();
     }
 }
 
-fn render(shared: &Shared) -> Result<(), String> {
-    let f = shared.flags;
-    if f & flags::SEQUENTIAL != 0 {
-        drop(shared.wait_for(|s| s.shown));
+fn loader_thread(shared: Arc<Shared>, video: PathBuf) {
+    let got = player::open(&video, &|m| shared.mark(m));
+    if let Err(e) = &got {
+        shared.mark(&format!("open failed: {e}"));
     }
-    shared.mark("device start");
-    let dev = render::create_device(shared);
-    shared.update(|s| s.device_ready = true);
-    let mut r = render::Renderer::new(dev?)?;
-    shared.mark("device ready");
-    let black = f & flags::BLACK != 0;
-    let (hwnd, frame) = {
-        let mut s = shared.wait_for(|s| s.window_done && (black || s.frame.is_some()));
-        if s.closing {
-            return Ok(());
-        }
-        (s.hwnd, s.frame.take())
-    };
-    if let Some(frame) = frame {
-        r.upload(&frame?)?;
-        shared.mark("frame uploaded");
-    }
-    let (w, h) = render::client_size(hwnd);
-    r.attach(hwnd, w, h)?;
-    shared.mark("swap chain ready");
-    r.draw(black, 0)?;
-    shared.trace.mark("first present returned");
-    shared.presented.store(true, Ordering::Release);
-    shared.write_trace();
-    if f & flags::SHOW_AFTER_PRESENT != 0 {
-        // SAFETY: posting to a window this library made; a closed window just drops the message
-        unsafe { PostMessageW(hwnd, render::MSG_SHOW, 0, 0) };
-    }
-    loop {
-        let size = {
-            let mut s = shared.wait_for(|s| s.resize.is_some());
-            if s.closing {
-                return Ok(());
-            }
-            s.resize.take()
-        };
-        if let Some((w, h)) = size {
-            if w > 0 && h > 0 && r.resize(w, h)? {
-                r.draw(black, 1)?;
-                shared.mark(&format!("redrawn {w}x{h}"));
-            }
-        }
-    }
-}
-
-fn loader_thread(shared: Arc<Shared>, raw: PathBuf) {
-    let got = frame::load(&raw);
-    shared.mark(if got.is_ok() { "frame read" } else { "frame read failed" });
-    shared.update(|s| s.frame = Some(got));
+    shared.update(|s| s.source = Some(got));
 }
 
 // ---- C interface -------------------------------------------------------------------------------------------------
@@ -345,17 +395,26 @@ unsafe fn wstr(p: *const u16) -> Option<String> {
     Some(String::from_utf16_lossy(std::slice::from_raw_parts(p, n)))
 }
 
-/// Starts the window, device and first frame on the library's own threads and returns at once.
+unsafe fn copy_out(text: &str, buf: *mut u8, cap: usize) -> usize {
+    if !buf.is_null() && cap > 0 {
+        let n = text.len().min(cap - 1);
+        std::ptr::copy_nonoverlapping(text.as_ptr(), buf, n);
+        *buf.add(n) = 0;
+    }
+    text.len()
+}
+
+/// Opens the video and starts playing it on the library's own threads; returns at once.
 ///
 /// # Safety
-/// `video` is a NUL-terminated UTF-16 path; `raw` is one or null (then `<video stem>.first.nv12`).
+/// `video` is a NUL-terminated UTF-16 path; `reserved` is ignored (M1's raw frame path; pass null).
 #[no_mangle]
-pub unsafe extern "C" fn rp_quickstart(video: *const u16, raw: *const u16, flags: u32) -> *mut Handle {
+pub unsafe extern "C" fn rp_quickstart(video: *const u16, reserved: *const u16, flags: u32) -> *mut Handle {
     let entered = trace::now();
     let zero = trace::process_created();
+    let _ = reserved;
     let Some(video) = wstr(video) else { return std::ptr::null_mut() };
     let video = PathBuf::from(video);
-    let raw = wstr(raw).map(PathBuf::from).unwrap_or_else(|| frame::raw_path_for(&video));
     let shared = Arc::new(Shared {
         trace: trace::Trace::new(zero),
         flags,
@@ -365,19 +424,22 @@ pub unsafe extern "C" fn rp_quickstart(video: *const u16, raw: *const u16, flags
         hwnd: AtomicIsize::new(0),
         state: Mutex::new(State::default()),
         wake: Condvar::new(),
+        kick: Event::new(),
+        stats: Mutex::new(Stats { clock: "not started", ..Default::default() }),
     });
     shared.trace.mark_at(entered, "dll entered");
     let title = video.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "reelport".into());
     let mut threads = Vec::new();
+    let spawn = |name: &str, f: Box<dyn FnOnce() + Send>| std::thread::Builder::new().name(name.into()).spawn(f).ok();
     // the device first: it is the long pole (the driver loads on its first device in a process)
     let s = shared.clone();
-    threads.extend(std::thread::Builder::new().name("reelport-render".into()).spawn(move || render_thread(s)).ok());
+    threads.extend(spawn("reelport-render", Box::new(move || render_thread(s))));
     let s = shared.clone();
-    threads.extend(std::thread::Builder::new().name("reelport-window".into()).spawn(move || window_thread(s, title)).ok());
-    if flags & flags::BLACK == 0 {
-        let s = shared.clone();
-        threads.extend(std::thread::Builder::new().name("reelport-load".into()).spawn(move || loader_thread(s, raw)).ok());
-    }
+    threads.extend(spawn("reelport-window", Box::new(move || window_thread(s, title))));
+    let s = shared.clone();
+    threads.extend(spawn("reelport-load", Box::new(move || loader_thread(s, video))));
+    let s = shared.clone();
+    threads.extend(spawn("reelport-sound", Box::new(move || player::sound_thread(s))));
     Box::into_raw(Box::new(Handle { shared, threads }))
 }
 
@@ -408,13 +470,57 @@ pub unsafe extern "C" fn rp_is_open(h: *mut Handle) -> i32 {
 #[no_mangle]
 pub unsafe extern "C" fn rp_wait(h: *mut Handle, ms: u32) -> i32 {
     let Some(h) = h.as_ref() else { return 1 };
-    let s = h.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-    let (s, _) = h
-        .shared
-        .wake
-        .wait_timeout_while(s, Duration::from_millis(ms as u64), |s| !s.closing)
-        .unwrap_or_else(|e| e.into_inner());
-    s.closing as i32
+    h.shared.wait_closing(Duration::from_millis(ms as u64)) as i32
+}
+
+/// # Safety
+/// As rp_window.
+#[no_mangle]
+pub unsafe extern "C" fn rp_play(h: *mut Handle) {
+    if let Some(h) = h.as_ref() {
+        h.shared.command(Command::Play);
+    }
+}
+
+/// # Safety
+/// As rp_window.
+#[no_mangle]
+pub unsafe extern "C" fn rp_pause(h: *mut Handle) {
+    if let Some(h) = h.as_ref() {
+        h.shared.command(Command::Pause);
+    }
+}
+
+/// Seeks to `seconds`: the keyframe at or before it is shown at once, then the exact frame (rp_stats gives
+/// both times). Returns 0, or -1 for a bad handle or time.
+///
+/// # Safety
+/// As rp_window.
+#[no_mangle]
+pub unsafe extern "C" fn rp_seek(h: *mut Handle, seconds: f64) -> i32 {
+    match h.as_ref() {
+        Some(h) if seconds.is_finite() => {
+            h.shared.command(Command::Seek(seconds, Instant::now()));
+            0
+        }
+        _ => -1,
+    }
+}
+
+/// # Safety
+/// As rp_window.
+#[no_mangle]
+pub unsafe extern "C" fn rp_position(h: *mut Handle) -> f64 {
+    h.as_ref().and_then(|h| h.shared.stats.lock().ok().map(|s| s.position)).unwrap_or(0.0)
+}
+
+/// # Safety
+/// As rp_window; `buf` has room for `cap` bytes (or is null with cap 0).
+#[no_mangle]
+pub unsafe extern "C" fn rp_stats(h: *mut Handle, buf: *mut u8, cap: usize) -> usize {
+    let Some(h) = h.as_ref() else { return 0 };
+    let text = h.shared.stats.lock().map(|s| s.json()).unwrap_or_default();
+    copy_out(&text, buf, cap)
 }
 
 /// # Safety
@@ -431,13 +537,7 @@ pub unsafe extern "C" fn rp_mark(h: *mut Handle, name: *const c_char) {
 #[no_mangle]
 pub unsafe extern "C" fn rp_trace(h: *mut Handle, buf: *mut u8, cap: usize) -> usize {
     let Some(h) = h.as_ref() else { return 0 };
-    let text = h.shared.trace.text();
-    if !buf.is_null() && cap > 0 {
-        let n = text.len().min(cap - 1);
-        std::ptr::copy_nonoverlapping(text.as_ptr(), buf, n);
-        *buf.add(n) = 0;
-    }
-    text.len()
+    copy_out(&h.shared.trace.text(), buf, cap)
 }
 
 /// # Safety
@@ -458,5 +558,55 @@ pub unsafe extern "C" fn rp_close(h: *mut Handle) {
     }
     for t in h.threads.drain(..) {
         let _ = t.join();
+    }
+}
+
+/// Called by rp_decode_frames for each frame: its index, presentation time, the visible picture as NV12
+/// (width x height luma bytes, then width x height / 2 interleaved chroma bytes). Return 0 to go on.
+pub type FrameCallback = unsafe extern "C" fn(ctx: *mut c_void, index: u32, pts: f64, data: *const u8, len: usize, w: u32, h: u32) -> i32;
+
+thread_local! {
+    static LAST_ERROR: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// Test aid: decodes `count` frames from `start` seconds on (display order, the first at or after `start`)
+/// with no window, copying each back from the graphics card. Returns the frames delivered, or -1 (then
+/// rp_last_error says why).
+///
+/// # Safety
+/// `video` is a NUL-terminated UTF-16 path; `cb` is called on this thread with a buffer valid for the call.
+#[no_mangle]
+pub unsafe extern "C" fn rp_decode_frames(video: *const u16, start: f64, count: u32, flags: u32, cb: FrameCallback, ctx: *mut c_void) -> i32 {
+    let Some(video) = wstr(video) else { return -1 };
+    let r = player::decode_frames(std::path::Path::new(&video), start, count, flags, |i, pts, data, w, h| {
+        cb(ctx, i, pts, data.as_ptr(), data.len(), w, h) == 0
+    });
+    match r {
+        Ok(n) => n as i32,
+        Err(e) => {
+            LAST_ERROR.with(|l| *l.borrow_mut() = e);
+            -1
+        }
+    }
+}
+
+/// # Safety
+/// `buf` has room for `cap` bytes (or is null with cap 0).
+#[no_mangle]
+pub unsafe extern "C" fn rp_last_error(buf: *mut u8, cap: usize) -> usize {
+    LAST_ERROR.with(|l| copy_out(&l.borrow(), buf, cap))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stats_are_json() {
+        let s = Stats { shown: 3, decoder: "a \"b\" \\ c".into(), clock: "x", ..Default::default() };
+        let j = s.json();
+        assert!(j.starts_with("{\"shown\":3,"));
+        assert!(j.contains("\"decoder\":\"a \\\"b\\\" \\\\ c\""));
+        assert!(j.ends_with("\"clock\":\"x\"}"));
     }
 }

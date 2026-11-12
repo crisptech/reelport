@@ -48,7 +48,7 @@ fn main() {
     unsafe {
         let module = LoadLibraryW(name.as_ptr());
         assert!(!module.is_null(), "d3dcompiler_47.dll not found (it ships with Windows 10 and 11)");
-        let f = GetProcAddress(module, b"D3DCompile\0".as_ptr());
+        let f = GetProcAddress(module, c"D3DCompile".as_ptr().cast());
         assert!(!f.is_null(), "D3DCompile not found in d3dcompiler_47.dll");
         let compile: D3DCompile = std::mem::transmute(f);
         for (entry, target, file) in [("vs_main\0", "vs_4_0\0", "nv12_vs.cso"), ("ps_main\0", "ps_4_0\0", "nv12_ps.cso")]
@@ -57,7 +57,7 @@ fn main() {
             let hr = compile(
                 src.as_ptr().cast(),
                 src.len(),
-                b"nv12.hlsl\0".as_ptr(),
+                c"nv12.hlsl".as_ptr().cast(),
                 std::ptr::null(),
                 std::ptr::null(),
                 entry.as_ptr(),

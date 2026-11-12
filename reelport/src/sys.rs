@@ -108,6 +108,101 @@ extern "system" {
     pub fn GetModuleHandleW(name: *const u16) -> isize;
     pub fn LoadLibraryW(name: *const u16) -> isize;
     pub fn GetProcAddress(module: isize, name: *const u8) -> *mut c_void;
+    pub fn QueryPerformanceCounter(count: *mut i64) -> i32;
+    pub fn QueryPerformanceFrequency(freq: *mut i64) -> i32;
+    pub fn CreateEventW(attributes: *const c_void, manual_reset: i32, initial: i32, name: *const u16) -> isize;
+    pub fn SetEvent(event: isize) -> i32;
+    pub fn CreateWaitableTimerExW(attributes: *const c_void, name: *const u16, flags: u32, access: u32) -> isize;
+    pub fn SetWaitableTimer(timer: isize, due: *const i64, period: i32, routine: *const c_void, arg: *const c_void, resume: i32) -> i32;
+    pub fn WaitForMultipleObjects(count: u32, handles: *const isize, all: i32, ms: u32) -> u32;
+    pub fn CloseHandle(handle: isize) -> i32;
+}
+
+pub const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x2;
+pub const TIMER_ALL_ACCESS: u32 = 0x1F_0003;
+
+/// An auto-reset event (closed when dropped).
+pub struct Event(pub isize);
+
+impl Event {
+    pub fn new() -> Event {
+        // SAFETY: an unnamed auto-reset event, not signalled
+        Event(unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) })
+    }
+    pub fn set(&self) {
+        // SAFETY: a live event handle
+        unsafe { SetEvent(self.0) };
+    }
+}
+
+impl Drop for Event {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            // SAFETY: owned handle
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
+/// A high-resolution waitable timer: sleeps to within about a millisecond, unlike the scheduler's tick.
+pub struct Timer(pub isize);
+
+impl Timer {
+    pub fn new() -> Timer {
+        // SAFETY: an unnamed timer; 0 when high resolution is not available (Windows before 10 1803)
+        Timer(unsafe { CreateWaitableTimerExW(std::ptr::null(), std::ptr::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS) })
+    }
+
+    /// Waits `seconds` or until `event` is set, whichever comes first.
+    pub fn wait_or(&self, seconds: f64, event: &Event) {
+        let ms = (seconds * 1000.0).max(0.0);
+        // SAFETY: live handles; the due time is relative (negative, 100 ns units)
+        unsafe {
+            if self.0 != 0 {
+                let due = -((seconds.max(0.0) * 1e7) as i64).max(1);
+                SetWaitableTimer(self.0, &due, 0, std::ptr::null(), std::ptr::null(), 0);
+                let handles = [self.0, event.0];
+                WaitForMultipleObjects(2, handles.as_ptr(), 0, ms as u32 + 50);
+            } else {
+                let handles = [event.0];
+                WaitForMultipleObjects(1, handles.as_ptr(), 0, ms as u32);
+            }
+        }
+    }
+}
+
+impl Drop for Timer {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            // SAFETY: owned handle
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
+// SAFETY: kernel handles may be used from any thread
+unsafe impl Send for Event {}
+unsafe impl Sync for Event {}
+
+#[link(name = "ole32")]
+extern "system" {
+    pub fn CoInitializeEx(reserved: *mut c_void, coinit: u32) -> i32;
+    pub fn CoCreateInstance(clsid: *const GUID, outer: *mut c_void, context: u32, iid: *const GUID, out: *mut *mut c_void) -> i32;
+    pub fn CoTaskMemFree(p: *mut c_void);
+}
+
+pub const COINIT_MULTITHREADED: u32 = 0;
+pub const CLSCTX_ALL: u32 = 0x17;
+
+/// Seconds on the performance counter.
+pub fn qpc_seconds() -> f64 {
+    let (mut c, mut f) = (0i64, 0i64);
+    // SAFETY: two out-parameters
+    unsafe {
+        QueryPerformanceCounter(&mut c);
+        QueryPerformanceFrequency(&mut f);
+    }
+    c as f64 / f.max(1) as f64
 }
 
 pub fn wide(s: &str) -> Vec<u16> {
@@ -116,9 +211,20 @@ pub fn wide(s: &str) -> Vec<u16> {
 
 // ---- COM ----------------------------------------------------------------------------------------------------------
 #[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GUID(pub u32, pub u16, pub u16, pub [u8; 8]);
 
 pub const IID_IDXGIDEVICE: GUID = GUID(0x54ec77fa, 0x1377, 0x44e6, [0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c]);
+pub const IID_IDXGIDEVICE1: GUID = GUID(0x77db970f, 0x6276, 0x48ba, [0xba, 0x28, 0x07, 0x01, 0x43, 0xb4, 0x39, 0x2c]);
+pub const IID_ID3D11VIDEODEVICE: GUID = GUID(0x10ec4d5b, 0x975a, 0x4689, [0xb9, 0xe4, 0xd0, 0xaa, 0xc3, 0x0f, 0xe3, 0x33]);
+pub const IID_ID3D11VIDEOCONTEXT: GUID = GUID(0x61f21c45, 0x3c0e, 0x4a74, [0x9c, 0xea, 0x67, 0x10, 0x0d, 0x9a, 0xd5, 0xe4]);
+/// D3D11_DECODER_PROFILE_H264_VLD_NOFGT (DXVA2_ModeH264_E): H.264 variable-length decoding on the accelerator.
+pub const H264_VLD_NOFGT: GUID = GUID(0x1b81be68, 0xa0c7, 0x11d3, [0xb9, 0x84, 0x00, 0xc0, 0x4f, 0x2e, 0x73, 0xc5]);
+pub const CLSID_MMDEVICEENUMERATOR: GUID = GUID(0xbcde0395, 0xe52f, 0x467c, [0x8e, 0x3d, 0xc4, 0x57, 0x92, 0x91, 0x69, 0x2e]);
+pub const IID_IMMDEVICEENUMERATOR: GUID = GUID(0xa95664d2, 0x9614, 0x4f35, [0xa7, 0x46, 0xde, 0x8d, 0xb6, 0x36, 0x17, 0xe6]);
+pub const IID_IAUDIOCLIENT: GUID = GUID(0x1cb9ad4c, 0xdbfa, 0x4c32, [0xb1, 0x78, 0xc2, 0xf5, 0x68, 0xa7, 0x03, 0xb2]);
+pub const IID_IAUDIORENDERCLIENT: GUID = GUID(0xf294acfc, 0x3146, 0x4483, [0xa7, 0xbf, 0xad, 0xdc, 0xa7, 0xc2, 0x60, 0xe2]);
+pub const IID_IAUDIOCLOCK: GUID = GUID(0xcd63314f, 0x3fba, 0x4a1b, [0x81, 0x2c, 0xef, 0x96, 0x35, 0x87, 0x28, 0xe7]);
 pub const IID_IDXGIFACTORY1: GUID = GUID(0x770aae78, 0xf26f, 0x4dba, [0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87]);
 pub const IID_IDXGIFACTORY2: GUID = GUID(0x50c83a1c, 0xe072, 0x4c48, [0x87, 0xb0, 0x36, 0x30, 0xfa, 0x36, 0xa6, 0xd0]);
 pub const IID_ID3D11TEXTURE2D: GUID = GUID(0x6f15aaf2, 0xd208, 0x4e89, [0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c]);
@@ -137,6 +243,18 @@ impl Com {
 
     pub fn is_null(&self) -> bool {
         self.0.is_null()
+    }
+
+    /// Another owned reference to the same object (IUnknown::AddRef).
+    pub fn share(&self) -> Com {
+        if !self.0.is_null() {
+            // SAFETY: slot 1 is IUnknown::AddRef
+            unsafe {
+                let f: unsafe extern "system" fn(*mut c_void) -> u32 = self.method(1);
+                f(self.0);
+            }
+        }
+        Com(self.0)
     }
 
     /// The function in vtable slot `index`.
@@ -199,9 +317,124 @@ pub const DXGI_SWAP_EFFECT_FLIP_DISCARD: u32 = 4;
 pub const DXGI_ALPHA_MODE_IGNORE: u32 = 3;
 pub const DXGI_MWA_NO_ALT_ENTER: u32 = 2;
 
+pub const D3D11_USAGE_DEFAULT: u32 = 0;
 pub const D3D11_USAGE_IMMUTABLE: u32 = 1;
+pub const D3D11_USAGE_STAGING: u32 = 3;
+pub const D3D11_BIND_CONSTANT_BUFFER: u32 = 0x4;
 pub const D3D11_BIND_SHADER_RESOURCE: u32 = 0x8;
-pub const D3D11_SRV_DIMENSION_TEXTURE2D: u32 = 4;
+pub const D3D11_BIND_DECODER: u32 = 0x200;
+pub const D3D11_CPU_ACCESS_READ: u32 = 0x20000;
+pub const D3D11_MAP_READ: u32 = 1;
+pub const D3D11_SRV_DIMENSION_TEXTURE2DARRAY: u32 = 5;
+pub const D3D11_VDOV_DIMENSION_TEXTURE2D: u32 = 1;
+pub const E_PENDING: i32 = 0x8000_000Au32 as i32;
+pub const DXGI_ERROR_WAS_STILL_DRAWING: i32 = 0x887A_000Au32 as i32;
+
+/// D3D11_VIDEO_DECODER_BUFFER_TYPE
+pub mod buffer {
+    pub const PICTURE_PARAMETERS: u32 = 0;
+    pub const INVERSE_QUANTIZATION_MATRIX: u32 = 4;
+    pub const SLICE_CONTROL: u32 = 5;
+    pub const BITSTREAM: u32 = 6;
+}
+
+#[repr(C)]
+pub struct D3D11_VIDEO_DECODER_DESC {
+    pub Guid: GUID,
+    pub SampleWidth: u32,
+    pub SampleHeight: u32,
+    pub OutputFormat: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct D3D11_VIDEO_DECODER_CONFIG {
+    pub guidConfigBitstreamEncryption: GUID,
+    pub guidConfigMBcontrolEncryption: GUID,
+    pub guidConfigResidDiffEncryption: GUID,
+    /// 1: long slice format (host-parsed slice headers), 2: short (the accelerator parses them)
+    pub ConfigBitstreamRaw: u32,
+    pub ConfigMBcontrolRasterOrder: u32,
+    pub ConfigResidDiffHost: u32,
+    pub ConfigSpatialResid8: u32,
+    pub ConfigResid8Subtraction: u32,
+    pub ConfigSpatialHost8or9Clipping: u32,
+    pub ConfigSpatialResidInterleaved: u32,
+    pub ConfigIntraResidUnsigned: u32,
+    pub ConfigResidDiffAccelerator: u32,
+    pub ConfigHostInverseScan: u32,
+    pub ConfigSpecificIDCT: u32,
+    pub Config4GroupedCoefs: u32,
+    pub ConfigMinRenderTargetBuffCount: u16,
+    pub ConfigDecoderSpecific: u16,
+}
+
+#[repr(C)]
+pub struct D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC {
+    pub DecodeProfile: GUID,
+    pub ViewDimension: u32,
+    pub ArraySlice: u32,
+}
+
+#[repr(C)]
+pub struct D3D11_VIDEO_DECODER_BUFFER_DESC {
+    pub BufferType: u32,
+    pub BufferIndex: u32,
+    pub DataOffset: u32,
+    pub DataSize: u32,
+    pub FirstMBaddress: u32,
+    pub NumMBsInBuffer: u32,
+    pub Width: u32,
+    pub Height: u32,
+    pub Stride: u32,
+    pub ReservedBits: u32,
+    pub pIV: *mut c_void,
+    pub IVSize: u32,
+    pub PartialEncryption: i32,
+    pub EncryptedBlockInfo: [u32; 3],
+}
+
+#[repr(C)]
+pub struct D3D11_BUFFER_DESC {
+    pub ByteWidth: u32,
+    pub Usage: u32,
+    pub BindFlags: u32,
+    pub CPUAccessFlags: u32,
+    pub MiscFlags: u32,
+    pub StructureByteStride: u32,
+}
+
+#[repr(C)]
+pub struct D3D11_MAPPED_SUBRESOURCE {
+    pub pData: *mut c_void,
+    pub RowPitch: u32,
+    pub DepthPitch: u32,
+}
+
+#[repr(C)]
+pub struct DXGI_ADAPTER_DESC1 {
+    pub Description: [u16; 128],
+    pub VendorId: u32,
+    pub DeviceId: u32,
+    pub SubSysId: u32,
+    pub Revision: u32,
+    pub DedicatedVideoMemory: usize,
+    pub DedicatedSystemMemory: usize,
+    pub SharedSystemMemory: usize,
+    pub AdapterLuid: [u32; 2],
+    pub Flags: u32,
+}
+
+#[repr(C)]
+pub struct WAVEFORMATEX {
+    pub wFormatTag: u16,
+    pub nChannels: u16,
+    pub nSamplesPerSec: u32,
+    pub nAvgBytesPerSec: u32,
+    pub nBlockAlign: u16,
+    pub wBitsPerSample: u16,
+    pub cbSize: u16,
+}
 pub const D3D11_FILTER_MIN_MAG_MIP_LINEAR: u32 = 0x15;
 pub const D3D11_TEXTURE_ADDRESS_CLAMP: u32 = 3;
 pub const D3D11_COMPARISON_NEVER: u32 = 1;
@@ -286,6 +519,7 @@ pub struct DXGI_SWAP_CHAIN_DESC1 {
 /// Vtable slots used here.
 pub mod slot {
     // ID3D11Device
+    pub const DEV_CREATE_BUFFER: usize = 3;
     pub const DEV_CREATE_TEXTURE2D: usize = 5;
     pub const DEV_CREATE_SHADER_RESOURCE_VIEW: usize = 7;
     pub const DEV_CREATE_RENDER_TARGET_VIEW: usize = 9;
@@ -298,7 +532,11 @@ pub mod slot {
     pub const CTX_PS_SET_SAMPLERS: usize = 10;
     pub const CTX_VS_SET_SHADER: usize = 11;
     pub const CTX_DRAW: usize = 13;
+    pub const CTX_MAP: usize = 14;
+    pub const CTX_UNMAP: usize = 15;
+    pub const CTX_PS_SET_CONSTANT_BUFFERS: usize = 16;
     pub const CTX_IA_SET_INPUT_LAYOUT: usize = 17;
+    pub const CTX_COPY_SUBRESOURCE_REGION: usize = 46;
     pub const CTX_IA_SET_PRIMITIVE_TOPOLOGY: usize = 24;
     pub const CTX_OM_SET_RENDER_TARGETS: usize = 33;
     pub const CTX_RS_SET_VIEWPORTS: usize = 44;
@@ -307,8 +545,13 @@ pub mod slot {
     pub const CTX_FLUSH: usize = 111;
     // IDXGIObject
     pub const OBJ_GET_PARENT: usize = 6;
-    // IDXGIDevice
+    // IDXGIDevice, IDXGIDevice1
     pub const DXGIDEV_GET_ADAPTER: usize = 7;
+    pub const DXGIDEV1_SET_MAXIMUM_FRAME_LATENCY: usize = 12;
+    // IDXGIAdapter1
+    pub const ADAPTER_GET_DESC1: usize = 10;
+    // IDXGIOutput
+    pub const OUTPUT_WAIT_FOR_VBLANK: usize = 10;
     // IDXGIFactory, IDXGIFactory1, IDXGIFactory2
     pub const FAC_MAKE_WINDOW_ASSOCIATION: usize = 8;
     pub const FAC_ENUM_ADAPTERS1: usize = 12;
@@ -317,6 +560,38 @@ pub mod slot {
     pub const SC_PRESENT: usize = 8;
     pub const SC_GET_BUFFER: usize = 9;
     pub const SC_RESIZE_BUFFERS: usize = 13;
+    pub const SC_GET_CONTAINING_OUTPUT: usize = 15;
+    // ID3D11VideoDevice
+    pub const VDEV_CREATE_VIDEO_DECODER: usize = 3;
+    pub const VDEV_CREATE_VIDEO_DECODER_OUTPUT_VIEW: usize = 7;
+    pub const VDEV_GET_VIDEO_DECODER_PROFILE_COUNT: usize = 11;
+    pub const VDEV_GET_VIDEO_DECODER_PROFILE: usize = 12;
+    pub const VDEV_CHECK_VIDEO_DECODER_FORMAT: usize = 13;
+    pub const VDEV_GET_VIDEO_DECODER_CONFIG_COUNT: usize = 14;
+    pub const VDEV_GET_VIDEO_DECODER_CONFIG: usize = 15;
+    // ID3D11VideoContext
+    pub const VCTX_GET_DECODER_BUFFER: usize = 7;
+    pub const VCTX_RELEASE_DECODER_BUFFER: usize = 8;
+    pub const VCTX_DECODER_BEGIN_FRAME: usize = 9;
+    pub const VCTX_DECODER_END_FRAME: usize = 10;
+    pub const VCTX_SUBMIT_DECODER_BUFFERS: usize = 11;
+    // IMMDeviceEnumerator, IMMDevice
+    pub const MMENUM_GET_DEFAULT_AUDIO_ENDPOINT: usize = 4;
+    pub const MMDEV_ACTIVATE: usize = 3;
+    // IAudioClient
+    pub const AC_INITIALIZE: usize = 3;
+    pub const AC_GET_BUFFER_SIZE: usize = 4;
+    pub const AC_GET_CURRENT_PADDING: usize = 6;
+    pub const AC_GET_MIX_FORMAT: usize = 8;
+    pub const AC_START: usize = 10;
+    pub const AC_STOP: usize = 11;
+    pub const AC_GET_SERVICE: usize = 14;
+    // IAudioRenderClient
+    pub const ARC_GET_BUFFER: usize = 3;
+    pub const ARC_RELEASE_BUFFER: usize = 4;
+    // IAudioClock
+    pub const ACLK_GET_FREQUENCY: usize = 3;
+    pub const ACLK_GET_POSITION: usize = 4;
 }
 
 pub type D3D11CreateDevice = unsafe extern "system" fn(

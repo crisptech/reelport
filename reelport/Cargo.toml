@@ -1,6 +1,6 @@
 [package]
 name = "reelport"
-description = "Plays sound and video without FFmpeg (today: the start-up spike, a window that shows a first frame early)"
+description = "Plays video without FFmpeg (today: H.264 in MP4, decoded on the graphics card and shown without leaving it)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

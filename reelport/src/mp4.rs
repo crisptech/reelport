@@ -1,0 +1,763 @@
+//! ISO base media file format (ISO/IEC 14496-12, "MP4") reader, as far as playing a progressive (not
+//! fragmented) file needs: the movie's tracks, their sample tables (stsd, stts, ctts, stsc, stsz/stz2,
+//! stco/co64, stss), edit lists and timescales. Gives each track's samples with decoding and presentation
+//! times, keyframe flags and byte ranges, and finds the keyframe at or before a time.
+//!
+//! Portable: no Windows types. Everything read from the file is bounds-checked, and no count read from the
+//! file sizes an allocation unless the bytes that back it are there: a damaged or hostile file gives an
+//! error, never a panic or a huge allocation.
+
+use std::io::{Read, Seek, SeekFrom};
+
+pub type Result<T> = std::result::Result<T, String>;
+
+/// The largest moov box read into memory.
+const MAX_MOOV: u64 = 256 << 20;
+/// The most samples one track may have (about 4.6 hours at 60 frames a second).
+const MAX_SAMPLES: u64 = 1 << 20;
+/// Box nesting deeper than this is refused.
+const MAX_DEPTH: u32 = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sample {
+    /// Byte offset in the file.
+    pub offset: u64,
+    pub size: u32,
+    /// Decoding time, track timescale.
+    pub dts: i64,
+    /// Presentation time after the edit list, track timescale (may be negative before the edit's start).
+    pub pts: i64,
+    /// A sync sample (stss), where decoding can start.
+    pub key: bool,
+}
+
+/// The avcC box (AVCDecoderConfigurationRecord, ISO/IEC 14496-15).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AvcConfig {
+    pub profile: u8,
+    pub compatibility: u8,
+    pub level: u8,
+    /// Bytes in each NAL unit's length prefix (1, 2 or 4).
+    pub length_size: u8,
+    pub sps: Vec<Vec<u8>>,
+    pub pps: Vec<Vec<u8>>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Track {
+    pub id: u32,
+    /// The handler type: `vide`, `soun`, ...
+    pub handler: [u8; 4],
+    /// The first sample entry's format: `avc1`, `avc3`, `mp4a`, ...
+    pub codec: [u8; 4],
+    pub timescale: u32,
+    /// From the sample entry (video only).
+    pub width: u16,
+    pub height: u16,
+    pub avc: Option<AvcConfig>,
+    pub samples: Vec<Sample>,
+    /// Indexes into `samples` of the sync samples, ascending.
+    pub keys: Vec<u32>,
+    /// Indexes into `samples` in presentation order.
+    pub display_order: Vec<u32>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Movie {
+    pub timescale: u32,
+    pub tracks: Vec<Track>,
+}
+
+impl Track {
+    pub fn seconds(&self, t: i64) -> f64 {
+        t as f64 / self.timescale.max(1) as f64
+    }
+
+    pub fn to_units(&self, seconds: f64) -> i64 {
+        (seconds * self.timescale as f64).round() as i64
+    }
+
+    /// The decode-order index of the keyframe to start from to show time `seconds`: the last sync sample
+    /// whose presentation time is at or before it (the first sync sample when there is none).
+    pub fn keyframe_at_or_before(&self, seconds: f64) -> Option<usize> {
+        let t = self.to_units(seconds);
+        let mut best: Option<usize> = None;
+        for &k in &self.keys {
+            let k = k as usize;
+            if self.samples[k].pts <= t && best.is_none_or(|b| self.samples[k].pts >= self.samples[b].pts) {
+                best = Some(k);
+            }
+        }
+        best.or_else(|| self.keys.first().map(|&k| k as usize))
+    }
+
+    /// Length of one frame in seconds (the most common sample duration; 0 when unknown).
+    pub fn frame_seconds(&self) -> f64 {
+        if self.samples.len() < 2 {
+            return 0.0;
+        }
+        let mut d: Vec<i64> = self.samples.windows(2).map(|w| w[1].dts - w[0].dts).take(64).collect();
+        d.sort_unstable();
+        self.seconds(d[d.len() / 2])
+    }
+
+    /// Presentation time of the end of the last sample, in seconds.
+    pub fn duration_seconds(&self) -> f64 {
+        let end = self.display_order.last().map(|&i| self.samples[i as usize].pts).unwrap_or(0);
+        self.seconds(end) + self.frame_seconds()
+    }
+}
+
+impl Movie {
+    /// The first video track whose samples are H.264 (avc1 or avc3 with an avcC box).
+    pub fn h264_track(&self) -> Option<&Track> {
+        self.tracks.iter().find(|t| &t.handler == b"vide" && t.avc.is_some() && !t.samples.is_empty())
+    }
+}
+
+// ---- reading the file ----------------------------------------------------------------------------------------
+/// Reads the movie box of a file (it may come before or after the media data) and builds the sample tables.
+pub fn read<R: Read + Seek>(r: &mut R) -> Result<Movie> {
+    let len = r.seek(SeekFrom::End(0)).map_err(|e| format!("can't read the file: {e}"))?;
+    let mut pos = 0u64;
+    let mut seen_ftyp = false;
+    while pos < len {
+        let mut head = [0u8; 16];
+        let n = read_at(r, pos, &mut head)?;
+        if n < 8 {
+            break;
+        }
+        let size32 = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as u64;
+        let kind = [head[4], head[5], head[6], head[7]];
+        let (size, header) = match size32 {
+            0 => (len - pos, 8),
+            1 if n >= 16 => (u64::from_be_bytes(head[8..16].try_into().unwrap()), 16),
+            1 => return Err("damaged file: a box's 64-bit size is cut off".into()),
+            s => (s, 8),
+        };
+        if size < header || size > len - pos {
+            return Err(format!("damaged file: box {} at {pos} claims {size} bytes, {} are left", fourcc(&kind), len - pos));
+        }
+        match &kind {
+            b"ftyp" => seen_ftyp = true,
+            b"moov" => {
+                let body = size - header;
+                if body > MAX_MOOV {
+                    return Err(format!("the movie box is {body} bytes, more than {MAX_MOOV} are not read"));
+                }
+                let mut moov = vec![0u8; body as usize];
+                if read_at(r, pos + header, &mut moov)? != moov.len() {
+                    return Err("damaged file: the movie box is cut off".into());
+                }
+                return parse_moov(&moov, len);
+            }
+            b"moof" => return Err("fragmented MP4 files are not supported yet".into()),
+            _ => {}
+        }
+        if !seen_ftyp && pos == 0 && !matches!(&kind, b"ftyp" | b"free" | b"skip" | b"mdat" | b"wide" | b"pnot") {
+            return Err("not an MP4 file (no ftyp box)".into());
+        }
+        pos += size;
+    }
+    Err("not a playable MP4 file (no movie box)".into())
+}
+
+fn read_at<R: Read + Seek>(r: &mut R, pos: u64, buf: &mut [u8]) -> Result<usize> {
+    r.seek(SeekFrom::Start(pos)).map_err(|e| format!("can't read the file: {e}"))?;
+    let mut got = 0;
+    while got < buf.len() {
+        match r.read(&mut buf[got..]) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(format!("can't read the file: {e}")),
+        }
+    }
+    Ok(got)
+}
+
+fn fourcc(k: &[u8; 4]) -> String {
+    k.iter().map(|&c| if c.is_ascii_graphic() { c as char } else { '?' }).collect()
+}
+
+// ---- a cursor over box contents --------------------------------------------------------------------------------
+struct Cur<'a> {
+    d: &'a [u8],
+    p: usize,
+}
+
+impl<'a> Cur<'a> {
+    fn new(d: &'a [u8]) -> Self {
+        Cur { d, p: 0 }
+    }
+    fn left(&self) -> usize {
+        self.d.len() - self.p
+    }
+    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        if n > self.left() {
+            return Err("damaged file: a box is shorter than its contents".into());
+        }
+        let s = &self.d[self.p..self.p + n];
+        self.p += n;
+        Ok(s)
+    }
+    fn skip(&mut self, n: usize) -> Result<()> {
+        self.take(n).map(|_| ())
+    }
+    fn u8(&mut self) -> Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+    fn u16(&mut self) -> Result<u16> {
+        let b = self.take(2)?;
+        Ok(u16::from_be_bytes([b[0], b[1]]))
+    }
+    fn u32(&mut self) -> Result<u32> {
+        let b = self.take(4)?;
+        Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    }
+    fn u64(&mut self) -> Result<u64> {
+        let b = self.take(8)?;
+        Ok(u64::from_be_bytes(b.try_into().unwrap()))
+    }
+    /// version and flags of a full box
+    fn full(&mut self) -> Result<(u8, u32)> {
+        let v = self.u32()?;
+        Ok(((v >> 24) as u8, v & 0xff_ffff))
+    }
+    /// The next child box: (type, contents).
+    fn child(&mut self) -> Result<Option<([u8; 4], &'a [u8])>> {
+        if self.left() == 0 {
+            return Ok(None);
+        }
+        if self.left() < 8 {
+            return Err("damaged file: a box header is cut off".into());
+        }
+        let size = self.u32()? as u64;
+        let kind: [u8; 4] = self.take(4)?.try_into().unwrap();
+        let (size, header) = match size {
+            0 => (self.left() as u64 + 8, 8),
+            1 => (self.u64()?, 16),
+            s => (s, 8),
+        };
+        if size < header || size - header > self.left() as u64 {
+            return Err(format!("damaged file: box {} claims {size} bytes, {} are left", fourcc(&kind), self.left() + header as usize));
+        }
+        Ok(Some((kind, self.take((size - header) as usize)?)))
+    }
+}
+
+/// Every child of a container box with this type.
+fn children<'a>(d: &'a [u8], kind: &[u8; 4]) -> Result<Vec<&'a [u8]>> {
+    let mut c = Cur::new(d);
+    let mut out = Vec::new();
+    while let Some((k, body)) = c.child()? {
+        if &k == kind {
+            out.push(body);
+        }
+    }
+    Ok(out)
+}
+
+fn first<'a>(d: &'a [u8], kind: &[u8; 4]) -> Result<Option<&'a [u8]>> {
+    let mut c = Cur::new(d);
+    while let Some((k, body)) = c.child()? {
+        if &k == kind {
+            return Ok(Some(body));
+        }
+    }
+    Ok(None)
+}
+
+fn need<'a>(d: &'a [u8], kind: &[u8; 4], within: &str) -> Result<&'a [u8]> {
+    first(d, kind)?.ok_or_else(|| format!("damaged file: no {} box in {within}", fourcc(kind)))
+}
+
+/// Checks the box tree is well formed down to MAX_DEPTH (only containers are walked).
+fn check_tree(d: &[u8], depth: u32) -> Result<()> {
+    if depth > MAX_DEPTH {
+        return Err("damaged file: boxes nested too deep".into());
+    }
+    let mut c = Cur::new(d);
+    while let Some((k, body)) = c.child()? {
+        if matches!(&k, b"trak" | b"mdia" | b"minf" | b"stbl" | b"edts" | b"dinf") {
+            check_tree(body, depth + 1)?;
+        }
+    }
+    Ok(())
+}
+
+// ---- moov ------------------------------------------------------------------------------------------------------
+/// Parses the contents of a moov box; `file_len` bounds the sample byte ranges.
+pub fn parse_moov(moov: &[u8], file_len: u64) -> Result<Movie> {
+    check_tree(moov, 0)?;
+    if first(moov, b"mvex")?.is_some() {
+        return Err("fragmented MP4 files are not supported yet".into());
+    }
+    let mvhd = need(moov, b"mvhd", "the movie")?;
+    let mut c = Cur::new(mvhd);
+    let (v, _) = c.full()?;
+    c.skip(if v == 1 { 16 } else { 8 })?;
+    let timescale = c.u32()?;
+    let mut movie = Movie { timescale, tracks: Vec::new() };
+    for trak in children(moov, b"trak")? {
+        movie.tracks.push(parse_trak(trak, timescale, file_len)?);
+    }
+    Ok(movie)
+}
+
+fn parse_trak(trak: &[u8], movie_scale: u32, file_len: u64) -> Result<Track> {
+    let mut t = Track::default();
+    let tkhd = need(trak, b"tkhd", "a track")?;
+    let mut c = Cur::new(tkhd);
+    let (v, _) = c.full()?;
+    c.skip(if v == 1 { 16 } else { 8 })?;
+    t.id = c.u32()?;
+    let mdia = need(trak, b"mdia", "a track")?;
+    let mdhd = need(mdia, b"mdhd", "a track's media")?;
+    let mut c = Cur::new(mdhd);
+    let (v, _) = c.full()?;
+    c.skip(if v == 1 { 16 } else { 8 })?;
+    t.timescale = c.u32()?;
+    if t.timescale == 0 {
+        return Err("damaged file: a track's timescale is 0".into());
+    }
+    let hdlr = need(mdia, b"hdlr", "a track's media")?;
+    let mut c = Cur::new(hdlr);
+    c.full()?;
+    c.skip(4)?;
+    t.handler = c.take(4)?.try_into().unwrap();
+    let minf = need(mdia, b"minf", "a track's media")?;
+    let stbl = need(minf, b"stbl", "a track's media")?;
+    parse_stsd(need(stbl, b"stsd", "a sample table")?, &mut t)?;
+    let edit = match first(trak, b"edts")? {
+        Some(edts) => match first(edts, b"elst")? {
+            Some(elst) => parse_elst(elst, movie_scale, t.timescale)?,
+            None => Edit::default(),
+        },
+        None => Edit::default(),
+    };
+    build_samples(stbl, &mut t, edit, file_len)?;
+    Ok(t)
+}
+
+fn parse_stsd(stsd: &[u8], t: &mut Track) -> Result<()> {
+    let mut c = Cur::new(stsd);
+    c.full()?;
+    let count = c.u32()?;
+    if count == 0 {
+        return Err("damaged file: a track has no sample description".into());
+    }
+    let Some((kind, entry)) = c.child()? else {
+        return Err("damaged file: a sample description is missing".into());
+    };
+    t.codec = kind;
+    if &t.handler == b"vide" && matches!(&kind, b"avc1" | b"avc3") {
+        // VisualSampleEntry: 8 bytes of SampleEntry, 16 reserved, width, height, then 50 more bytes
+        let mut e = Cur::new(entry);
+        e.skip(24)?;
+        t.width = e.u16()?;
+        t.height = e.u16()?;
+        e.skip(50)?;
+        let rest = &entry[e.p..];
+        if let Some(avcc) = first(rest, b"avcC")? {
+            t.avc = Some(parse_avcc(avcc)?);
+        } else {
+            return Err("damaged file: an H.264 track has no avcC box".into());
+        }
+    }
+    Ok(())
+}
+
+/// The AVCDecoderConfigurationRecord.
+pub fn parse_avcc(d: &[u8]) -> Result<AvcConfig> {
+    let mut c = Cur::new(d);
+    if c.u8()? != 1 {
+        return Err("unsupported avcC version".into());
+    }
+    let mut a = AvcConfig { profile: c.u8()?, compatibility: c.u8()?, level: c.u8()?, ..Default::default() };
+    a.length_size = (c.u8()? & 3) + 1;
+    if a.length_size == 3 {
+        return Err("damaged file: avcC NAL length size 3".into());
+    }
+    let n = c.u8()? & 0x1f;
+    for _ in 0..n {
+        let len = c.u16()? as usize;
+        a.sps.push(c.take(len)?.to_vec());
+    }
+    let n = c.u8()?;
+    for _ in 0..n {
+        let len = c.u16()? as usize;
+        a.pps.push(c.take(len)?.to_vec());
+    }
+    if a.sps.is_empty() || a.pps.is_empty() {
+        return Err("damaged file: avcC without SPS or PPS".into());
+    }
+    Ok(a)
+}
+
+/// The part of an edit list this reader applies: a leading empty edit (a delay) and the media time where
+/// the first real edit starts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Edit {
+    /// Track timescale.
+    delay: i64,
+    start: i64,
+}
+
+fn parse_elst(elst: &[u8], movie_scale: u32, track_scale: u32) -> Result<Edit> {
+    let mut c = Cur::new(elst);
+    let (v, _) = c.full()?;
+    let n = c.u32()? as usize;
+    let entry = if v == 1 { 20 } else { 12 };
+    if n > c.left() / entry {
+        return Err("damaged file: the edit list is shorter than its entry count".into());
+    }
+    let mut e = Edit::default();
+    for _ in 0..n {
+        let (dur, media) = if v == 1 { (c.u64()?, c.u64()? as i64) } else { (c.u32()? as u64, c.u32()? as i32 as i64) };
+        c.skip(4)?;
+        if media == -1 {
+            // an empty edit: the track starts later (movie timescale)
+            let d = (dur as u128 * track_scale as u128 / movie_scale.max(1) as u128).min(i64::MAX as u128 / 4) as i64;
+            e.delay = e.delay.saturating_add(d);
+        } else {
+            e.start = media;
+            break;
+        }
+    }
+    Ok(e)
+}
+
+fn table<'a>(stbl: &'a [u8], kind: &[u8; 4], entry: usize) -> Result<Option<(u8, usize, Cur<'a>)>> {
+    let Some(b) = first(stbl, kind)? else { return Ok(None) };
+    let mut c = Cur::new(b);
+    let (v, _) = c.full()?;
+    let n = c.u32()? as usize;
+    if entry > 0 && n > c.left() / entry {
+        return Err(format!("damaged file: the {} table is shorter than its entry count", fourcc(kind)));
+    }
+    Ok(Some((v, n, c)))
+}
+
+fn build_samples(stbl: &[u8], t: &mut Track, edit: Edit, file_len: u64) -> Result<()> {
+    // sizes
+    let mut sizes: Vec<u32> = Vec::new();
+    let count;
+    if let Some(stsz) = first(stbl, b"stsz")? {
+        let mut c = Cur::new(stsz);
+        c.full()?;
+        let fixed = c.u32()?;
+        let n = c.u32()? as u64;
+        if n > MAX_SAMPLES {
+            return Err(format!("{n} samples in one track is more than this reader takes"));
+        }
+        if fixed == 0 {
+            if n > (c.left() / 4) as u64 {
+                return Err("damaged file: the sample size table is shorter than its count".into());
+            }
+            sizes.reserve(n as usize);
+            for _ in 0..n {
+                sizes.push(c.u32()?);
+            }
+        } else if n.saturating_mul(fixed as u64) > file_len {
+            return Err("damaged file: the samples are larger than the file".into());
+        } else {
+            sizes = vec![fixed; n as usize];
+        }
+        count = n as usize;
+    } else if let Some(stz2) = first(stbl, b"stz2")? {
+        let mut c = Cur::new(stz2);
+        c.full()?;
+        c.skip(3)?;
+        let bits = c.u8()? as u64;
+        let n = c.u32()? as u64;
+        if !matches!(bits, 4 | 8 | 16) || n > MAX_SAMPLES || (n * bits).div_ceil(8) > c.left() as u64 {
+            return Err("damaged file: bad compact sample size table".into());
+        }
+        for i in 0..n {
+            let s = match bits {
+                4 => {
+                    let b = c.d[c.p + (i / 2) as usize];
+                    (if i % 2 == 0 { b >> 4 } else { b & 15 }) as u32
+                }
+                8 => c.u8()? as u32,
+                _ => c.u16()? as u32,
+            };
+            sizes.push(s);
+        }
+        count = n as usize;
+    } else {
+        return Err("damaged file: no sample size table".into());
+    }
+    if count == 0 {
+        return Ok(());
+    }
+    // chunk offsets
+    let mut chunks: Vec<u64> = Vec::new();
+    if let Some((_, n, mut c)) = table(stbl, b"stco", 4)? {
+        chunks.reserve(n);
+        for _ in 0..n {
+            chunks.push(c.u32()? as u64);
+        }
+    } else if let Some((_, n, mut c)) = table(stbl, b"co64", 8)? {
+        chunks.reserve(n);
+        for _ in 0..n {
+            chunks.push(c.u64()?);
+        }
+    } else {
+        return Err("damaged file: no chunk offset table".into());
+    }
+    // samples per chunk
+    let (_, n, mut c) = table(stbl, b"stsc", 12)?.ok_or("damaged file: no sample-to-chunk table")?;
+    let mut runs = Vec::with_capacity(n);
+    for _ in 0..n {
+        let first_chunk = c.u32()?;
+        let per = c.u32()?;
+        c.skip(4)?;
+        if first_chunk == 0 || runs.last().is_some_and(|&(f, _)| first_chunk <= f) {
+            return Err("damaged file: the sample-to-chunk table is out of order".into());
+        }
+        runs.push((first_chunk, per));
+    }
+    let mut samples = Vec::with_capacity(count);
+    'chunks: for (ci, &chunk_off) in chunks.iter().enumerate() {
+        let chunk = ci as u32 + 1;
+        let per = match runs.iter().rev().find(|&&(f, _)| f <= chunk) {
+            Some(&(_, p)) => p,
+            None => return Err("damaged file: the sample-to-chunk table does not start at chunk 1".into()),
+        };
+        let mut off = chunk_off;
+        for _ in 0..per {
+            if samples.len() == count {
+                break 'chunks;
+            }
+            let size = sizes[samples.len()];
+            let end = off.checked_add(size as u64).ok_or("damaged file: a sample offset overflows")?;
+            if end > file_len {
+                return Err(format!("damaged or cut-off file: sample {} lies past the end of the file", samples.len() + 1));
+            }
+            samples.push(Sample { offset: off, size, dts: 0, pts: 0, key: false });
+            off = end;
+        }
+    }
+    if samples.len() < count {
+        return Err(format!("damaged file: the chunk tables hold {} of {count} samples", samples.len()));
+    }
+    // decoding times
+    let (_, n, mut c) = table(stbl, b"stts", 8)?.ok_or("damaged file: no time-to-sample table")?;
+    let mut i = 0usize;
+    let mut dts = 0i64;
+    for _ in 0..n {
+        let k = c.u32()? as usize;
+        let delta = c.u32()? as i64;
+        for _ in 0..k {
+            if i == count {
+                break;
+            }
+            samples[i].dts = dts;
+            dts += delta;
+            i += 1;
+        }
+    }
+    if i < count {
+        return Err(format!("damaged file: the time-to-sample table covers {i} of {count} samples"));
+    }
+    // composition offsets
+    let mut cts: Vec<i64> = samples.iter().map(|s| s.dts).collect();
+    if let Some((_version, n, mut c)) = table(stbl, b"ctts", 8)? {
+        let mut i = 0usize;
+        for _ in 0..n {
+            let k = c.u32()? as usize;
+            let raw = c.u32()?;
+            // version 1 is signed; version 0 is unsigned on paper, but writers put negative offsets there too,
+            // so both are read as signed
+            let off = raw as i32 as i64;
+            for _ in 0..k {
+                if i == count {
+                    break;
+                }
+                cts[i] += off;
+                i += 1;
+            }
+        }
+    }
+    for (s, c) in samples.iter_mut().zip(&cts) {
+        s.pts = c - edit.start + edit.delay;
+    }
+    // sync samples
+    if let Some((_, n, mut c)) = table(stbl, b"stss", 4)? {
+        for _ in 0..n {
+            let k = c.u32()? as usize;
+            if k == 0 || k > count {
+                return Err("damaged file: the sync sample table names a sample that does not exist".into());
+            }
+            samples[k - 1].key = true;
+        }
+    } else {
+        for s in &mut samples {
+            s.key = true;
+        }
+    }
+    t.keys = samples.iter().enumerate().filter(|(_, s)| s.key).map(|(i, _)| i as u32).collect();
+    if t.keys.is_empty() {
+        return Err("damaged file: no sample is a keyframe".into());
+    }
+    let mut order: Vec<u32> = (0..count as u32).collect();
+    order.sort_by_key(|&i| (samples[i as usize].pts, i));
+    t.display_order = order;
+    t.samples = samples;
+    Ok(())
+}
+
+// ---- reading samples -------------------------------------------------------------------------------------------
+/// Reads one sample's bytes into `buf` (resized to fit).
+pub fn read_sample<R: Read + Seek>(r: &mut R, s: &Sample, buf: &mut Vec<u8>) -> Result<()> {
+    buf.resize(s.size as usize, 0);
+    if read_at(r, s.offset, buf)? != buf.len() {
+        return Err("the file ended inside a sample".into());
+    }
+    Ok(())
+}
+
+/// Splits a sample of length-prefixed NAL units (the MP4 form) into the units.
+pub fn nal_units(sample: &[u8], length_size: u8) -> Result<Vec<&[u8]>> {
+    let n = length_size as usize;
+    if !matches!(n, 1 | 2 | 4) {
+        return Err("bad NAL length size".into());
+    }
+    let mut out = Vec::new();
+    let mut p = 0usize;
+    while p < sample.len() {
+        if sample.len() - p < n {
+            return Err("damaged sample: a NAL length is cut off".into());
+        }
+        let len = sample[p..p + n].iter().fold(0usize, |a, &b| (a << 8) | b as usize);
+        p += n;
+        if len > sample.len() - p {
+            return Err("damaged sample: a NAL unit runs past the sample's end".into());
+        }
+        if len > 0 {
+            out.push(&sample[p..p + len]);
+        }
+        p += len;
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    pub static B64: &[u8] = include_bytes!("../fixtures/b64.mp4");
+    pub static P64: &[u8] = include_bytes!("../fixtures/p64.mp4");
+
+    // ffprobe -show_entries packet=pts,dts,flags,size,pos fixtures/b64.mp4 (timescale 15360)
+    const B64_PACKETS: &[(i64, i64, u32, u64, bool)] = &[
+        (0, -1024, 842, 48, true),
+        (2048, -512, 58, 890, false),
+        (1024, 0, 28, 948, false),
+        (512, 512, 12, 976, false),
+        (1536, 1024, 34, 988, false),
+        (4096, 1536, 28, 1022, false),
+        (3072, 2048, 14, 1050, false),
+        (2560, 2560, 12, 1064, false),
+        (3584, 3072, 12, 1076, false),
+        (5632, 3584, 16, 1088, false),
+        (4608, 4096, 14, 1104, false),
+        (5120, 4608, 12, 1118, false),
+        (6144, 5120, 949, 1130, true),
+    ];
+
+    #[test]
+    fn b64_samples_match_ffprobe() {
+        let m = read(&mut Cursor::new(B64)).unwrap();
+        let t = m.h264_track().unwrap();
+        assert_eq!(t.timescale, 15360);
+        assert_eq!((t.width, t.height), (64, 48));
+        assert_eq!(t.samples.len(), 30);
+        for (i, &(pts, dts, size, pos, key)) in B64_PACKETS.iter().enumerate() {
+            let s = t.samples[i];
+            // ffprobe shows dts shifted by the edit list's start the same way as pts
+            assert_eq!((s.pts, s.dts - 1024, s.size, s.offset, s.key), (pts, dts, size, pos, key), "sample {i}");
+        }
+        assert_eq!(t.keys, vec![0, 12, 24]);
+        let avc = t.avc.as_ref().unwrap();
+        assert_eq!((avc.profile, avc.length_size, avc.sps.len(), avc.pps.len()), (100, 4, 1, 1));
+        // display order is pts order
+        let pts: Vec<i64> = t.display_order.iter().map(|&i| t.samples[i as usize].pts).collect();
+        assert_eq!(pts, (0..30).map(|k| k * 512).collect::<Vec<_>>());
+        assert!((t.frame_seconds() - 1.0 / 30.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn faststart_file_reads_too() {
+        let m = read(&mut Cursor::new(P64)).unwrap();
+        let t = m.h264_track().unwrap();
+        assert_eq!(t.samples.len(), 10);
+        assert_eq!(t.samples[0].offset, 892);
+        assert_eq!(t.keys, vec![0, 5]);
+        assert!(t.samples.iter().enumerate().all(|(i, s)| s.pts == i as i64 * 512 && s.dts == s.pts));
+    }
+
+    #[test]
+    fn keyframe_at_or_before() {
+        let m = read(&mut Cursor::new(B64)).unwrap();
+        let t = m.h264_track().unwrap();
+        assert_eq!(t.keyframe_at_or_before(0.0), Some(0));
+        assert_eq!(t.keyframe_at_or_before(0.39), Some(0));
+        assert_eq!(t.keyframe_at_or_before(0.4), Some(12));
+        assert_eq!(t.keyframe_at_or_before(0.79), Some(12));
+        assert_eq!(t.keyframe_at_or_before(0.8), Some(24));
+        assert_eq!(t.keyframe_at_or_before(99.0), Some(24));
+        assert_eq!(t.keyframe_at_or_before(-5.0), Some(0));
+    }
+
+    #[test]
+    fn nal_units_split_and_refuse_overruns() {
+        let s = [0, 0, 0, 2, 0x65, 1, 0, 0, 0, 1, 0x41];
+        assert_eq!(nal_units(&s, 4).unwrap(), vec![&[0x65, 1][..], &[0x41][..]]);
+        assert!(nal_units(&s[..10], 4).is_err());
+        assert!(nal_units(&[0, 0, 0, 9, 1], 4).is_err());
+        assert!(nal_units(&[0, 0], 4).is_err());
+        assert!(nal_units(&[1, 2], 3).is_err());
+    }
+
+    #[test]
+    fn every_truncation_is_an_error() {
+        // moov is at the end of b64: every cut loses it or part of it
+        let mut errors = 0;
+        for cut in 0..B64.len() {
+            let r = read(&mut Cursor::new(&B64[..cut]));
+            assert!(r.is_err() || r.as_ref().unwrap().h264_track().is_none(), "cut at {cut} parsed");
+            errors += 1;
+        }
+        assert_eq!(errors, B64.len());
+        // faststart: cutting the media data must be caught by the sample ranges
+        for cut in [P64.len() - 1, P64.len() - 500, 1000, 893] {
+            let e = read(&mut Cursor::new(&P64[..cut])).unwrap_err();
+            assert!(e.contains("past the end") || e.contains("larger than the file"), "cut {cut}: {e}");
+        }
+    }
+
+    #[test]
+    fn not_mp4_is_an_error() {
+        assert!(read(&mut Cursor::new(b"")).is_err());
+        assert!(read(&mut Cursor::new(b"hello world, not a movie")).is_err());
+        assert!(read(&mut Cursor::new(&[0u8; 64][..])).is_err());
+    }
+
+    #[test]
+    fn hostile_counts_do_not_allocate() {
+        // a moov with an stsz claiming 2^32-1 samples of variable size must fail fast
+        let moov_at = B64.windows(4).position(|w| w == b"moov").unwrap() - 4;
+        let mut f = B64.to_vec();
+        let stsz = f.windows(4).position(|w| w == b"stsz").unwrap();
+        f[stsz + 12..stsz + 16].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(read(&mut Cursor::new(&f)).unwrap_err().contains("samples"));
+        // a box size larger than the file
+        let mut f = B64.to_vec();
+        f[moov_at..moov_at + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(read(&mut Cursor::new(&f)).is_err());
+    }
+}

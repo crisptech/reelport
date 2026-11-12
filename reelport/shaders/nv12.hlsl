@@ -1,9 +1,17 @@
-// NV12 to RGB: one triangle that covers the viewport, luma and chroma sampled from the two planes of one NV12
-// texture, BT.709 limited range (what players assume for HD video without colour tags).
+// NV12 to RGB: one triangle that covers the viewport; luma and chroma are sampled from one slice of the
+// decoder's NV12 texture array (an R8 and an R8G8 view of that slice) and converted with the stream's colour
+// matrix and range, which come in the constant buffer.
 
-Texture2D<float> luma : register(t0);
-Texture2D<float2> chroma : register(t1);
+Texture2DArray<float> luma : register(t0);
+Texture2DArray<float2> chroma : register(t1);
 SamplerState linear_clamp : register(s0);
+
+cbuffer Colour : register(b0) {
+    float4 row_r;   // R = dot(row_r, (Y, Cb, Cr, 1))
+    float4 row_g;
+    float4 row_b;
+    float4 uv_map;  // texture coordinate = uv * uv_map.xy + uv_map.zw (the visible part of the coded picture)
+};
 
 struct VsOut {
     float4 pos : SV_Position;
@@ -19,8 +27,7 @@ VsOut vs_main(uint id : SV_VertexID) {
 }
 
 float4 ps_main(VsOut i) : SV_Target {
-    float y = (luma.Sample(linear_clamp, i.uv) - 16.0 / 255.0) * (255.0 / 219.0);
-    float2 c = (chroma.Sample(linear_clamp, i.uv) - 128.0 / 255.0) * (255.0 / 224.0);
-    float3 rgb = float3(y + 1.5748 * c.y, y - 0.1873 * c.x - 0.4681 * c.y, y + 1.8556 * c.x);
-    return float4(saturate(rgb), 1.0);
+    float3 at = float3(i.uv * uv_map.xy + uv_map.zw, 0.0);
+    float4 v = float4(luma.Sample(linear_clamp, at), chroma.Sample(linear_clamp, at), 1.0);
+    return float4(saturate(float3(dot(row_r, v), dot(row_g, v), dot(row_b, v))), 1.0);
 }
