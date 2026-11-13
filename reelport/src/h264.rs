@@ -550,6 +550,17 @@ pub enum Mmco {
     CurrentLong(u32),
 }
 
+/// pred_weight_table() (7.3.3.2): per list and reference index, Some((weight, offset)) when coded (the
+/// default 2^denom, 0 otherwise); chroma has one pair per component.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PredWeights {
+    pub luma_log2_denom: u32,
+    pub chroma_log2_denom: u32,
+    pub luma: [Vec<Option<(i32, i32)>>; 2],
+    #[allow(clippy::type_complexity)]
+    pub chroma: [Vec<Option<[(i32, i32); 2]>>; 2],
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SliceHeader {
     pub first_mb: u32,
@@ -570,11 +581,32 @@ pub struct SliceHeader {
     pub long_term_reference: bool,
     pub adaptive_marking: bool,
     pub mmco: Vec<Mmco>,
+    /// direct_spatial_mv_pred_flag (B slices).
+    pub direct_spatial: bool,
+    /// ref_pic_list_modification(): (modification_of_pic_nums_idc, value) per list.
+    pub modifications: [Vec<(u32, u32)>; 2],
+    pub weights: Option<Box<PredWeights>>,
+    pub cabac_init_idc: u8,
+    pub qp_delta: i32,
+    /// disable_deblocking_filter_idc and the filter offsets (FilterOffsetA/B, already doubled).
+    pub disable_deblocking: u8,
+    pub alpha_offset: i32,
+    pub beta_offset: i32,
+    /// Bit position of slice_data() in the RBSP the header was parsed from.
+    pub data_bit: usize,
 }
 
 impl SliceHeader {
     pub fn is_intra(&self) -> bool {
         matches!(self.slice_type, 2 | 4)
+    }
+    /// num_ref_idx_lX_active_minus1 + 1 for list 0 or 1.
+    pub fn num_ref(&self, list: usize) -> u32 {
+        if list == 0 {
+            self.num_ref_idx_l0
+        } else {
+            self.num_ref_idx_l1
+        }
     }
     pub fn has_mmco5(&self) -> bool {
         self.mmco.contains(&Mmco::Reset)
@@ -585,7 +617,17 @@ pub fn parse_slice_header(nal: &[u8], sps_of: impl Fn(u8) -> Option<Sps>, pps_of
     let h = nal_header(nal)?;
     // the header is near the start: unescaping the first 2 KB is enough
     let rbsp = unescape(&nal[1..nal.len().min(2048)]);
-    let mut b = Bits::new(&rbsp);
+    header_inner(h, &rbsp, sps_of, pps_of, false)
+}
+
+/// The whole slice header from the slice's RBSP (the NAL unit after its header byte, unescaped);
+/// `data_bit` tells where slice_data() starts.
+pub fn parse_slice_header_rbsp(h: NalHeader, rbsp: &[u8], sps_of: impl Fn(u8) -> Option<Sps>, pps_of: impl Fn(u8) -> Option<Pps>) -> Result<SliceHeader> {
+    header_inner(h, rbsp, sps_of, pps_of, true)
+}
+
+fn header_inner(h: NalHeader, rbsp: &[u8], sps_of: impl Fn(u8) -> Option<Sps>, pps_of: impl Fn(u8) -> Option<Pps>, strict: bool) -> Result<SliceHeader> {
+    let mut b = Bits::new(rbsp);
     let mut s = SliceHeader { first_mb: b.ue()?, ..Default::default() };
     let st = b.ue_max(9, "slice_type")?;
     s.slice_type = (st % 5) as u8;
@@ -626,7 +668,7 @@ pub fn parse_slice_header(nal: &[u8], sps_of: impl Fn(u8) -> Option<Sps>, pps_of
     }
     let (p, bslice) = (matches!(s.slice_type, 0 | 3), s.slice_type == 1);
     if bslice {
-        b.flag()?; // direct_spatial_mv_pred_flag
+        s.direct_spatial = b.flag()?;
     }
     s.num_ref_idx_l0 = pps.num_ref_idx_l0_default;
     s.num_ref_idx_l1 = pps.num_ref_idx_l1_default;
@@ -638,7 +680,7 @@ pub fn parse_slice_header(nal: &[u8], sps_of: impl Fn(u8) -> Option<Sps>, pps_of
             }
         }
         // ref_pic_list_modification()
-        for _ in 0..(1 + bslice as u32) {
+        for list in 0..(1 + bslice as usize) {
             if b.flag()? {
                 for n in 0.. {
                     let idc = b.ue_max(5, "modification_of_pic_nums_idc")?;
@@ -648,32 +690,37 @@ pub fn parse_slice_header(nal: &[u8], sps_of: impl Fn(u8) -> Option<Sps>, pps_of
                     if n > 32 {
                         return Err("damaged stream: too many reference list modifications".into());
                     }
-                    b.ue()?;
+                    let v = b.ue()?;
+                    s.modifications[list].push((idc, v));
                 }
             }
         }
     }
     if (pps.weighted_pred && p) || (pps.weighted_bipred_idc == 1 && bslice) {
         // pred_weight_table()
-        b.ue_max(7, "luma_log2_weight_denom")?;
+        let mut w = PredWeights { luma_log2_denom: b.ue_max(7, "luma_log2_weight_denom")?, ..Default::default() };
         let chroma = sps.chroma_format_idc != 0 && !sps.separate_colour_plane;
         if chroma {
-            b.ue_max(7, "chroma_log2_weight_denom")?;
+            w.chroma_log2_denom = b.ue_max(7, "chroma_log2_weight_denom")?;
         }
-        for list in 0..(1 + bslice as u32) {
+        for list in 0..(1 + bslice as usize) {
             let n = if list == 0 { s.num_ref_idx_l0 } else { s.num_ref_idx_l1 };
             for _ in 0..n {
-                if b.flag()? {
-                    b.se()?;
-                    b.se()?;
-                }
-                if chroma && b.flag()? {
-                    for _ in 0..4 {
-                        b.se()?;
+                let l = if b.flag()? { Some((b.se_range(-128, 127, "luma_weight")?, b.se_range(-128, 127, "luma_offset")?)) } else { None };
+                w.luma[list].push(l);
+                let c = if chroma && b.flag()? {
+                    let mut c = [(0, 0); 2];
+                    for v in &mut c {
+                        *v = (b.se_range(-128, 127, "chroma_weight")?, b.se_range(-128, 127, "chroma_offset")?);
                     }
-                }
+                    Some(c)
+                } else {
+                    None
+                };
+                w.chroma[list].push(c);
             }
         }
+        s.weights = Some(Box::new(w));
     }
     if h.ref_idc != 0 {
         // dec_ref_pic_marking()
@@ -705,6 +752,37 @@ pub fn parse_slice_header(nal: &[u8], sps_of: impl Fn(u8) -> Option<Sps>, pps_of
                 }
             }
         }
+    }
+    // the rest only matters to a decoder that parses slice data itself (the 2 KB prefix may cut it off)
+    let tail = |b: &mut Bits, s: &mut SliceHeader| -> Result<()> {
+        if pps.entropy_coding_mode && !s.is_intra() {
+            s.cabac_init_idc = b.ue_max(2, "cabac_init_idc")? as u8;
+        }
+        s.qp_delta = b.se_range(-87, 77, "slice_qp_delta")?;
+        if matches!(s.slice_type, 3 | 4) {
+            if s.slice_type == 3 {
+                b.flag()?;
+            }
+            b.se()?;
+        }
+        if pps.deblocking_filter_control_present {
+            s.disable_deblocking = b.ue_max(2, "disable_deblocking_filter_idc")? as u8;
+            if s.disable_deblocking != 1 {
+                s.alpha_offset = 2 * b.se_range(-6, 6, "slice_alpha_c0_offset_div2")?;
+                s.beta_offset = 2 * b.se_range(-6, 6, "slice_beta_offset_div2")?;
+            }
+        }
+        if pps.num_slice_groups > 1 && (3..=5).contains(&pps.slice_group_map_type) {
+            let units = sps.width_mbs * sps.height_map_units;
+            let n = units.div_ceil(pps.slice_group_change_rate.max(1)) + 1;
+            b.u(32 - (n - 1).max(1).leading_zeros())?;
+        }
+        s.data_bit = b.pos;
+        Ok(())
+    };
+    let r = tail(&mut b, &mut s);
+    if strict {
+        r?;
     }
     Ok(s)
 }
@@ -885,6 +963,9 @@ pub struct Dpb {
     max_refs: usize,
     max_frame_num: u32,
     started: bool,
+    /// Output a frame only when the buffer is full (the order of C.4.5.3, whatever the stream says about
+    /// reordering): for comparing against a reference decoder's output.
+    pub bump_when_full: bool,
 }
 
 impl Dpb {
@@ -927,7 +1008,7 @@ impl Dpb {
             return Err("decoding must start at a keyframe".into());
         }
         self.size = sps.dpb_frames() as usize;
-        self.reorder = sps.reorder_frames() as usize;
+        self.reorder = if self.bump_when_full { self.size } else { sps.reorder_frames() as usize };
         self.max_refs = sps.max_num_ref_frames.max(1) as usize;
         self.max_frame_num = sps.max_frame_num();
         if h.frame_num >= self.max_frame_num {
@@ -1237,7 +1318,7 @@ pub fn access_unit<'a>(params: &mut Params, nals: &[&'a [u8]]) -> Result<Option<
                         let sps = params.sps(pps.sps_id).ok_or("damaged stream: missing SPS")?;
                         if sps.chroma_format_idc != 1 || sps.bit_depth_luma != 8 || sps.bit_depth_chroma != 8 {
                             return Err(format!(
-                                "only 8-bit 4:2:0 H.264 is supported (this is {}-bit, chroma format {})",
+                                "{}-bit H.264 with chroma format {} is not supported (only 8-bit 4:2:0 is)",
                                 sps.bit_depth_luma, sps.chroma_format_idc
                             ));
                         }

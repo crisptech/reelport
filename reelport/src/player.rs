@@ -1,9 +1,11 @@
 //! Playback on the render thread: demuxed samples go through the H.264 bookkeeping (h264) to the graphics
 //! card's decoder (dxva); decoded pictures wait in display order in a short queue and are presented on the
 //! vertical blank once the clock (the sound device's) reaches them. Pictures never leave the graphics card.
+//! When the graphics card cannot decode the stream (or software decoding is asked for), reelport's own
+//! decoder (soft) decodes on the processor and each picture shown is copied to a texture.
 
 use crate::clock::{Clock, Sound};
-use crate::{dxva, flags, h264, mp4, render, Command, Shared};
+use crate::{dxva, flags, h264, mp4, render, soft, Command, Shared};
 use std::collections::VecDeque;
 use std::fs::File;
 use std::path::Path;
@@ -45,6 +47,97 @@ pub fn open(path: &Path, mark: &dyn Fn(&str)) -> Result<Source, String> {
     Ok(Source { file, track, params, sps, first })
 }
 
+/// The decoder in use: the graphics card's, or reelport's own on the processor (with the texture its
+/// pictures are copied into for drawing).
+pub enum Dec {
+    Hw(dxva::Decoder),
+    Sw(Box<soft::Decoder>, render::Upload),
+}
+
+impl Dec {
+    pub fn acquire(&mut self) -> Option<u32> {
+        match self {
+            Dec::Hw(d) => d.acquire(),
+            Dec::Sw(d, _) => d.acquire(),
+        }
+    }
+    pub fn retain(&mut self, id: u32) {
+        match self {
+            Dec::Hw(d) => d.retain(id),
+            Dec::Sw(d, _) => d.retain(id),
+        }
+    }
+    pub fn release(&mut self, id: u32) {
+        match self {
+            Dec::Hw(d) => d.release(id),
+            Dec::Sw(d, _) => d.release(id),
+        }
+    }
+    pub fn free_surfaces(&self) -> usize {
+        match self {
+            Dec::Hw(d) => d.free_surfaces(),
+            Dec::Sw(d, _) => d.free_surfaces(),
+        }
+    }
+    pub fn decode(&mut self, pic: &h264::Picture, cur: &h264::Current, id: u32) -> Result<(), String> {
+        match self {
+            Dec::Hw(d) => d.decode(pic, cur, id),
+            Dec::Sw(d, _) => d.decode(pic, cur, id),
+        }
+    }
+    pub fn made_for(&self) -> (u32, u32, u32) {
+        match self {
+            Dec::Hw(d) => d.made_for,
+            Dec::Sw(d, _) => d.made_for,
+        }
+    }
+    pub fn visible(&self) -> (u32, u32, u32, u32) {
+        match self {
+            Dec::Hw(d) => d.visible,
+            Dec::Sw(d, _) => d.visible,
+        }
+    }
+    pub fn coded(&self) -> (u32, u32) {
+        match self {
+            Dec::Hw(d) => d.coded,
+            Dec::Sw(d, _) => d.coded,
+        }
+    }
+    pub fn label(&self) -> String {
+        match self {
+            Dec::Hw(d) => d.label.clone(),
+            Dec::Sw(d, _) => format!("{}, {} thread{}", d.label, d.threads(), if d.threads() == 1 { "" } else { "s" }),
+        }
+    }
+    /// The texture the renderer samples and how many slices of it hold pictures.
+    pub fn source(&self) -> (&crate::sys::Com, u32) {
+        match self {
+            Dec::Hw(d) => (&d.texture, d.surfaces()),
+            Dec::Sw(_, t) => (&t.texture, 1),
+        }
+    }
+    /// Gets picture `id` ready for drawing and returns the texture slice that holds it (the software
+    /// decoder's picture is copied to the texture here, waiting for it if it is still being decoded).
+    pub fn present(&mut self, context: &crate::sys::Com, id: u32) -> Result<u32, String> {
+        match self {
+            Dec::Hw(_) => Ok(id),
+            Dec::Sw(d, t) => {
+                let frame = d.frame(id).ok_or("the picture to show is missing")?;
+                let f = frame.get().ok_or("the picture to show is missing")?;
+                t.write(context, |y| &f.y[f.yo(0, y)..][..f.width], |y| (&f.u[f.co(0, y)..][..f.width / 2], &f.v[f.co(0, y)..][..f.width / 2]))?;
+                Ok(0)
+            }
+        }
+    }
+    /// The slice a picture already made ready is in.
+    pub fn slice(&self, id: u32) -> u32 {
+        match self {
+            Dec::Hw(_) => id,
+            Dec::Sw(..) => 0,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Pic {
     pub surface: u32,
@@ -55,7 +148,7 @@ pub struct Pic {
 pub struct Stream {
     pub src: Source,
     pub dpb: h264::Dpb,
-    pub dec: dxva::Decoder,
+    pub dec: Dec,
     next: usize,
     buf: Vec<u8>,
     /// Decoded pictures in display order, each holding its surface once.
@@ -72,7 +165,7 @@ pub struct Stream {
 }
 
 impl Stream {
-    pub fn new(mut src: Source, dec: dxva::Decoder) -> Stream {
+    pub fn new(mut src: Source, dec: Dec) -> Stream {
         let frame = src.track.frame_seconds().max(1e-3);
         let buf = std::mem::take(&mut src.first);
         Stream {
@@ -163,7 +256,7 @@ impl Stream {
             self.skipped += 1;
             return Ok(None);
         }
-        if dxva::shape(&pic.sps) != self.dec.made_for {
+        if dxva::shape(&pic.sps) != self.dec.made_for() {
             return Err("the picture size changes inside the stream (not supported yet)".into());
         }
         let mut done = h264::Done::default();
@@ -182,9 +275,27 @@ impl Stream {
 }
 
 /// Makes the decoder and the stream for an opened source on a device.
-pub fn stream_for(dev: &render::Device, src: Source) -> Result<Stream, String> {
-    let dec = dxva::Decoder::new(&dev.device, &dev.context, &src.sps, EXTRA_SURFACES, &dev.adapter)?;
-    Ok(Stream::new(src, dec))
+pub fn stream_for(dev: &render::Device, src: Source, f: u32) -> Result<Stream, String> {
+    let mut why = String::new();
+    if f & flags::SOFTWARE == 0 {
+        match dxva::Decoder::new(&dev.device, &dev.context, &src.sps, EXTRA_SURFACES, &dev.adapter) {
+            Ok(dec) => return Ok(Stream::new(src, Dec::Hw(dec))),
+            Err(e) => why = e,
+        }
+    }
+    // reelport's own decoder: asked for, or the graphics card cannot decode this stream
+    let mut dec = soft::Decoder::new(&src.sps, src.sps.dpb_frames() + EXTRA_SURFACES).map_err(|e| if why.is_empty() { e } else { format!("{why}; {e}") })?;
+    // enough threads to keep up with the picture rate, no more (each one costs a little)
+    let rate = (src.sps.width_mbs * src.sps.height_mbs()) as f64 / src.track.frame_seconds().max(1e-3);
+    dec.set_threads(if rate > 1.0e6 {
+        4
+    } else if rate > 4.0e5 {
+        2
+    } else {
+        1
+    });
+    let upload = render::Upload::new(&dev.device, dec.coded)?;
+    Ok(Stream::new(src, Dec::Sw(Box::new(dec), upload)))
 }
 
 fn ms_since(t: Instant) -> f64 {
@@ -213,15 +324,19 @@ pub fn run(shared: &Shared) -> Result<(), String> {
     };
     let src = src.ok_or("no source")?.map_err(|e| format!("open failed: {e}"))?;
     let sps = src.sps.clone();
-    let mut st = stream_for(&r.dev, src)?;
+    let mut st = stream_for(r.device(), src, f)?;
     shared.mark("decoder ready");
-    let colour = render::colour(sps.vui.matrix, sps.vui.full_range, st.dec.visible, st.dec.coded);
-    r.set_source(&st.dec.texture, st.dec.surfaces(), &colour, (st.dec.visible.2, st.dec.visible.3))?;
+    let visible = st.dec.visible();
+    let colour = render::colour(sps.vui.matrix, sps.vui.full_range, visible, st.dec.coded());
+    {
+        let (texture, slices) = st.dec.source();
+        r.set_source(texture, slices, &colour, (visible.2, visible.3))?;
+    }
     let black = f & flags::BLACK != 0;
     if let Ok(mut s) = shared.stats.lock() {
-        s.decoder = st.dec.label.clone();
+        s.decoder = st.dec.label();
         s.duration = st.src.track.duration_seconds();
-        s.size = (st.dec.visible.2, st.dec.visible.3);
+        s.size = (visible.2, visible.3);
     }
     // the first picture: the first keyframe, shown as soon as it is decoded
     let start = st.restart_at(0.0);
@@ -238,7 +353,8 @@ pub fn run(shared: &Shared) -> Result<(), String> {
     let (w, h) = render::client_size(hwnd);
     r.attach(hwnd, w, h)?;
     shared.mark("swap chain ready");
-    r.draw(if black { None } else { Some(first.surface) }, 0)?;
+    let slice = st.dec.present(&r.device().context, first.surface)?;
+    r.draw(if black { None } else { Some(slice) }, 0)?;
     shared.trace.mark("first present returned");
     shared.presented.store(true, Ordering::Release);
     shared.write_trace();
@@ -269,7 +385,8 @@ struct Playback {
 
 impl Playback {
     fn show(&mut self, r: &mut render::Renderer, pic: Pic, sync: u32) -> Result<(), String> {
-        r.draw(if self.black { None } else { Some(pic.surface) }, sync)?;
+        let slice = self.st.dec.present(&r.device().context, pic.surface)?;
+        r.draw(if self.black { None } else { Some(slice) }, sync)?;
         let old = std::mem::replace(&mut self.shown, pic);
         self.st.dec.release(old.surface);
         Ok(())
@@ -306,8 +423,8 @@ impl Playback {
             }
             if let Some((w, h)) = resize {
                 if w > 0 && h > 0 && r.resize(w, h)? {
-                    let pic = self.shown;
-                    r.draw(if self.black { None } else { Some(pic.surface) }, 0)?;
+                    let slice = self.st.dec.slice(self.shown.surface);
+                    r.draw(if self.black { None } else { Some(slice) }, 0)?;
                     shared.mark(&format!("redrawn {w}x{h}"));
                 }
             }
@@ -447,14 +564,22 @@ pub fn decode_frames(path: &Path, start: f64, count: u32, f: u32, mut each: impl
     unsafe { crate::sys::CoInitializeEx(std::ptr::null_mut(), crate::sys::COINIT_MULTITHREADED) };
     let dev = render::create_device(f, &|_| {})?;
     let src = open(path, &|_| {})?;
-    let mut st = stream_for(&dev, src)?;
+    let mut st = stream_for(&dev, src, f)?;
     st.restart_at(start);
     st.skip_before = start - 1e-6;
-    let (w, h) = (st.dec.visible.2, st.dec.visible.3);
+    let vis = st.dec.visible();
+    let (w, h) = (vis.2, vis.3);
     let mut n = 0;
+    let mut data = Vec::new();
     while n < count {
         if let Some(p) = st.queue.pop_front() {
-            let data = dxva::read_back(&dev.device, &dev.context, &st.dec, p.surface)?;
+            match &st.dec {
+                Dec::Hw(d) => data = dxva::read_back(&dev.device, &dev.context, d, p.surface)?,
+                Dec::Sw(d, _) => {
+                    let frame = d.frame(p.surface).ok_or("a decoded picture is missing")?;
+                    frame.get().ok_or("a decoded picture is missing")?.write_nv12(vis, &mut data);
+                }
+            }
             st.dec.release(p.surface);
             if !each(n, p.pts, &data, w, h) {
                 break;

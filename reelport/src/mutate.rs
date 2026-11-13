@@ -1,9 +1,12 @@
-//! Mutation loop (tests only): damaged copies of the fixture files go through the whole portable path, from
-//! the MP4 reader to the reference picture bookkeeping. Every case must end in a result or an error; a panic,
-//! a lost surface or an oversized buffer is a failure.
+//! Mutation loops (tests only): damaged copies of the fixture files go through the whole portable path, from
+//! the MP4 reader to the reference picture bookkeeping, and through the software decoder down to the
+//! samples. Every case must end in a result or an error; a panic, a hang, a lost surface or an oversized
+//! buffer is a failure.
 
-use crate::{h264, mp4};
+use crate::{h264, mp4, soft};
 use std::io::Cursor;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 /// xorshift64*: a fixed sequence, so a failing case can be found again by its number.
 struct Rng(u64);
@@ -125,4 +128,208 @@ fn mutation_loop_never_panics() {
     assert!(panics.is_empty(), "panics in cases {panics:?}");
     assert!(leaks.is_empty(), "leaks: {leaks:?}");
     assert!(err > cases / 10, "the mutations should break most files ({err} errors)");
+}
+
+/// Damage inside the coded pictures only (the container stays whole), so the macroblock layer sees it.
+fn mutate_samples(src: &[u8], rng: &mut Rng) -> Vec<u8> {
+    let mut f = src.to_vec();
+    let Ok(movie) = mp4::read(&mut Cursor::new(src)) else { return f };
+    let Some(t) = movie.h264_track() else { return f };
+    for _ in 0..1 + rng.below(3) {
+        let s = t.samples[rng.below(t.samples.len())];
+        let (a, n) = (s.offset as usize, s.size as usize);
+        if n < 8 || a + n > f.len() {
+            continue;
+        }
+        // past the length field and the NAL header most of the time
+        let lo = if rng.below(4) == 0 { 0 } else { 5.min(n - 1) };
+        match rng.below(4) {
+            0 => {
+                for _ in 0..1 + rng.below(6) {
+                    let i = a + lo + rng.below(n - lo);
+                    f[i] ^= 1 << rng.below(8);
+                }
+            }
+            1 => {
+                let i = a + lo + rng.below(n - lo);
+                let len = (1 + rng.below(16)).min(a + n - i);
+                let v = [0xff, 0x00, 0x7f, 0x80, 0x01][rng.below(5)];
+                f[i..i + len].fill(v);
+            }
+            2 => {
+                for _ in 0..1 + rng.below(24) {
+                    let i = a + lo + rng.below(n - lo);
+                    f[i] = rng.next() as u8;
+                }
+            }
+            _ => {
+                // the tail of the picture replaced by noise
+                let i = a + lo + rng.below(n - lo);
+                for b in &mut f[i..a + n] {
+                    *b = rng.next() as u8;
+                }
+            }
+        }
+    }
+    f
+}
+
+/// What the software decoder made of a file: pictures decoded, pictures concealed, a checksum of every
+/// output frame, and failures inside the decoder (always 0 unless there is a bug).
+#[derive(Debug, Default, PartialEq, Eq)]
+struct SoftRun {
+    pictures: usize,
+    damaged: u64,
+    panics: u64,
+    checksum: u64,
+}
+
+/// The whole software path on one file with `threads` decoding threads.
+fn run_soft(file: &[u8], threads: usize) -> Result<SoftRun, String> {
+    let movie = mp4::read(&mut Cursor::new(file))?;
+    let t = movie.h264_track().ok_or("no track")?;
+    let avc = t.avc.as_ref().ok_or("no avcC")?;
+    let mut params = h264::Params::default();
+    for n in avc.sps.iter().chain(&avc.pps) {
+        params.add(n)?;
+    }
+    let mut dpb = h264::Dpb::new();
+    let mut dec: Option<soft::Decoder> = None;
+    let mut out = SoftRun { checksum: 0xcbf2_9ce4_8422_2325, ..Default::default() };
+    let mut cur = Cursor::new(file);
+    let mut buf = Vec::new();
+    let mut img = Vec::new();
+    let mut emit = |d: &soft::Decoder, done: &h264::Done, out: &mut SoftRun| {
+        for f in &done.output {
+            if let Some(fr) = d.frame(f.id) {
+                if let Some(fr) = fr.get() {
+                    fr.write_i420(d.visible, &mut img);
+                    for &b in &img {
+                        out.checksum = (out.checksum ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
+                    }
+                }
+            }
+        }
+    };
+    for s in &t.samples {
+        mp4::read_sample(&mut cur, s, &mut buf)?;
+        let nals = mp4::nal_units(&buf, avc.length_size)?;
+        let Some(pic) = h264::access_unit(&mut params, &nals)? else { continue };
+        if dec.is_none() {
+            let mut d = soft::Decoder::new(&pic.sps, pic.sps.dpb_frames() + 3)?;
+            d.set_threads(threads);
+            dec = Some(d);
+        }
+        let Some(d) = dec.as_mut() else { break };
+        let mut done = h264::Done::default();
+        let c = dpb.begin(&pic.sps, pic.nal, &pic.header, &mut done)?;
+        emit(d, &done, &mut out);
+        for id in done.released {
+            d.release(id);
+        }
+        let id = d.acquire().ok_or("surface pool ran dry (a leak)")?;
+        if let Err(e) = d.decode(&pic, &c, id) {
+            d.release(id);
+            return Err(e);
+        }
+        let done = dpb.finish(&c, id, s.pts);
+        emit(d, &done, &mut out);
+        for id in done.released {
+            d.release(id);
+        }
+        out.pictures += 1;
+    }
+    if let Some(d) = dec.as_mut() {
+        let done = dpb.flush();
+        emit(d, &done, &mut out);
+        d.wait_idle();
+        out.damaged = d.damaged();
+        out.panics = d.panics();
+    }
+    Ok(out)
+}
+
+/// The fixtures decode completely, with the samples FFmpeg's decoder gives (the checksums were taken when
+/// `examples/h264soft compare` found every frame of both files identical to FFmpeg's), and the same with
+/// several threads as with one.
+#[test]
+fn software_decoder_decodes_the_fixtures() {
+    let b = run_soft(mp4::tests::B64, 1).unwrap();
+    let p = run_soft(mp4::tests::P64, 1).unwrap();
+    assert_eq!((b.pictures, b.damaged, b.panics), (30, 0, 0));
+    assert_eq!((p.pictures, p.damaged, p.panics), (10, 0, 0));
+    println!("fixture checksums: {:#018x} {:#018x}", b.checksum, p.checksum);
+    assert_eq!((b.checksum, p.checksum), (B64_CHECKSUM, P64_CHECKSUM));
+    for threads in [2, 4] {
+        assert_eq!(run_soft(mp4::tests::B64, threads).unwrap(), b, "{threads} threads");
+        assert_eq!(run_soft(mp4::tests::P64, threads).unwrap(), p, "{threads} threads");
+    }
+}
+
+const B64_CHECKSUM: u64 = 0xf405_e5ee_f39d_3a0a;
+const P64_CHECKSUM: u64 = 0x180f_34b7_27c2_2166;
+
+/// Damaged files through the software decoder: each case runs on a worker thread with a time limit, so a
+/// hang is counted instead of stalling the test.
+#[test]
+fn software_decoder_mutation_loop() {
+    let cases = 6000usize;
+    let limit = Duration::from_secs(10);
+    let start = Instant::now();
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    type Job = (usize, Vec<u8>, usize);
+    type Outcome = (usize, std::thread::Result<Result<SoftRun, String>>);
+    let spawn = || {
+        let (jobs_tx, jobs_rx) = mpsc::channel::<Job>();
+        let (done_tx, done_rx) = mpsc::channel::<Outcome>();
+        std::thread::spawn(move || {
+            for (case, file, threads) in jobs_rx {
+                let r = std::panic::catch_unwind(|| run_soft(&file, threads));
+                if done_tx.send((case, r)).is_err() {
+                    break;
+                }
+            }
+        });
+        (jobs_tx, done_rx)
+    };
+    let (mut jobs, mut results) = spawn();
+    let mut rng = Rng(0x0123_4567_89ab_cdef);
+    let (mut clean, mut concealed, mut errors) = (0, 0, 0);
+    let (mut panics, mut hangs) = (Vec::new(), Vec::new());
+    let mut slowest = Duration::ZERO;
+    for case in 0..cases {
+        let src = if case % 2 == 0 { mp4::tests::B64 } else { mp4::tests::P64 };
+        // two in three cases damage only the coded pictures; every seventh case decodes with threads
+        let file = if case % 3 == 0 { mutate(src, &mut rng) } else { mutate_samples(src, &mut rng) };
+        let threads = if case % 7 == 0 { 3 } else { 1 };
+        let t0 = Instant::now();
+        jobs.send((case, file, threads)).unwrap();
+        match results.recv_timeout(limit) {
+            Ok((_, Ok(Ok(r)))) if r.panics > 0 => panics.push(case),
+            Ok((_, Ok(Ok(r)))) if r.damaged > 0 => concealed += 1,
+            Ok((_, Ok(Ok(_)))) => clean += 1,
+            Ok((_, Ok(Err(_)))) => errors += 1,
+            Ok((_, Err(_))) => panics.push(case),
+            Err(_) => {
+                // the worker is stuck in this case: leave it behind and go on with a new one
+                hangs.push(case);
+                (jobs, results) = spawn();
+            }
+        }
+        slowest = slowest.max(t0.elapsed());
+    }
+    std::panic::set_hook(hook);
+    println!(
+        "software decoder mutation loop: {cases} cases in {:.2} s (slowest {:.0} ms): {clean} decoded clean, {concealed} with concealed pictures, {errors} errors, {} panics, {} hangs",
+        start.elapsed().as_secs_f64(),
+        slowest.as_secs_f64() * 1000.0,
+        panics.len(),
+        hangs.len()
+    );
+    assert!(panics.is_empty(), "panics in cases {panics:?}");
+    assert!(hangs.is_empty(), "hangs in cases {hangs:?}");
+    // the controls: damage must be noticed in most cases, and some cases must still decode
+    assert!(concealed + errors > cases / 3, "the mutations should break many files ({concealed} concealed, {errors} errors)");
+    assert!(concealed > cases / 20, "damage inside pictures should reach the macroblock layer ({concealed} concealed)");
 }

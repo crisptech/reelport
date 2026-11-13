@@ -40,6 +40,7 @@ pub mod mp4;
 mod mutate;
 pub mod player;
 mod render;
+pub mod soft;
 mod sys;
 mod trace;
 
@@ -76,6 +77,9 @@ pub mod flags {
     pub const WINDOW_AFTER_DEVICE: u32 = 512;
     /// Decode and draw on the Intel graphics adapter (the first adapter with vendor id 0x8086).
     pub const INTEGRATED_GPU: u32 = 1024;
+    /// Decode on the processor with reelport's own H.264 decoder even when the graphics card could (it is
+    /// used without this flag when the graphics card cannot decode the stream).
+    pub const SOFTWARE: u32 = 2048;
 }
 
 pub enum Command {

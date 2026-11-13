@@ -225,6 +225,11 @@ impl Renderer {
     }
 
     /// Views of every slice of the decoder's texture array, and the colour constants.
+    /// The device and its context (the software decoder's pictures are copied to a texture through them).
+    pub fn device(&self) -> &Device {
+        &self.dev
+    }
+
     pub fn set_source(&mut self, texture: &Com, surfaces: u32, colour: &Colour, visible: (u32, u32)) -> Hr {
         self.views.clear();
         // SAFETY: views of an existing NV12 array within its slice count; the constant buffer is 64 bytes
@@ -422,6 +427,70 @@ pub fn fit(frame_w: u32, frame_h: u32, win_w: u32, win_h: u32) -> (f32, f32, f32
     let scale = (win_w as f32 / frame_w as f32).min(win_h as f32 / frame_h as f32);
     let (w, h) = ((frame_w as f32 * scale).round(), (frame_h as f32 * scale).round());
     (((win_w as f32 - w) / 2.0).floor(), ((win_h as f32 - h) / 2.0).floor(), w, h)
+}
+
+/// The texture the software decoder's pictures are copied into for drawing: NV12 of the coded size, written
+/// whole for each picture shown.
+pub struct Upload {
+    pub texture: Com,
+    coded: (u32, u32),
+}
+
+impl Upload {
+    pub fn new(device: &Com, coded: (u32, u32)) -> Result<Upload, String> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: coded.0,
+            Height: coded.1,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_NV12,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DYNAMIC,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE,
+            CPUAccessFlags: D3D11_CPU_ACCESS_WRITE,
+            MiscFlags: 0,
+        };
+        let mut texture = Com::null();
+        // SAFETY: CreateTexture2D on a live device with a valid description and no initial data
+        unsafe {
+            let make: unsafe extern "system" fn(*mut c_void, *const D3D11_TEXTURE2D_DESC, *const c_void, *mut *mut c_void) -> i32 =
+                device.method(slot::DEV_CREATE_TEXTURE2D);
+            check(make(device.0, &desc, null(), &mut texture.0), "CreateTexture2D (software pictures)")?;
+        }
+        Ok(Upload { texture, coded })
+    }
+
+    /// Copies a picture in: `luma(row)` and `chroma(row)` give the rows of the coded picture (chroma as
+    /// separate Cb and Cr rows of half the width).
+    pub fn write<'a>(&self, context: &Com, luma: impl Fn(usize) -> &'a [u8], chroma: impl Fn(usize) -> (&'a [u8], &'a [u8])) -> Hr {
+        let (w, h) = (self.coded.0 as usize, self.coded.1 as usize);
+        // SAFETY: the texture is mapped for writing; every row written lies inside its pitch and height
+        // (NV12: `h` luma rows, then `h / 2` rows of interleaved chroma, all `RowPitch` apart)
+        unsafe {
+            let map: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, u32, *mut D3D11_MAPPED_SUBRESOURCE) -> i32 =
+                context.method(slot::CTX_MAP);
+            let mut m = D3D11_MAPPED_SUBRESOURCE { pData: null_mut(), RowPitch: 0, DepthPitch: 0 };
+            check(map(context.0, self.texture.0, 0, D3D11_MAP_WRITE_DISCARD, 0, &mut m), "Map (software pictures)")?;
+            let pitch = m.RowPitch as usize;
+            let base = m.pData as *mut u8;
+            if !base.is_null() && pitch >= w {
+                for y in 0..h {
+                    let src = luma(y);
+                    let n = src.len().min(w);
+                    std::slice::from_raw_parts_mut(base.add(y * pitch), n).copy_from_slice(&src[..n]);
+                }
+                let uv = base.add(pitch * h);
+                for y in 0..h / 2 {
+                    let (cb, cr) = chroma(y);
+                    let dst = std::slice::from_raw_parts_mut(uv.add(y * pitch), w);
+                    crate::soft::simd::interleave(dst, cb, cr);
+                }
+            }
+            let unmap: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) = context.method(slot::CTX_UNMAP);
+            unmap(context.0, self.texture.0, 0);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
