@@ -103,6 +103,11 @@ impl<'a> Bits<'a> {
     pub fn more_data(&self) -> bool {
         self.pos < self.end
     }
+
+    /// Bits read so far.
+    pub fn pos(&self) -> usize {
+        self.pos
+    }
 }
 
 // ---- NAL units -------------------------------------------------------------------------------------------------

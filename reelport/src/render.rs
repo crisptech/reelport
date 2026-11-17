@@ -137,7 +137,14 @@ pub struct Colour {
 
 /// The conversion for an H.264 stream: matrix_coefficients and video_full_range_flag from the VUI; when
 /// the stream does not say, BT.709 for HD sizes (720 lines and up) and BT.601 below, limited range.
+#[cfg(test)]
 pub fn colour(matrix: u8, full_range: bool, visible: (u32, u32, u32, u32), coded: (u32, u32)) -> Colour {
+    colour_bits(matrix, full_range, visible, coded, 8)
+}
+
+/// The same for `bits` per sample: 8 (NV12, sampled as R8/R8G8) or 10 (P010, sampled as R16/R16G16, the value
+/// in the top 10 bits). A sample s in 0..1 is code value s * k, with k = 255 for 8 bits and 65535 / 64 for 10.
+pub fn colour_bits(matrix: u8, full_range: bool, visible: (u32, u32, u32, u32), coded: (u32, u32), bits: u32) -> Colour {
     let (x, y, w, h) = visible;
     let (kr, kb) = match matrix {
         1 => (0.2126, 0.0722),
@@ -149,7 +156,13 @@ pub fn colour(matrix: u8, full_range: bool, visible: (u32, u32, u32, u32), coded
         _ => (0.299, 0.114),
     };
     let kg = 1.0 - kr - kb;
-    let (sy, oy, sc, oc) = if full_range { (1.0, 0.0, 1.0, -128.0 / 255.0) } else { (255.0 / 219.0, -16.0 / 219.0, 255.0 / 224.0, -128.0 / 224.0) };
+    let (k, m) = if bits == 8 { (255.0, 1.0) } else { (65535.0 / (1u32 << (16 - bits)) as f64, (1u32 << (bits - 8)) as f64) };
+    let max = ((1u32 << bits) - 1) as f64;
+    let (sy, oy, sc, oc) = if full_range {
+        (k / max, 0.0, k / max, -((1u32 << (bits - 1)) as f64) / max)
+    } else {
+        (k / (219.0 * m), -16.0 / 219.0, k / (224.0 * m), -128.0 / 224.0)
+    };
     let (rv, gu, gv, bu) = (2.0 * (1.0 - kr), 2.0 * kb * (1.0 - kb) / kg, 2.0 * kr * (1.0 - kr) / kg, 2.0 * (1.0 - kb));
     let f = |v: f64| v as f32;
     Colour {
@@ -230,7 +243,8 @@ impl Renderer {
         &self.dev
     }
 
-    pub fn set_source(&mut self, texture: &Com, surfaces: u32, colour: &Colour, visible: (u32, u32)) -> Hr {
+    pub fn set_source(&mut self, texture: &Com, surfaces: u32, format: u32, colour: &Colour, visible: (u32, u32)) -> Hr {
+        let planes = if format == DXGI_FORMAT_P010 { [DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16G16_UNORM] } else { [DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM] };
         self.views.clear();
         // SAFETY: views of an existing NV12 array within its slice count; the constant buffer is 64 bytes
         unsafe {
@@ -238,7 +252,7 @@ impl Renderer {
                 self.dev.device.method(slot::DEV_CREATE_SHADER_RESOURCE_VIEW);
             for i in 0..surfaces {
                 let mut pair = (Com::null(), Com::null());
-                for (format, out) in [(DXGI_FORMAT_R8_UNORM, &mut pair.0), (DXGI_FORMAT_R8G8_UNORM, &mut pair.1)] {
+                for (format, out) in [(planes[0], &mut pair.0), (planes[1], &mut pair.1)] {
                     let d = D3D11_SHADER_RESOURCE_VIEW_DESC {
                         Format: format,
                         ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2DARRAY,

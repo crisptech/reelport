@@ -1,11 +1,13 @@
-//! Playback on the render thread: demuxed samples go through the H.264 bookkeeping (h264) to the graphics
-//! card's decoder (dxva); decoded pictures wait in display order in a short queue and are presented on the
-//! vertical blank once the clock (the sound device's) reaches them. Pictures never leave the graphics card.
-//! When the graphics card cannot decode the stream (or software decoding is asked for), reelport's own
-//! decoder (soft) decodes on the processor and each picture shown is copied to a texture.
+//! Playback on the render thread: frames read by the MP4 or Matroska reader (demux) go through the codec's
+//! bookkeeping (h264, hevc) to the graphics card's decoder (dxva); decoded pictures wait in display order in a
+//! short queue and are presented on the vertical blank once the clock (the sound device's) reaches them.
+//! Pictures never leave the graphics card. When the graphics card cannot decode an H.264 stream (or software
+//! decoding is asked for), reelport's own decoder (soft) decodes on the processor and each picture shown is
+//! copied to a texture. HEVC has no software decoder: a graphics card that cannot decode it stops the file.
 
 use crate::clock::{Clock, Sound};
-use crate::{dxva, flags, h264, mp4, render, soft, Command, Shared};
+use crate::demux::{Codec, Demuxer, Video};
+use crate::{dxva, flags, h264, hevc, mp4, render, soft, Command, Shared};
 use std::collections::VecDeque;
 use std::fs::File;
 use std::path::Path;
@@ -19,32 +21,95 @@ const AHEAD: usize = 3;
 /// a seek's first picture.
 const EXTRA_SURFACES: u32 = 1 + AHEAD as u32 + 1 + 1 + 1;
 
-/// An opened file: the H.264 track, its parameter sets and the first sample, read on the loader thread.
+/// The codec's bookkeeping: parameter sets and the decoded picture buffer.
+pub enum Book {
+    H264 { params: h264::Params, sps: Box<h264::Sps>, dpb: h264::Dpb, length_size: u8 },
+    Hevc { params: hevc::Params, sps: Box<hevc::Sps>, dpb: hevc::Dpb, length_size: u8 },
+}
+
+impl Book {
+    /// Colour as the stream says it (matrix coefficients, full range) and the bits per sample.
+    fn colour(&self) -> (u8, bool, u32) {
+        match self {
+            Book::H264 { sps, .. } => (sps.vui.matrix, sps.vui.full_range, 8),
+            Book::Hevc { sps, .. } => (sps.matrix, sps.full_range, sps.bit_depth_luma as u32),
+        }
+    }
+
+    /// Forgets the decoded pictures (a seek); returns the surfaces they held.
+    fn clear(&mut self) -> Vec<u32> {
+        match self {
+            Book::H264 { dpb, .. } => dpb.clear(),
+            Book::Hevc { dpb, .. } => dpb.clear(),
+        }
+    }
+
+    /// End of stream: every waiting picture in output order as (surface, tag), and the surfaces let go.
+    fn flush(&mut self) -> (Vec<(u32, i64)>, Vec<u32>) {
+        match self {
+            Book::H264 { dpb, .. } => {
+                let d = dpb.flush();
+                (d.output.iter().map(|f| (f.id, f.tag)).collect(), d.released)
+            }
+            Book::Hevc { dpb, .. } => {
+                let d = dpb.flush();
+                (d.output.iter().map(|f| (f.id, f.tag)).collect(), d.released)
+            }
+        }
+    }
+}
+
+/// An opened file: the reader, the video track, the codec's parameter sets and the first frame, read on the
+/// loader thread.
 pub struct Source {
     pub file: File,
-    pub track: mp4::Track,
-    pub params: h264::Params,
-    pub sps: h264::Sps,
-    pub first: Vec<u8>,
+    pub demux: Demuxer,
+    pub video: Video,
+    pub book: Book,
+    pub first: Option<(Vec<u8>, i64)>,
+}
+
+/// Parameter sets from the configuration record, then from the first frame (streams that carry them in-band).
+fn hevc_book(config: &[u8], first: &[u8]) -> Result<Book, String> {
+    let c = hevc::parse_hvcc(config)?;
+    let mut params = hevc::Params::default();
+    for nal in &c.nals {
+        params.add(nal)?;
+    }
+    for nal in mp4::nal_units(first, c.length_size)? {
+        if matches!(hevc::nal_header(nal)?.kind, hevc::SPS_NUT | hevc::PPS_NUT) {
+            params.add(nal)?;
+        }
+    }
+    let sps = params.sps.iter().flatten().next().cloned().ok_or("the HEVC stream has no sequence parameter set")?;
+    hevc::check_supported(&sps)?;
+    Ok(Book::Hevc { params, sps: Box::new(sps), dpb: hevc::Dpb::new(), length_size: c.length_size })
 }
 
 pub fn open(path: &Path, mark: &dyn Fn(&str)) -> Result<Source, String> {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let mut file = File::open(path).map_err(|e| format!("can't open {name}: {e}"))?;
     mark("file opened");
-    let movie = mp4::read(&mut file).map_err(|e| format!("{name}: {e}"))?;
+    let (mut demux, video) = Demuxer::open(&mut file).map_err(|e| format!("{name}: {e}"))?;
     mark("movie read");
-    let track = movie.h264_track().cloned().ok_or_else(|| format!("{name} has no H.264 video track"))?;
-    let avc = track.avc.clone().ok_or("no avcC")?;
-    let mut params = h264::Params::default();
-    for nal in avc.sps.iter().chain(&avc.pps) {
-        params.add(nal)?;
-    }
-    let sps = h264::parse_sps(&avc.sps[0])?;
     let mut first = Vec::new();
-    mp4::read_sample(&mut file, &track.samples[0], &mut first)?;
+    let packet = demux.next(&mut file, &mut first).map_err(|e| format!("{name}: {e}"))?.ok_or_else(|| format!("{name}: the video track is empty"))?;
     mark("first sample demuxed");
-    Ok(Source { file, track, params, sps, first })
+    let book = match video.codec {
+        Codec::H264 => {
+            let avc = mp4::parse_avcc(&video.config).map_err(|e| format!("{name}: {e}"))?;
+            let mut params = h264::Params::default();
+            for nal in avc.sps.iter().chain(&avc.pps) {
+                params.add(nal)?;
+            }
+            let sps = h264::parse_sps(&avc.sps[0])?;
+            Book::H264 { params, sps: Box::new(sps), dpb: h264::Dpb::new(), length_size: avc.length_size }
+        }
+        Codec::Hevc => hevc_book(&video.config, &first).map_err(|e| format!("{name}: {e}"))?,
+        Codec::Vp9 => return Err(format!("{name}: VP9 ({}) is not decoded yet (decoding it on the graphics card needs Microsoft's DXVA VP9 specification)", video.container)),
+        Codec::Av1 => return Err(format!("{name}: AV1 ({}) is not decoded yet", video.container)),
+    };
+    Ok(Source { file, demux, video, book, first: Some((first, packet.pts)) })
 }
 
 /// The decoder in use: the graphics card's, or reelport's own on the processor (with the texture its
@@ -85,6 +150,12 @@ impl Dec {
             Dec::Sw(d, _) => d.decode(pic, cur, id),
         }
     }
+    pub fn decode_hevc(&mut self, pic: &hevc::Picture, cur: &hevc::Current, id: u32) -> Result<(), String> {
+        match self {
+            Dec::Hw(d) => d.decode_hevc(pic, cur, id),
+            Dec::Sw(..) => Err("reelport has no software HEVC decoder".into()),
+        }
+    }
     pub fn made_for(&self) -> (u32, u32, u32) {
         match self {
             Dec::Hw(d) => d.made_for,
@@ -101,6 +172,13 @@ impl Dec {
         match self {
             Dec::Hw(d) => d.coded,
             Dec::Sw(d, _) => d.coded,
+        }
+    }
+    /// The surface format (NV12 or P010).
+    pub fn format(&self) -> u32 {
+        match self {
+            Dec::Hw(d) => d.format,
+            Dec::Sw(..) => crate::sys::DXGI_FORMAT_NV12,
         }
     }
     pub fn label(&self) -> String {
@@ -144,39 +222,40 @@ pub struct Pic {
     pub pts: f64,
 }
 
-/// Decoding state: the next sample, the decoded picture buffer, the decoder and the display queue.
+fn seconds(ns: i64) -> f64 {
+    ns as f64 / 1e9
+}
+
+/// Decoding state: the reader's position, the codec's bookkeeping, the decoder and the display queue.
 pub struct Stream {
     pub src: Source,
-    pub dpb: h264::Dpb,
     pub dec: Dec,
-    next: usize,
     buf: Vec<u8>,
     /// Decoded pictures in display order, each holding its surface once.
     pub queue: VecDeque<Pic>,
     /// Pictures that come out earlier than this are not shown (a seek's way to the exact frame).
     pub skip_before: f64,
     pub eos: bool,
+    started: bool,
     last_out: f64,
     pub order_errors: u64,
     pub decoded: u64,
-    /// Non-reference pictures before a seek's target, not decoded.
+    /// Pictures before a seek's target that nothing refers to, not decoded.
     pub skipped: u64,
     pub frame: f64,
 }
 
 impl Stream {
-    pub fn new(mut src: Source, dec: Dec) -> Stream {
-        let frame = src.track.frame_seconds().max(1e-3);
-        let buf = std::mem::take(&mut src.first);
+    pub fn new(src: Source, dec: Dec) -> Stream {
+        let frame = src.video.frame.max(1e-3);
         Stream {
             src,
-            dpb: h264::Dpb::new(),
             dec,
-            next: 0,
-            buf,
+            buf: Vec::new(),
             queue: VecDeque::new(),
             skip_before: f64::NEG_INFINITY,
             eos: false,
+            started: false,
             last_out: f64::NEG_INFINITY,
             order_errors: 0,
             decoded: 0,
@@ -185,27 +264,38 @@ impl Stream {
         }
     }
 
+    pub fn duration(&self) -> f64 {
+        self.src.video.duration
+    }
+
     /// Starts decoding again at the keyframe at or before `t`; returns that keyframe's presentation time.
-    pub fn restart_at(&mut self, t: f64) -> f64 {
-        for id in self.dpb.clear() {
+    pub fn restart_at(&mut self, t: f64) -> Result<f64, String> {
+        for id in self.src.book.clear() {
             self.dec.release(id);
         }
         while let Some(p) = self.queue.pop_front() {
             self.dec.release(p.surface);
         }
-        let key = self.src.track.keyframe_at_or_before(t).unwrap_or(0);
-        if key != 0 || self.next != 0 {
-            self.buf.clear();
-        }
-        self.next = key;
         self.eos = false;
         self.last_out = f64::NEG_INFINITY;
-        self.src.track.seconds(self.src.track.samples[key].pts)
+        // the first frame read at open is the first keyframe: keep it when starting from there
+        if !self.started {
+            if let Some((_, pts)) = &self.src.first {
+                if t <= seconds(*pts) {
+                    self.started = true;
+                    return Ok(seconds(*pts));
+                }
+            }
+        }
+        self.started = true;
+        self.src.first = None;
+        self.src.demux.seek(&mut self.src.file, t)
     }
 
-    fn take(&mut self, done: h264::Done) {
-        for f in done.output {
-            let pts = self.src.track.seconds(f.tag);
+    /// Output frames (surface, tag) go to the display queue; released surfaces back to the decoder.
+    fn take(&mut self, output: Vec<(u32, i64)>, released: Vec<u32>) {
+        for (id, tag) in output {
+            let pts = seconds(tag);
             if pts < self.skip_before {
                 continue;
             }
@@ -213,32 +303,38 @@ impl Stream {
                 self.order_errors += 1;
             }
             self.last_out = pts;
-            self.dec.retain(f.id);
-            self.queue.push_back(Pic { surface: f.id, pts });
+            self.dec.retain(id);
+            self.queue.push_back(Pic { surface: id, pts });
         }
-        for id in done.released {
+        for id in released {
             self.dec.release(id);
         }
     }
 
-    /// Decodes the next sample; returns the surface it went to (None at the end, where the remaining
-    /// pictures are output).
+    /// Decodes the next frame; returns the surface it went to (None at the end, where the remaining
+    /// pictures are output, or when the frame gave no picture).
     pub fn decode_next(&mut self) -> Result<Option<Pic>, String> {
         loop {
-            let Some(&sample) = self.src.track.samples.get(self.next) else {
-                if !self.eos {
-                    let d = self.dpb.flush();
-                    self.take(d);
-                    self.eos = true;
+            let (mut buf, tag) = match self.src.first.take() {
+                Some(f) => f,
+                None => {
+                    let mut buf = std::mem::take(&mut self.buf);
+                    buf.clear();
+                    match self.src.demux.next(&mut self.src.file, &mut buf)? {
+                        Some(p) => (buf, p.pts),
+                        None => {
+                            self.buf = buf;
+                            if !self.eos {
+                                let (out, released) = self.src.book.flush();
+                                self.take(out, released);
+                                self.eos = true;
+                            }
+                            return Ok(None);
+                        }
+                    }
                 }
-                return Ok(None);
             };
-            self.next += 1;
-            let mut buf = std::mem::take(&mut self.buf);
-            if buf.is_empty() || self.next != 1 {
-                mp4::read_sample(&mut self.src.file, &sample, &mut buf)?;
-            }
-            let r = self.decode_sample(&buf, sample.pts);
+            let r = self.decode_sample(&buf, tag);
             buf.clear();
             self.buf = buf;
             if let Some(p) = r? {
@@ -248,45 +344,105 @@ impl Stream {
     }
 
     fn decode_sample(&mut self, data: &[u8], tag: i64) -> Result<Option<Pic>, String> {
-        let avc = self.src.track.avc.as_ref().ok_or("no avcC")?;
-        let nals = mp4::nal_units(data, avc.length_size)?;
-        let Some(pic) = h264::access_unit(&mut self.src.params, &nals)? else { return Ok(None) };
-        if pic.nal.ref_idc == 0 && self.src.track.seconds(tag) < self.skip_before {
-            // on the way to a seek's target: nothing refers to this picture and it is not shown
-            self.skipped += 1;
-            return Ok(None);
+        let pts = seconds(tag);
+        let surface;
+        match &mut self.src.book {
+            Book::H264 { params, dpb, length_size, .. } => {
+                let nals = mp4::nal_units(data, *length_size)?;
+                let Some(pic) = h264::access_unit(params, &nals)? else { return Ok(None) };
+                if pic.nal.ref_idc == 0 && pts < self.skip_before {
+                    // on the way to a seek's target: nothing refers to this picture and it is not shown
+                    self.skipped += 1;
+                    return Ok(None);
+                }
+                if dxva::shape(&pic.sps) != self.dec.made_for() {
+                    return Err("the picture size changes inside the stream (not supported yet)".into());
+                }
+                let mut done = h264::Done::default();
+                let cur = dpb.begin(&pic.sps, pic.nal, &pic.header, &mut done)?;
+                let (out, rel) = (done.output.iter().map(|f| (f.id, f.tag)).collect(), done.released);
+                self.take(out, rel);
+                let id = self.dec.acquire().ok_or("no free decode surface")?;
+                if let Err(e) = self.dec.decode(&pic, &cur, id) {
+                    self.dec.release(id);
+                    return Err(e);
+                }
+                self.decoded += 1;
+                surface = id;
+                let Book::H264 { dpb, .. } = &mut self.src.book else { unreachable!() };
+                let done = dpb.finish(&cur, id, tag);
+                self.take(done.output.iter().map(|f| (f.id, f.tag)).collect(), done.released);
+            }
+            Book::Hevc { params, dpb, length_size, .. } => {
+                let nals = mp4::nal_units(data, *length_size)?;
+                let Some(pic) = hevc::access_unit(params, &nals)? else { return Ok(None) };
+                if pic.nal.is_slnr() && pic.sps.max_sub_layers_minus1 == 0 && pts < self.skip_before {
+                    // a sub-layer non-reference picture in a single-layer stream: nothing refers to it
+                    self.skipped += 1;
+                    return Ok(None);
+                }
+                if hevc_shape(&pic.sps) != self.dec.made_for() {
+                    return Err(format!(
+                        "the picture size changes inside the stream to {}x{} (not supported yet)",
+                        pic.sps.width, pic.sps.height
+                    ));
+                }
+                let mut done = hevc::Done::default();
+                let begun = dpb.begin(&pic, &mut done)?;
+                let (out, rel) = (done.output.iter().map(|f| (f.id, f.tag)).collect(), done.released);
+                self.take(out, rel);
+                let Some(cur) = begun else {
+                    // a leading picture that cannot be decoded after a seek (RASL), or one before the first keyframe
+                    self.skipped += 1;
+                    return Ok(None);
+                };
+                let id = self.dec.acquire().ok_or("no free decode surface")?;
+                if let Err(e) = self.dec.decode_hevc(&pic, &cur, id) {
+                    self.dec.release(id);
+                    return Err(e);
+                }
+                self.decoded += 1;
+                surface = id;
+                let Book::Hevc { dpb, .. } = &mut self.src.book else { unreachable!() };
+                let done = dpb.finish(&cur, id, tag);
+                self.take(done.output.iter().map(|f| (f.id, f.tag)).collect(), done.released);
+            }
         }
-        if dxva::shape(&pic.sps) != self.dec.made_for() {
-            return Err("the picture size changes inside the stream (not supported yet)".into());
-        }
-        let mut done = h264::Done::default();
-        let cur = self.dpb.begin(&pic.sps, pic.nal, &pic.header, &mut done)?;
-        self.take(done);
-        let id = self.dec.acquire().ok_or("no free decode surface")?;
-        if let Err(e) = self.dec.decode(&pic, &cur, id) {
-            self.dec.release(id);
-            return Err(e);
-        }
-        self.decoded += 1;
-        let done = self.dpb.finish(&cur, id, tag);
-        self.take(done);
-        Ok(Some(Pic { surface: id, pts: self.src.track.seconds(tag) }))
+        Ok(Some(Pic { surface, pts }))
     }
+}
+
+/// Picture size and DPB need of an HEVC SPS, compared to decide whether a decoder still fits.
+fn hevc_shape(sps: &hevc::Sps) -> (u32, u32, u32) {
+    (sps.width, sps.height, sps.dpb_frames())
 }
 
 /// Makes the decoder and the stream for an opened source on a device.
 pub fn stream_for(dev: &render::Device, src: Source, f: u32) -> Result<Stream, String> {
     let mut why = String::new();
+    let sps = match &src.book {
+        Book::H264 { sps, .. } => (**sps).clone(),
+        Book::Hevc { sps, .. } => {
+            if f & flags::SOFTWARE != 0 {
+                return Err("reelport has no software HEVC decoder (the graphics card decodes HEVC)".into());
+            }
+            let profile = if sps.bit_depth_luma == 10 { dxva::HEVC_MAIN10 } else { dxva::HEVC_MAIN };
+            let coded = (sps.width.next_multiple_of(16), sps.height.next_multiple_of(16));
+            let dec = dxva::Decoder::new_for(&dev.device, &dev.context, &profile, coded, sps.visible(), sps.dpb_frames() + EXTRA_SURFACES, hevc_shape(sps), &dev.adapter)
+                .map_err(|e| format!("{e} (reelport has no software HEVC decoder)"))?;
+            return Ok(Stream::new(src, Dec::Hw(dec)));
+        }
+    };
     if f & flags::SOFTWARE == 0 {
-        match dxva::Decoder::new(&dev.device, &dev.context, &src.sps, EXTRA_SURFACES, &dev.adapter) {
+        match dxva::Decoder::new(&dev.device, &dev.context, &sps, EXTRA_SURFACES, &dev.adapter) {
             Ok(dec) => return Ok(Stream::new(src, Dec::Hw(dec))),
             Err(e) => why = e,
         }
     }
     // reelport's own decoder: asked for, or the graphics card cannot decode this stream
-    let mut dec = soft::Decoder::new(&src.sps, src.sps.dpb_frames() + EXTRA_SURFACES).map_err(|e| if why.is_empty() { e } else { format!("{why}; {e}") })?;
+    let mut dec = soft::Decoder::new(&sps, sps.dpb_frames() + EXTRA_SURFACES).map_err(|e| if why.is_empty() { e } else { format!("{why}; {e}") })?;
     // enough threads to keep up with the picture rate, no more (each one costs a little)
-    let rate = (src.sps.width_mbs * src.sps.height_mbs()) as f64 / src.track.frame_seconds().max(1e-3);
+    let rate = (sps.width_mbs * sps.height_mbs()) as f64 / src.video.frame.max(1e-3);
     dec.set_threads(if rate > 1.0e6 {
         4
     } else if rate > 4.0e5 {
@@ -323,23 +479,27 @@ pub fn run(shared: &Shared) -> Result<(), String> {
         (s.hwnd, s.source.take())
     };
     let src = src.ok_or("no source")?.map_err(|e| format!("open failed: {e}"))?;
-    let sps = src.sps.clone();
+    let (matrix, full_range, bits) = src.book.colour();
+    // the container says what the stream leaves unspecified (matrix coefficients 2)
+    let matrix = if matrix == 2 { src.video.matrix.unwrap_or(2) } else { matrix };
+    let full_range = full_range || src.video.full_range == Some(true);
+    let reader = src.demux.describe();
     let mut st = stream_for(r.device(), src, f)?;
     shared.mark("decoder ready");
     let visible = st.dec.visible();
-    let colour = render::colour(sps.vui.matrix, sps.vui.full_range, visible, st.dec.coded());
+    let colour = render::colour_bits(matrix, full_range, visible, st.dec.coded(), if st.dec.format() == crate::sys::DXGI_FORMAT_P010 { bits.max(10) } else { 8 });
     {
         let (texture, slices) = st.dec.source();
-        r.set_source(texture, slices, &colour, (visible.2, visible.3))?;
+        r.set_source(texture, slices, st.dec.format(), &colour, (visible.2, visible.3))?;
     }
     let black = f & flags::BLACK != 0;
     if let Ok(mut s) = shared.stats.lock() {
-        s.decoder = st.dec.label();
-        s.duration = st.src.track.duration_seconds();
+        s.decoder = format!("{}; {} {}", st.dec.label(), st.src.video.codec.name(), reader);
+        s.duration = st.duration();
         s.size = (visible.2, visible.3);
     }
     // the first picture: the first keyframe, shown as soon as it is decoded
-    let start = st.restart_at(0.0);
+    let start = st.restart_at(0.0)?;
     let first = loop {
         match st.decode_next()? {
             Some(p) => break p,
@@ -511,8 +671,8 @@ impl Playback {
 
     /// Shows the keyframe at or before `t` at once, then decodes on to the frame for `t` and shows that.
     fn seek(&mut self, shared: &Shared, r: &mut render::Renderer, t: f64, at: Instant) -> Result<(), String> {
-        let t = t.clamp(0.0, (self.st.src.track.duration_seconds() - self.st.frame).max(0.0));
-        let key = self.st.restart_at(t);
+        let t = t.clamp(0.0, (self.st.duration() - self.st.frame).max(0.0));
+        let key = self.st.restart_at(t)?;
         self.st.skip_before = t - self.st.frame / 2.0;
         let preview = loop {
             match self.st.decode_next()? {
@@ -565,7 +725,7 @@ pub fn decode_frames(path: &Path, start: f64, count: u32, f: u32, mut each: impl
     let dev = render::create_device(f, &|_| {})?;
     let src = open(path, &|_| {})?;
     let mut st = stream_for(&dev, src, f)?;
-    st.restart_at(start);
+    st.restart_at(start)?;
     st.skip_before = start - 1e-6;
     let vis = st.dec.visible();
     let (w, h) = (vis.2, vis.3);

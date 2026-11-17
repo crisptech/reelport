@@ -2,17 +2,87 @@
 
 A media library for playing sound and video on Windows without FFmpeg, for Latheport 2.0.
 
-**Status: M3, one format, two decoders.** reelport plays **H.264 video in MP4**: its own MP4 reader and H.264
-bookkeeping, and either
+**Status: M6 stage 1, two video codecs in three containers.** reelport plays **H.264 and HEVC video in MP4,
+Matroska (.mkv) and WebM**: its own MP4 and Matroska readers, its own H.264 and HEVC bookkeeping, and
 
 - decoding on the graphics card through Direct3D 11 video (D3D11VA), the decoded pictures staying on the card
-  from the decoder to the screen (the default), or
+  from the decoder to the screen (the default; H.264, HEVC Main and HEVC Main 10), or
 - its own **software H.264 decoder**, written from the ITU-T H.264 standard, when the graphics card cannot decode
-  the stream or when it is asked for (flag 2048). Each picture shown is then copied to a texture for the same
-  renderer.
+  an H.264 stream or when it is asked for (flag 2048). Each picture shown is then copied to a texture for the
+  same renderer. There is no software HEVC decoder: a graphics card that cannot decode HEVC stops the file with
+  a message that says so.
 
 Pictures are shown on the vertical blank against the sound device's clock. **Sound is not decoded yet**: the
-clock runs on a stream of silence. Other codecs and containers are not supported yet.
+clock runs on a stream of silence. **VP9 and AV1 are not decoded yet**: their tracks are found and named, and
+the file stops with a message (see "Not yet" below).
+
+## Matroska and WebM
+
+The Matroska reader is written from IETF RFC 9559. It reads the EBML header, the Segment with its SeekHead, Info
+(timestamp scale, duration) and Tracks (every track's codec ID and private data, the video fields: size,
+cropping, interlacing, colour; the audio fields: sampling rate, channels, bit depth; kept for the audio stages
+to come), and the Clusters with SimpleBlocks and BlockGroups in all four lacing modes (none, Xiph, EBML, fixed
+size), as playback reaches them: a long film is not indexed when it opens.
+
+Seeking uses the file's Cues. A file without Cues (a live recording, say) is seeked by scanning the Clusters'
+element headers from the nearest keyframe seen so far, which reads more of the file on a long jump forward.
+Clusters of unknown size are read too. Refused with a message: element sizes beyond their parent or the file,
+IDs longer than 4 octets or sizes longer than 8, unknown sizes outside the Segment and Clusters, more than 128
+tracks, header elements over 64 MB, compressed or encrypted tracks (ContentEncoding) and interlaced video. 6000
+damaged copies of the test files went through the readers and the HEVC bookkeeping in the tests: 0 panics,
+0 hangs, 0 lost surfaces.
+
+MP4 files now give their HEVC (`hvc1`, `hev1`), VP9 (`vp09`) and AV1 (`av01`) tracks as well.
+
+## HEVC on the graphics card
+
+HEVC Main and Main 10 (4:2:0, 8 or 10 bits) are decoded through D3D11VA with the short slice format. reelport
+reads the parameter sets (with scaling lists), the slice headers as far as the reference picture set, works out
+picture order counts, the reference picture sets and their marking, and the output order (ITU-T H.265 clauses
+8.3.1, 8.3.2 and C.5.2), and hands the accelerator its picture parameters. Leading pictures that cannot be
+decoded after a seek to an open-GOP keyframe (RASL pictures) are skipped, as the standard says.
+
+10-bit pictures are decoded into P010 surfaces and stay 10-bit up to the shader, which converts them to RGB in
+floating point with the stream's matrix and range; the swap chain is 8 bits per channel (B8G8R8A8), so the
+result is rounded to 8 bits there, without dithering. HDR output comes in a later stage.
+
+Refused by name: 4:0:0, 4:2:2 and 4:4:4, other bit depths (the range extensions), a picture size that changes
+inside the stream, and streams whose graphics card offers no HEVC decoding.
+
+Decoded frames are bit-exact with FFmpeg's: 4800 of 4800 frames over 11 files (H.264 and HEVC, MP4 and
+Matroska, 8 and 10 bits, a live recording without Cues; the first 300 frames and 50 frames at two or three
+positions in the middle of a keyframe interval) on the RTX 4060, 720 of 720 HEVC frames on the Intel UHD 770
+(6 files, 120 frames each), and the corpus's 4 reference frames. On WARP (a Direct3D device without video
+decoding) HEVC stops with a message and H.264 falls back to the software decoder.
+
+### Measured (M6: HEVC in Matroska against VLC 3.0.24)
+
+VLC 3.0.24 and reelport (in the PyInstaller + PySide6 host) taking turns per file, read off the screen, the same
+way as M2 below: first frame, median of 9 launches; seek, median of 8 seeks to far-apart seconds (the first
+picture on screen, then the exact frame); CPU as % of one core by cycle counts and private memory over 55 s of
+playback. RTX 4060, i5-12600K, Windows 11.
+
+| file | player | first frame | seek: first picture | seek: exact frame | CPU | memory | dropped |
+|---|---|---|---|---|---|---|---|
+| HEVC 1080p30 | VLC 3.0.24 | 562 ms | 105 ms | 105 ms | 5.9 % | 89 MB | 0 of 1644 |
+| | reelport | **332 ms** | **7.5 ms** | **10.6 ms** | **1.8 %** | **37 MB** | 0 of 1650 |
+| HEVC 1080p60 | VLC 3.0.24 | 571 ms | 66 ms | 79 ms | 9.3 % | 94 MB | 0 of 3290 |
+| | reelport | **339 ms** | **5.8 ms** | **10.4 ms** | **3.1 %** | **38 MB** | 0 of 3300 |
+| HEVC 2160p60 | VLC 3.0.24 | 601 ms | 104 ms | 104 ms | 9.9 % | 226 MB | 0 of 3295 |
+| | reelport | **342 ms** | **5.9 ms** | **9.8 ms** | **3.0 %** | **47 MB** | 0 of 3300 |
+
+The 1080p60 and 2160p60 rows are from a second run of those files: in the first, the screen reads failed their
+controls for both players (VLC's seeks read 2 to 7 s, and a reelport first frame read 163 ms, sooner than any
+launch can draw). The time code on screen against `rp_position` (20 s, then a seek to 23 s) stayed within 17 to
+34 ms in 5 of 8 runs; in the other 3 the screen read 0 s throughout (twice on 2160p60, once on 1080p60) while
+playback went on. The cause is not found yet; 13 of 13 further loops of those screen reads were within 0.5 s.
+
+## Not yet
+
+- **VP9** is found in WebM, Matroska and MP4 but not decoded: decoding it on the graphics card needs Microsoft's
+  DirectX Video Acceleration specification for VP9 (the layout of `DXVA_PicParams_VP9`), which is only offered
+  as a download and not on Microsoft's documentation site.
+- **AV1** is found in MP4 and Matroska but not decoded yet.
 
 `reelport.dll` opens its own window, Direct3D 11 device, file and sound device on its own threads, so the
 first picture is up while the program that called it (a PyInstaller + PySide6 app, say) is still starting.
@@ -124,22 +194,24 @@ void     rp_mark(void* h, const char* name);       // adds a moment to the start
 size_t   rp_trace(void* h, char* buf, size_t cap); // the trace as text (ms since process creation)
 void     rp_close(void* h);
 int      rp_decode_frames(const wchar_t* video, double start, uint32_t count, uint32_t flags,
-                          rp_frame_cb cb, void* ctx); // test aid: decoded frames copied back as NV12
+                          rp_frame_cb cb, void* ctx); // test aid: decoded frames copied back as NV12 or P010
 size_t   rp_last_error(char* buf, size_t cap);
 ```
 
 Pass null for `reserved`. `flags` is 0 for normal playback (the graphics card decodes; the software decoder takes
 over by itself when it cannot); 2048 decodes with the software decoder, 1024 decodes and draws on the Intel
 graphics adapter, 1 presents black frames (a control for measuring); the rest are start-up experiments (see
-`flags` in `reelport/src/lib.rs`). `rp_stats` names the decoder in use. The window answers moves, resizes, Space
+`flags` in `reelport/src/lib.rs`). `rp_stats` names the decoder in use, the codec and how the file is seeked.
+`rp_decode_frames` gives 10-bit video as P010 (two little-endian bytes a sample, the value in the top 10 bits).
+The window answers moves, resizes, Space
 (pause) and Esc (close) whatever the calling thread is doing. With `REELPORT_TRACE` set to a file path, the trace
 is also written there.
 
 ## Requirements
 
-Windows 10 or 11 with Direct3D 11. 8-bit 4:2:0 H.264, frame pictures (no interlaced video), in MP4 files that are
-not fragmented. For decoding on the graphics card: H.264 decoding through Direct3D 11 with the short slice format
-(NVIDIA and Intel tested). The software decoder needs a 64-bit x86 processor for its vector code (it has scalar
+Windows 10 or 11 with Direct3D 11. 8-bit 4:2:0 H.264 or 8- and 10-bit 4:2:0 HEVC, frame pictures (no interlaced
+video), in MP4 files that are not fragmented or in Matroska and WebM files. For decoding on the graphics card:
+H.264 and HEVC decoding through Direct3D 11 with the short slice format (NVIDIA and Intel tested). The software decoder needs a 64-bit x86 processor for its vector code (it has scalar
 code for anything else). Without a sound device the clock falls back to the system timer.
 
 ## Build

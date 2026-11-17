@@ -23,3 +23,11 @@
 - Damaged H.264 streams give an error or concealed pictures in the software decoder, never a crash: 6000 damaged files through it in the tests, 0 panics, 0 hangs.
 - `h264soft.exe` (an example program): the software decoder on the command line for MP4 files and raw H.264 byte streams (decode to a file, compare with another decoder's frames, time).
 - `tools/matrix.py` and `tools/conformance.py`: the bit-exactness checks against FFmpeg and the JVT conformance bitstreams.
+- Plays Matroska (.mkv) and WebM files: its own reader, written from IETF RFC 9559, with all four lacing modes, Clusters of unknown size, and seeking with the file's Cues or, in files without Cues (live recordings), by scanning from the nearest keyframe seen.
+- Damaged and hostile Matroska files are refused with a message (sizes beyond their parent or the file, long IDs or sizes, deep nesting, more than 128 tracks, compressed or encrypted tracks, interlaced video): 6000 damaged copies of the test files through the readers and the HEVC bookkeeping in the tests, 0 panics, 0 hangs, 0 lost surfaces.
+- MP4 files now give their HEVC (`hvc1`, `hev1`), VP9 (`vp09`) and AV1 (`av01`) tracks too.
+- Plays HEVC Main and Main 10 (4:2:0, 8 and 10 bits) in MP4 and Matroska, decoded on the graphics card through D3D11VA. 10-bit pictures stay 10-bit up to the shader and are rounded to 8 bits for the screen.
+- Decoded frames are bit-exact with FFmpeg's: 4800 of 4800 frames over 11 H.264 and HEVC files in MP4 and Matroska on the RTX 4060, 720 of 720 HEVC frames on the Intel UHD 770.
+- Playing HEVC against VLC 3.0.24 (1080p30 to 2160p60): first picture after 332 to 342 ms (VLC: 562 to 601 ms), seeks show the first picture in 5.8 to 7.5 ms and the exact frame in 9.8 to 10.6 ms (VLC: 66 to 105 ms), 1.8 to 3.1 % of one CPU core (VLC: 5.9 to 9.9 %), 37 to 47 MB of private memory (VLC: 89 to 226 MB), no dropped frames.
+- `rp_decode_frames` gives 10-bit video as P010.
+- VP9 and AV1 tracks are found and named, and the file stops with a message: they are not decoded yet.

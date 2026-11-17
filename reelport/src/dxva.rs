@@ -8,6 +8,7 @@
 //! specification for H.264 and the Direct3D 11 video documentation.
 
 use crate::h264::{Current, Picture, Ref, Sps, NO_SURFACE};
+use crate::hevc;
 use crate::sys::*;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
@@ -41,6 +42,8 @@ pub struct Decoder {
     pub made_for: (u32, u32, u32),
     feedback: u32,
     bits: Vec<u8>,
+    /// DXGI_FORMAT_NV12 (8 bits) or DXGI_FORMAT_P010 (10 bits in the high bits of 16).
+    pub format: u32,
     pub label: String,
 }
 
@@ -49,54 +52,89 @@ pub fn shape(sps: &Sps) -> (u32, u32, u32) {
     (sps.width_mbs, sps.height_mbs(), sps.dpb_frames())
 }
 
+/// What a decoder is made for: the DXVA profile, the surface format and the bitstream formats it may take
+/// (DXVA's ConfigBitstreamRaw values, in order of preference).
+#[derive(Clone, Copy, Debug)]
+pub struct Profile {
+    pub guid: GUID,
+    pub format: u32,
+    pub name: &'static str,
+    pub raw: &'static [u32],
+}
+
+pub const H264: Profile = Profile { guid: H264_VLD_NOFGT, format: DXGI_FORMAT_NV12, name: "H.264 VLD", raw: &[2] };
+pub const HEVC_MAIN: Profile = Profile { guid: HEVC_VLD_MAIN, format: DXGI_FORMAT_NV12, name: "HEVC Main VLD", raw: &[1, 2] };
+pub const HEVC_MAIN10: Profile = Profile { guid: HEVC_VLD_MAIN10, format: DXGI_FORMAT_P010, name: "HEVC Main 10 VLD", raw: &[1, 2] };
+
+/// The decoder profiles the graphics card offers (for messages and tests).
+pub fn profiles(device: &Com) -> Result<Vec<GUID>, String> {
+    let vdev = device.query(&IID_ID3D11VIDEODEVICE).map_err(|hr| format!("no Direct3D 11 video device ({hr:#x})"))?;
+    // SAFETY: ID3D11VideoDevice methods with valid out-parameters
+    unsafe {
+        let count: unsafe extern "system" fn(*mut c_void) -> u32 = vdev.method(slot::VDEV_GET_VIDEO_DECODER_PROFILE_COUNT);
+        let profile: unsafe extern "system" fn(*mut c_void, u32, *mut GUID) -> i32 = vdev.method(slot::VDEV_GET_VIDEO_DECODER_PROFILE);
+        let mut out = Vec::new();
+        for i in 0..count(vdev.0) {
+            let mut g = GUID::default();
+            if profile(vdev.0, i, &mut g) >= 0 {
+                out.push(g);
+            }
+        }
+        Ok(out)
+    }
+}
+
 impl Decoder {
-    /// Makes the decoder and `surfaces` decode targets for the stream an SPS describes.
+    /// Makes the H.264 decoder and its decode targets for the stream an SPS describes.
     pub fn new(device: &Com, context: &Com, sps: &Sps, extra: u32, adapter: &str) -> Result<Decoder, String> {
+        Self::new_for(device, context, &H264, sps.coded_size(), sps.visible(), sps.dpb_frames() + extra, shape(sps), adapter)
+    }
+
+    /// Makes a decoder for `p` and `surfaces` decode targets of the coded size (at least what the driver asks).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_for(device: &Com, context: &Com, p: &Profile, coded: (u32, u32), visible: (u32, u32, u32, u32), surfaces: u32, made_for: (u32, u32, u32), adapter: &str) -> Result<Decoder, String> {
         let vdev = device.query(&IID_ID3D11VIDEODEVICE).map_err(|hr| format!("no Direct3D 11 video device ({hr:#x})"))?;
         let vctx = context.query(&IID_ID3D11VIDEOCONTEXT).map_err(|hr| format!("no Direct3D 11 video context ({hr:#x})"))?;
-        let (cw, ch) = sps.coded_size();
+        let (cw, ch) = coded;
+        let what = p.name.trim_end_matches(" VLD");
         // SAFETY: ID3D11VideoDevice methods with valid descriptions and out-parameters
         unsafe {
-            let count: unsafe extern "system" fn(*mut c_void) -> u32 = vdev.method(slot::VDEV_GET_VIDEO_DECODER_PROFILE_COUNT);
-            let profile: unsafe extern "system" fn(*mut c_void, u32, *mut GUID) -> i32 = vdev.method(slot::VDEV_GET_VIDEO_DECODER_PROFILE);
-            let mut found = false;
-            for i in 0..count(vdev.0) {
-                let mut g = GUID::default();
-                if profile(vdev.0, i, &mut g) >= 0 && g == H264_VLD_NOFGT {
-                    found = true;
-                }
-            }
-            if !found {
-                return Err(format!("the graphics card ({adapter}) offers no H.264 decoding"));
+            if !profiles(device)?.contains(&p.guid) {
+                return Err(format!("the graphics card ({adapter}) offers no {what} decoding"));
             }
             let format: unsafe extern "system" fn(*mut c_void, *const GUID, u32, *mut i32) -> i32 = vdev.method(slot::VDEV_CHECK_VIDEO_DECODER_FORMAT);
             let mut ok = 0;
-            check(format(vdev.0, &H264_VLD_NOFGT, DXGI_FORMAT_NV12, &mut ok), "CheckVideoDecoderFormat")?;
+            check(format(vdev.0, &p.guid, p.format, &mut ok), "CheckVideoDecoderFormat")?;
             if ok == 0 {
-                return Err("the H.264 decoder cannot write NV12".into());
+                return Err(format!("the graphics card's {what} decoder cannot write {}", if p.format == DXGI_FORMAT_P010 { "P010" } else { "NV12" }));
             }
-            let desc = D3D11_VIDEO_DECODER_DESC { Guid: H264_VLD_NOFGT, SampleWidth: cw, SampleHeight: ch, OutputFormat: DXGI_FORMAT_NV12 };
+            let desc = D3D11_VIDEO_DECODER_DESC { Guid: p.guid, SampleWidth: cw, SampleHeight: ch, OutputFormat: p.format };
             let config_count: unsafe extern "system" fn(*mut c_void, *const D3D11_VIDEO_DECODER_DESC, *mut u32) -> i32 =
                 vdev.method(slot::VDEV_GET_VIDEO_DECODER_CONFIG_COUNT);
             let get_config: unsafe extern "system" fn(*mut c_void, *const D3D11_VIDEO_DECODER_DESC, u32, *mut D3D11_VIDEO_DECODER_CONFIG) -> i32 =
                 vdev.method(slot::VDEV_GET_VIDEO_DECODER_CONFIG);
             let mut n = 0;
-            check(config_count(vdev.0, &desc, &mut n), "GetVideoDecoderConfigCount")?;
-            let mut chosen = None;
+            check(config_count(vdev.0, &desc, &mut n), "GetVideoDecoderConfigCount")
+                .map_err(|e| format!("{e}: the graphics card cannot decode {what} at {cw}x{ch}"))?;
+            let mut configs = Vec::new();
             for i in 0..n {
                 let mut c = D3D11_VIDEO_DECODER_CONFIG::default();
-                if get_config(vdev.0, &desc, i, &mut c) >= 0 && c.ConfigBitstreamRaw == 2 && chosen.is_none() {
-                    chosen = Some(c);
+                if get_config(vdev.0, &desc, i, &mut c) >= 0 {
+                    configs.push(c);
                 }
             }
-            let config = chosen.ok_or("the graphics card's H.264 decoder offers no short slice format (long format is not supported yet)")?;
-            let surfaces = (sps.dpb_frames() + extra).max(config.ConfigMinRenderTargetBuffCount as u32).min(64);
+            let config = p
+                .raw
+                .iter()
+                .find_map(|&raw| configs.iter().find(|c| c.ConfigBitstreamRaw == raw).copied())
+                .ok_or_else(|| format!("the graphics card's {what} decoder offers no short slice format (raw formats {:?}; long format is not supported)", configs.iter().map(|c| c.ConfigBitstreamRaw).collect::<Vec<_>>()))?;
+            let surfaces = surfaces.max(config.ConfigMinRenderTargetBuffCount as u32).min(64);
             let tex_desc = D3D11_TEXTURE2D_DESC {
                 Width: cw,
                 Height: ch,
                 MipLevels: 1,
                 ArraySize: surfaces,
-                Format: DXGI_FORMAT_NV12,
+                Format: p.format,
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 Usage: D3D11_USAGE_DEFAULT,
                 BindFlags: D3D11_BIND_DECODER | D3D11_BIND_SHADER_RESOURCE,
@@ -110,16 +148,18 @@ impl Decoder {
             let mut decoder = Com::null();
             let make_dec: unsafe extern "system" fn(*mut c_void, *const D3D11_VIDEO_DECODER_DESC, *const D3D11_VIDEO_DECODER_CONFIG, *mut *mut c_void) -> i32 =
                 vdev.method(slot::VDEV_CREATE_VIDEO_DECODER);
-            check(make_dec(vdev.0, &desc, &config, &mut decoder.0), "CreateVideoDecoder")?;
+            check(make_dec(vdev.0, &desc, &config, &mut decoder.0), "CreateVideoDecoder")
+                .map_err(|e| format!("{e}: the graphics card cannot decode {what} at {cw}x{ch}"))?;
             let make_view: unsafe extern "system" fn(*mut c_void, *mut c_void, *const D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC, *mut *mut c_void) -> i32 =
                 vdev.method(slot::VDEV_CREATE_VIDEO_DECODER_OUTPUT_VIEW);
             let mut views = Vec::new();
             for i in 0..surfaces {
-                let d = D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC { DecodeProfile: H264_VLD_NOFGT, ViewDimension: D3D11_VDOV_DIMENSION_TEXTURE2D, ArraySlice: i };
+                let d = D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC { DecodeProfile: p.guid, ViewDimension: D3D11_VDOV_DIMENSION_TEXTURE2D, ArraySlice: i };
                 let mut v = Com::null();
                 check(make_view(vdev.0, texture.0, &d, &mut v.0), "CreateVideoDecoderOutputView")?;
                 views.push(v);
             }
+            let fmt = if p.format == DXGI_FORMAT_P010 { "P010" } else { "NV12" };
             Ok(Decoder {
                 vctx,
                 decoder,
@@ -127,11 +167,12 @@ impl Decoder {
                 views,
                 refs: vec![0; surfaces as usize],
                 coded: (cw, ch),
-                visible: sps.visible(),
-                made_for: shape(sps),
+                visible,
+                made_for,
                 feedback: 0,
                 bits: Vec::new(),
-                label: format!("D3D11VA H.264 VLD on {adapter} (short slices, {surfaces} NV12 surfaces sampled in place)"),
+                format: p.format,
+                label: format!("D3D11VA {} on {adapter} (short slices, {surfaces} {fmt} surfaces sampled in place)", p.name),
             })
         }
     }
@@ -183,24 +224,59 @@ impl Decoder {
         let used = self.bits.len();
         self.bits.resize(used.div_ceil(128) * 128, 0);
         let mbs = pic.sps.width_mbs * pic.sps.height_mbs();
-        let (vctx, dec) = (&self.vctx, self.decoder.0);
-        // SAFETY: ID3D11VideoContext methods on this decoder; buffers are written within the size they report
-        unsafe {
-            let begin: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void, u32, *const c_void) -> i32 =
-                vctx.method(slot::VCTX_DECODER_BEGIN_FRAME);
-            retry_pending("DecoderBeginFrame", || begin(vctx.0, dec, view, 0, null()))?;
-            let result = (|| {
-                put(vctx, dec, buffer::PICTURE_PARAMETERS, &params)?;
-                put(vctx, dec, buffer::INVERSE_QUANTIZATION_MATRIX, &qmatrix)?;
-                put(vctx, dec, buffer::SLICE_CONTROL, &control)?;
-                put(vctx, dec, buffer::BITSTREAM, &self.bits)?;
-                let desc = |kind: u32, size: usize| D3D11_VIDEO_DECODER_BUFFER_DESC {
+        let buffers = [(buffer::PICTURE_PARAMETERS, &params[..]), (buffer::INVERSE_QUANTIZATION_MATRIX, &qmatrix[..]), (buffer::SLICE_CONTROL, &control[..]), (buffer::BITSTREAM, &self.bits[..])];
+        submit(&self.vctx, self.decoder.0, view, &buffers, mbs)
+    }
+
+    /// Decodes one HEVC picture into surface `target`.
+    pub fn decode_hevc(&mut self, pic: &hevc::Picture, cur: &hevc::Current, target: u32) -> Result<(), String> {
+        let view = self.views.get(target as usize).ok_or("bad decode surface")?.0;
+        self.feedback = self.feedback.wrapping_add(1).max(1);
+        let params = hevc_pic_params(pic, cur, target, self.feedback);
+        self.bits.clear();
+        let mut control = Vec::with_capacity(pic.slices.len() * SLICE_SHORT_SIZE);
+        for s in &pic.slices {
+            let at = self.bits.len() as u32;
+            self.bits.extend_from_slice(&[0, 0, 1]);
+            self.bits.extend_from_slice(s);
+            control.extend_from_slice(&at.to_le_bytes());
+            control.extend_from_slice(&((s.len() + 3) as u32).to_le_bytes());
+            control.extend_from_slice(&0u16.to_le_bytes());
+        }
+        let used = self.bits.len();
+        self.bits.resize(used.div_ceil(128) * 128, 0);
+        let ctbs = pic.sps.width_in_ctbs() * pic.sps.height_in_ctbs();
+        let qmatrix = hevc_qmatrix(pic);
+        let mut buffers = vec![(buffer::PICTURE_PARAMETERS, &params[..])];
+        if let Some(q) = &qmatrix {
+            buffers.push((buffer::INVERSE_QUANTIZATION_MATRIX, &q[..]));
+        }
+        buffers.push((buffer::SLICE_CONTROL, &control[..]));
+        buffers.push((buffer::BITSTREAM, &self.bits[..]));
+        submit(&self.vctx, self.decoder.0, view, &buffers, ctbs)
+    }
+}
+
+/// One picture through the accelerator: BeginFrame, the buffers, SubmitDecoderBuffers, EndFrame. `units` is the
+/// picture's macroblock or coding tree block count (for the slice control and bitstream buffers).
+fn submit(vctx: &Com, dec: *mut c_void, view: *mut c_void, buffers: &[(u32, &[u8])], units: u32) -> Result<(), String> {
+    // SAFETY: ID3D11VideoContext methods on this decoder; buffers are written within the size they report
+    unsafe {
+        let begin: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void, u32, *const c_void) -> i32 = vctx.method(slot::VCTX_DECODER_BEGIN_FRAME);
+        retry_pending("DecoderBeginFrame", || begin(vctx.0, dec, view, 0, null()))?;
+        let result = (|| {
+            for (kind, data) in buffers {
+                put(vctx, dec, *kind, data)?;
+            }
+            let descs: Vec<D3D11_VIDEO_DECODER_BUFFER_DESC> = buffers
+                .iter()
+                .map(|&(kind, data)| D3D11_VIDEO_DECODER_BUFFER_DESC {
                     BufferType: kind,
                     BufferIndex: 0,
                     DataOffset: 0,
-                    DataSize: size as u32,
+                    DataSize: data.len() as u32,
                     FirstMBaddress: 0,
-                    NumMBsInBuffer: if kind == buffer::SLICE_CONTROL || kind == buffer::BITSTREAM { mbs } else { 0 },
+                    NumMBsInBuffer: if kind == buffer::SLICE_CONTROL || kind == buffer::BITSTREAM { units } else { 0 },
                     Width: 0,
                     Height: 0,
                     Stride: 0,
@@ -209,22 +285,153 @@ impl Decoder {
                     IVSize: 0,
                     PartialEncryption: 0,
                     EncryptedBlockInfo: [0; 3],
-                };
-                let descs = [
-                    desc(buffer::PICTURE_PARAMETERS, params.len()),
-                    desc(buffer::INVERSE_QUANTIZATION_MATRIX, qmatrix.len()),
-                    desc(buffer::SLICE_CONTROL, control.len()),
-                    desc(buffer::BITSTREAM, self.bits.len()),
-                ];
-                let submit: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *const D3D11_VIDEO_DECODER_BUFFER_DESC) -> i32 =
-                    vctx.method(slot::VCTX_SUBMIT_DECODER_BUFFERS);
-                check(submit(vctx.0, dec, descs.len() as u32, descs.as_ptr()), "SubmitDecoderBuffers")
-            })();
-            let end: unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32 = vctx.method(slot::VCTX_DECODER_END_FRAME);
-            let ended = check(end(vctx.0, dec), "DecoderEndFrame");
-            result.and(ended)
+                })
+                .collect();
+            let submit: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *const D3D11_VIDEO_DECODER_BUFFER_DESC) -> i32 = vctx.method(slot::VCTX_SUBMIT_DECODER_BUFFERS);
+            check(submit(vctx.0, dec, descs.len() as u32, descs.as_ptr()), "SubmitDecoderBuffers")
+        })();
+        let end: unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32 = vctx.method(slot::VCTX_DECODER_END_FRAME);
+        let ended = check(end(vctx.0, dec), "DecoderEndFrame");
+        result.and(ended)
+    }
+}
+
+/// sizeof(DXVA_PicParams_HEVC) and sizeof(DXVA_Qmatrix_HEVC).
+pub const HEVC_PIC_PARAMS_SIZE: usize = 232;
+pub const HEVC_QMATRIX_SIZE: usize = 6 * 16 + 6 * 64 + 6 * 64 + 2 * 64 + 6 + 2;
+
+/// DXVA_PicParams_HEVC, little-endian, the layout of the Win32 documentation of that structure (every field at
+/// its natural alignment, 232 octets).
+pub fn hevc_pic_params(pic: &hevc::Picture, cur: &hevc::Current, target: u32, feedback: u32) -> Vec<u8> {
+    let (s, p, h) = (&pic.sps, &pic.pps, &pic.header);
+    let mut v = Vec::with_capacity(HEVC_PIC_PARAMS_SIZE);
+    let u16le = |v: &mut Vec<u8>, x: u16| v.extend_from_slice(&x.to_le_bytes());
+    u16le(&mut v, (s.width / s.min_cb()) as u16);
+    u16le(&mut v, (s.height / s.min_cb()) as u16);
+    let format: u16 = (s.chroma_format_idc as u16 & 3)
+        | (s.separate_colour_plane as u16) << 2
+        | ((s.bit_depth_luma - 8) as u16 & 7) << 3
+        | ((s.bit_depth_chroma - 8) as u16 & 7) << 6
+        | ((s.log2_max_poc_lsb - 4) as u16 & 15) << 9
+        | ((s.max_num_reorder == 0) as u16) << 13; // NoPicReorderingFlag; NoBiPredFlag left 0 (B slices may come)
+    u16le(&mut v, format);
+    v.push(target as u8 & 0x7f); // CurrPic
+    v.push(s.max_dec_pic_buffering_minus1 as u8);
+    v.push(s.log2_min_cb_minus3 as u8);
+    v.push(s.log2_diff_max_min_cb as u8);
+    v.push(s.log2_min_tb_minus2 as u8);
+    v.push(s.log2_diff_max_min_tb as u8);
+    v.push(s.max_th_depth_inter as u8);
+    v.push(s.max_th_depth_intra as u8);
+    v.push(s.st_rps.len() as u8);
+    v.push(s.lt_sps.len() as u8);
+    v.push(p.num_ref_idx_l0_default_minus1 as u8);
+    v.push(p.num_ref_idx_l1_default_minus1 as u8);
+    v.push(p.init_qp_minus26 as i8 as u8);
+    v.push(h.st_rps_ref_delta_pocs as u8); // ucNumDeltaPocsOfRefRpsIdx
+    u16le(&mut v, h.st_rps_bits as u16); // wNumBitsForShortTermRPSInSlice
+    u16le(&mut v, 0);
+    let (pcm, pcm_luma, pcm_chroma, pcm_min, pcm_diff, pcm_loop) = match s.pcm {
+        Some((l, c, m, d, lf)) => (1u32, l as u32, c as u32, m, d, lf as u32),
+        None => (0, 0, 0, 0, 0, 0),
+    };
+    let tools: u32 = s.scaling_list_enabled as u32
+        | (s.amp as u32) << 1
+        | (s.sao as u32) << 2
+        | pcm << 3
+        | (pcm_luma & 15) << 4
+        | (pcm_chroma & 15) << 8
+        | (pcm_min & 3) << 12
+        | (pcm_diff & 3) << 14
+        | pcm_loop << 16
+        | (s.long_term_present as u32) << 17
+        | (s.temporal_mvp as u32) << 18
+        | (s.strong_intra_smoothing as u32) << 19
+        | (p.dependent_slice_segments as u32) << 20
+        | (p.output_flag_present as u32) << 21
+        | (p.num_extra_slice_header_bits & 7) << 22
+        | (p.sign_data_hiding as u32) << 25
+        | (p.cabac_init_present as u32) << 26;
+    v.extend_from_slice(&tools.to_le_bytes());
+    let props: u32 = p.constrained_intra_pred as u32
+        | (p.transform_skip as u32) << 1
+        | (p.cu_qp_delta as u32) << 2
+        | (p.slice_chroma_qp_offsets_present as u32) << 3
+        | (p.weighted_pred as u32) << 4
+        | (p.weighted_bipred as u32) << 5
+        | (p.transquant_bypass as u32) << 6
+        | (p.tiles as u32) << 7
+        | (p.entropy_coding_sync as u32) << 8
+        | (p.uniform_spacing as u32) << 9
+        | (p.loop_filter_across_tiles as u32) << 10
+        | (p.loop_filter_across_slices as u32) << 11
+        | (p.deblocking_override_enabled as u32) << 12
+        | (p.deblocking_disabled as u32) << 13
+        | (p.lists_modification_present as u32) << 14
+        | (p.slice_header_extension_present as u32) << 15
+        | (cur.irap as u32) << 16
+        | (cur.idr as u32) << 17
+        | (pic.intra as u32) << 18;
+    v.extend_from_slice(&props.to_le_bytes());
+    v.push(p.cb_qp_offset as i8 as u8);
+    v.push(p.cr_qp_offset as i8 as u8);
+    v.push(p.num_tile_columns_minus1 as u8);
+    v.push(p.num_tile_rows_minus1 as u8);
+    for i in 0..19 {
+        u16le(&mut v, p.column_width_minus1.get(i).copied().unwrap_or(0) as u16);
+    }
+    for i in 0..21 {
+        u16le(&mut v, p.row_height_minus1.get(i).copied().unwrap_or(0) as u16);
+    }
+    v.push(p.diff_cu_qp_delta_depth as u8);
+    v.push(p.beta_offset_div2 as i8 as u8);
+    v.push(p.tc_offset_div2 as i8 as u8);
+    v.push(p.log2_parallel_merge_level_minus2 as u8);
+    v.extend_from_slice(&cur.poc.to_le_bytes());
+    for i in 0..15 {
+        v.push(match cur.refs.get(i) {
+            Some(f) => (f.id as u8 & 0x7f) | if f.reference == hevc::Ref::Long { 0x80 } else { 0 },
+            None => 0xff,
+        });
+    }
+    v.push(0); // ReservedBits5
+    for i in 0..15 {
+        v.extend_from_slice(&cur.refs.get(i).map_or(0, |f| f.poc).to_le_bytes());
+    }
+    for list in [&cur.before, &cur.after, &cur.lt_curr] {
+        for i in 0..8 {
+            v.push(list.get(i).copied().unwrap_or(0xff));
         }
     }
+    u16le(&mut v, 0);
+    u16le(&mut v, 0);
+    v.extend_from_slice(&feedback.to_le_bytes());
+    debug_assert_eq!(v.len(), HEVC_PIC_PARAMS_SIZE);
+    v
+}
+
+/// DXVA_Qmatrix_HEVC when scaling lists are on: the PPS's lists, else the SPS's (signalled or default).
+pub fn hevc_qmatrix(pic: &hevc::Picture) -> Option<Vec<u8>> {
+    if !pic.sps.scaling_list_enabled {
+        return None;
+    }
+    let s = pic.pps.scaling.as_ref().or(pic.sps.scaling.as_ref()).cloned().unwrap_or_default();
+    let mut q = Vec::with_capacity(HEVC_QMATRIX_SIZE);
+    for l in &s.l4 {
+        q.extend_from_slice(l);
+    }
+    for l in &s.l8[0] {
+        q.extend_from_slice(l);
+    }
+    for l in &s.l8[1] {
+        q.extend_from_slice(l);
+    }
+    q.extend_from_slice(&s.l8[2][0]);
+    q.extend_from_slice(&s.l8[2][3]);
+    q.extend_from_slice(&s.dc16);
+    q.push(s.dc32[0]);
+    q.push(s.dc32[3]);
+    Some(q)
 }
 
 /// Calls `f` until it stops answering "still busy" (E_PENDING), for at most 2 s.
@@ -367,7 +574,7 @@ pub fn read_back(device: &Com, context: &Com, dec: &Decoder, surface: u32) -> Re
             Height: ch,
             MipLevels: 1,
             ArraySize: 1,
-            Format: DXGI_FORMAT_NV12,
+            Format: dec.format,
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             Usage: D3D11_USAGE_STAGING,
             BindFlags: 0,
@@ -387,14 +594,16 @@ pub fn read_back(device: &Com, context: &Com, dec: &Decoder, surface: u32) -> Re
         check(map(context.0, staging.0, 0, D3D11_MAP_READ, 0, &mut m), "Map (staging)")?;
         let pitch = m.RowPitch as usize;
         let base = m.pData as *const u8;
-        let mut out = Vec::with_capacity((w * h * 3 / 2) as usize);
+        // NV12: one octet a sample; P010: two (little-endian, the 10 bits at the top)
+        let bps = if dec.format == DXGI_FORMAT_P010 { 2 } else { 1 };
+        let mut out = Vec::with_capacity((w * h * 3 / 2) as usize * bps);
         for y in y0..y0 + h {
-            let row = std::slice::from_raw_parts(base.add(y as usize * pitch + x0 as usize), w as usize);
+            let row = std::slice::from_raw_parts(base.add(y as usize * pitch + x0 as usize * bps), w as usize * bps);
             out.extend_from_slice(row);
         }
         let uv = base.add(pitch * ch as usize);
         for y in y0 / 2..(y0 + h) / 2 {
-            let row = std::slice::from_raw_parts(uv.add(y as usize * pitch + x0 as usize), w as usize);
+            let row = std::slice::from_raw_parts(uv.add(y as usize * pitch + x0 as usize * bps), w as usize * bps);
             out.extend_from_slice(row);
         }
         let unmap: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) = context.method(slot::CTX_UNMAP);

@@ -1,5 +1,5 @@
-//! reelport: plays sound and video without FFmpeg. Today: H.264 in MP4, decoded on the graphics card
-//! (Direct3D 11 video), the pictures staying on the card from the decoder to the screen, shown on the
+//! reelport: plays sound and video without FFmpeg. Today: H.264 and HEVC in MP4, Matroska and WebM, decoded
+//! on the graphics card (Direct3D 11 video), the pictures staying on the card from the decoder to the screen, shown on the
 //! vertical blank against the sound device's clock. Sound itself is not decoded yet (the clock runs on a
 //! stream of silence).
 //!
@@ -19,7 +19,7 @@
 //! size_t   rp_trace(void* h, char* buf, size_t cap); // the trace as text; returns its full length
 //! void     rp_close(void* h);                   // closes the window, ends the threads, frees h
 //! int      rp_decode_frames(const wchar_t* video, double start, uint32_t count, uint32_t flags,
-//!                           rp_frame_cb cb, void* ctx);  // test aid: decoded frames back as NV12
+//!                           rp_frame_cb cb, void* ctx);  // test aid: decoded frames back as NV12 or P010
 //! size_t   rp_last_error(char* buf, size_t cap);
 //! ```
 //!
@@ -36,6 +36,7 @@ pub mod clock;
 pub mod demux;
 pub mod dxva;
 pub mod h264;
+pub mod hevc;
 pub mod mkv;
 pub mod mp4;
 #[cfg(test)]
@@ -568,7 +569,8 @@ pub unsafe extern "C" fn rp_close(h: *mut Handle) {
 }
 
 /// Called by rp_decode_frames for each frame: its index, presentation time, the visible picture as NV12
-/// (width x height luma bytes, then width x height / 2 interleaved chroma bytes). Return 0 to go on.
+/// (width x height luma bytes, then width x height / 2 interleaved chroma bytes) or, for 10-bit video, as P010
+/// (the same layout with two little-endian bytes a sample, the value in the top 10 bits). Return 0 to go on.
 pub type FrameCallback = unsafe extern "C" fn(ctx: *mut c_void, index: u32, pts: f64, data: *const u8, len: usize, w: u32, h: u32) -> i32;
 
 thread_local! {

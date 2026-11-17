@@ -333,3 +333,137 @@ fn software_decoder_mutation_loop() {
     assert!(concealed + errors > cases / 3, "the mutations should break many files ({concealed} concealed, {errors} errors)");
     assert!(concealed > cases / 20, "damage inside pictures should reach the macroblock layer ({concealed} concealed)");
 }
+
+// ---- Matroska, WebM and HEVC ----------------------------------------------------------------------------------
+pub(crate) const H64_MKV: &[u8] = include_bytes!("../fixtures/h64.mkv");
+pub(crate) const H64_MP4: &[u8] = include_bytes!("../fixtures/h64.mp4");
+pub(crate) const H64_LIVE: &[u8] = include_bytes!("../fixtures/h64-live.mkv");
+pub(crate) const B64_MKV: &[u8] = include_bytes!("../fixtures/b64.mkv");
+
+/// The reader (MP4 or Matroska) and the codec's bookkeeping on one file, as the player drives them, with a
+/// seek to the middle and on to the end; returns the pictures set up.
+fn run_demux(file: &[u8]) -> Result<usize, String> {
+    use crate::demux::{Codec, Demuxer};
+    let mut cur = Cursor::new(file);
+    let (mut dm, video) = Demuxer::open(&mut cur)?;
+    let mut free: Vec<u32> = (0..40).collect();
+    let mut pictures = 0;
+    let mut frames = 0;
+    let mut buf = Vec::new();
+    match video.codec {
+        Codec::Hevc => {
+            let c = crate::hevc::parse_hvcc(&video.config)?;
+            let mut params = crate::hevc::Params::default();
+            for n in &c.nals {
+                params.add(n)?;
+            }
+            let mut dpb = crate::hevc::Dpb::new();
+            for pass in 0..2 {
+                if pass == 1 {
+                    dm.seek(&mut cur, video.duration / 2.0)?;
+                    free.extend(dpb.clear());
+                }
+                loop {
+                    buf.clear();
+                    let Some(p) = dm.next(&mut cur, &mut buf)? else { break };
+                    frames += 1;
+                    if frames > 10_000 {
+                        return Err("the reader runs on and on".into());
+                    }
+                    let nals = mp4::nal_units(&buf, c.length_size)?;
+                    let Some(pic) = crate::hevc::access_unit(&mut params, &nals)? else { continue };
+                    let mut done = crate::hevc::Done::default();
+                    let begun = dpb.begin(&pic, &mut done)?;
+                    free.extend(done.released);
+                    let Some(cp) = begun else { continue };
+                    let pp = crate::dxva::hevc_pic_params(&pic, &cp, 0, 1);
+                    if pp.len() != crate::dxva::HEVC_PIC_PARAMS_SIZE {
+                        return Err(format!("LEAK-like failure: picture parameters of {} octets", pp.len()));
+                    }
+                    let _ = crate::dxva::hevc_qmatrix(&pic);
+                    let id = free.pop().ok_or("surface pool ran dry (a leak)")?;
+                    let done = dpb.finish(&cp, id, p.pts);
+                    free.extend(done.released);
+                    if dpb.frames().len() > 16 {
+                        return Err("DPB over 16 frames".into());
+                    }
+                    pictures += 1;
+                }
+            }
+            free.extend(dpb.flush().released);
+            free.extend(dpb.clear());
+        }
+        Codec::H264 => {
+            let avc = mp4::parse_avcc(&video.config)?;
+            let mut params = h264::Params::default();
+            for n in avc.sps.iter().chain(&avc.pps) {
+                params.add(n)?;
+            }
+            let mut dpb = h264::Dpb::new();
+            loop {
+                buf.clear();
+                let Some(p) = dm.next(&mut cur, &mut buf)? else { break };
+                frames += 1;
+                if frames > 10_000 {
+                    return Err("the reader runs on and on".into());
+                }
+                let nals = mp4::nal_units(&buf, avc.length_size)?;
+                let Some(pic) = h264::access_unit(&mut params, &nals)? else { continue };
+                let mut done = h264::Done::default();
+                let c = dpb.begin(&pic.sps, pic.nal, &pic.header, &mut done)?;
+                free.extend(done.released);
+                let id = free.pop().ok_or("surface pool ran dry (a leak)")?;
+                let done = dpb.finish(&c, id, p.pts);
+                free.extend(done.released);
+                pictures += 1;
+            }
+            free.extend(dpb.flush().released);
+            free.extend(dpb.clear());
+        }
+        other => return Err(format!("{} is not decoded", other.name())),
+    }
+    if free.len() != 40 {
+        return Err(format!("LEAK: {} of 40 surfaces came back", free.len()));
+    }
+    Ok(pictures)
+}
+
+#[test]
+fn matroska_and_hevc_mutation_loop_never_panics() {
+    let cases = 6000;
+    let start = Instant::now();
+    let files = [H64_MKV, H64_MP4, H64_LIVE, B64_MKV];
+    // the unmutated files go all the way (HEVC: 30 pictures, then from the middle on again; H.264: 30)
+    let whole: Vec<usize> = files.iter().map(|f| run_demux(f).unwrap()).collect();
+    assert!(whole[0] > 30 && whole[0] == whole[1] && whole[3] == 30, "whole files: {whole:?}");
+    let mut rng = Rng(0x6d6b_7600_0000_0001);
+    let (mut ok, mut err, mut panics, mut leaks, mut hangs) = (0, 0, Vec::new(), Vec::new(), Vec::new());
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    for case in 0..cases {
+        let f = mutate(files[case % files.len()], &mut rng);
+        let t0 = Instant::now();
+        match std::panic::catch_unwind(|| run_demux(&f)) {
+            Ok(Ok(_)) => ok += 1,
+            Ok(Err(e)) if e.contains("LEAK") || e.contains("leak") || e.contains("DPB over") || e.contains("on and on") => leaks.push((case, e)),
+            Ok(Err(_)) => err += 1,
+            Err(_) => panics.push(case),
+        }
+        if t0.elapsed() > Duration::from_secs(2) {
+            hangs.push(case);
+        }
+    }
+    std::panic::set_hook(hook);
+    println!(
+        "matroska/hevc mutation loop: {cases} cases in {:.2} s: {ok} played through, {err} errors, {} panics, {} leaks, {} slow",
+        start.elapsed().as_secs_f64(),
+        panics.len(),
+        leaks.len(),
+        hangs.len()
+    );
+    assert!(panics.is_empty(), "panics in cases {panics:?}");
+    assert!(leaks.is_empty(), "leaks: {leaks:?}");
+    assert!(hangs.is_empty(), "slow cases: {hangs:?}");
+    assert!(err > cases / 10, "the mutations should break many files ({err} errors)");
+    assert!(ok > cases / 20, "some damaged files should still play ({ok})");
+}

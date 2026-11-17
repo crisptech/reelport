@@ -220,6 +220,9 @@ pub const IID_ID3D11VIDEODEVICE: GUID = GUID(0x10ec4d5b, 0x975a, 0x4689, [0xb9, 
 pub const IID_ID3D11VIDEOCONTEXT: GUID = GUID(0x61f21c45, 0x3c0e, 0x4a74, [0x9c, 0xea, 0x67, 0x10, 0x0d, 0x9a, 0xd5, 0xe4]);
 /// D3D11_DECODER_PROFILE_H264_VLD_NOFGT (DXVA2_ModeH264_E): H.264 variable-length decoding on the accelerator.
 pub const H264_VLD_NOFGT: GUID = GUID(0x1b81be68, 0xa0c7, 0x11d3, [0xb9, 0x84, 0x00, 0xc0, 0x4f, 0x2e, 0x73, 0xc5]);
+/// D3D11_DECODER_PROFILE_HEVC_VLD_MAIN and _MAIN10 (the same values as Direct3D 12's HEVC_MAIN and HEVC_MAIN10).
+pub const HEVC_VLD_MAIN: GUID = GUID(0x5b11d51b, 0x2f4c, 0x4452, [0xbc, 0xc3, 0x09, 0xf2, 0xa1, 0x16, 0x0c, 0xc0]);
+pub const HEVC_VLD_MAIN10: GUID = GUID(0x107af0e0, 0xef1a, 0x4d19, [0xab, 0xa8, 0x67, 0xa1, 0x63, 0x07, 0x3d, 0x13]);
 pub const CLSID_MMDEVICEENUMERATOR: GUID = GUID(0xbcde0395, 0xe52f, 0x467c, [0x8e, 0x3d, 0xc4, 0x57, 0x92, 0x91, 0x69, 0x2e]);
 pub const IID_IMMDEVICEENUMERATOR: GUID = GUID(0xa95664d2, 0x9614, 0x4f35, [0xa7, 0x46, 0xde, 0x8d, 0xb6, 0x36, 0x17, 0xe6]);
 pub const IID_IAUDIOCLIENT: GUID = GUID(0x1cb9ad4c, 0xdbfa, 0x4c32, [0xb1, 0x78, 0xc2, 0xf5, 0x68, 0xa7, 0x03, 0xb2]);
@@ -311,6 +314,9 @@ pub const DXGI_FORMAT_R8G8_UNORM: u32 = 49;
 pub const DXGI_FORMAT_R8_UNORM: u32 = 61;
 pub const DXGI_FORMAT_B8G8R8A8_UNORM: u32 = 87;
 pub const DXGI_FORMAT_NV12: u32 = 103;
+pub const DXGI_FORMAT_P010: u32 = 104;
+pub const DXGI_FORMAT_R16_UNORM: u32 = 56;
+pub const DXGI_FORMAT_R16G16_UNORM: u32 = 35;
 pub const DXGI_USAGE_RENDER_TARGET_OUTPUT: u32 = 0x20;
 pub const DXGI_SCALING_STRETCH: u32 = 0;
 pub const DXGI_SWAP_EFFECT_FLIP_DISCARD: u32 = 4;
