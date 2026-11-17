@@ -55,6 +55,8 @@ pub struct Track {
     pub width: u16,
     pub height: u16,
     pub avc: Option<AvcConfig>,
+    /// The decoder configuration box of a video sample entry (avcC, hvcC, vpcC or av1C) and its contents.
+    pub config: Option<([u8; 4], Vec<u8>)>,
     pub samples: Vec<Sample>,
     /// Indexes into `samples` of the sync samples, ascending.
     pub keys: Vec<u32>,
@@ -112,6 +114,11 @@ impl Movie {
     /// The first video track whose samples are H.264 (avc1 or avc3 with an avcC box).
     pub fn h264_track(&self) -> Option<&Track> {
         self.tracks.iter().find(|t| &t.handler == b"vide" && t.avc.is_some() && !t.samples.is_empty())
+    }
+
+    /// The first video track whose sample entry is one reelport knows (H.264, HEVC, VP9 or AV1).
+    pub fn video_track(&self) -> Option<&Track> {
+        self.tracks.iter().find(|t| &t.handler == b"vide" && t.config.is_some() && !t.samples.is_empty())
     }
 }
 
@@ -351,20 +358,31 @@ fn parse_stsd(stsd: &[u8], t: &mut Track) -> Result<()> {
         return Err("damaged file: a sample description is missing".into());
     };
     t.codec = kind;
-    if &t.handler == b"vide" && matches!(&kind, b"avc1" | b"avc3") {
-        // VisualSampleEntry: 8 bytes of SampleEntry, 16 reserved, width, height, then 50 more bytes
-        let mut e = Cur::new(entry);
-        e.skip(24)?;
-        t.width = e.u16()?;
-        t.height = e.u16()?;
-        e.skip(50)?;
-        let rest = &entry[e.p..];
-        if let Some(avcc) = first(rest, b"avcC")? {
-            t.avc = Some(parse_avcc(avcc)?);
-        } else {
-            return Err("damaged file: an H.264 track has no avcC box".into());
-        }
+    // the video sample entries played, and the box that configures each one's decoder
+    let config: &[u8; 4] = match &kind {
+        b"avc1" | b"avc3" => b"avcC",
+        b"hvc1" | b"hev1" => b"hvcC",
+        b"vp09" => b"vpcC",
+        b"av01" => b"av1C",
+        _ => return Ok(()),
+    };
+    if &t.handler != b"vide" {
+        return Ok(());
     }
+    // VisualSampleEntry: 8 bytes of SampleEntry, 16 reserved, width, height, then 50 more bytes
+    let mut e = Cur::new(entry);
+    e.skip(24)?;
+    t.width = e.u16()?;
+    t.height = e.u16()?;
+    e.skip(50)?;
+    let rest = &entry[e.p..];
+    let Some(body) = first(rest, config)? else {
+        return Err(format!("damaged file: a {} track has no {} box", fourcc(&kind), fourcc(config)));
+    };
+    if config == b"avcC" {
+        t.avc = Some(parse_avcc(body)?);
+    }
+    t.config = Some((*config, body.to_vec()));
     Ok(())
 }
 

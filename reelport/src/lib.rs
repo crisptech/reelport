@@ -33,8 +33,10 @@
 //! frame is up and again on every later moment.
 
 pub mod clock;
+pub mod demux;
 pub mod dxva;
 pub mod h264;
+pub mod mkv;
 pub mod mp4;
 #[cfg(test)]
 mod mutate;
