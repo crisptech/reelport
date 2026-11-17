@@ -1,6 +1,6 @@
 [package]
 name = "reelport"
-description = "Plays video without FFmpeg (today: H.264 in MP4, decoded on the graphics card and shown without leaving it)"
+description = "Plays video without FFmpeg (today: H.264, HEVC and AV1 in MP4, Matroska and WebM, decoded on the graphics card and shown without leaving it)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -1,13 +1,14 @@
 //! Playback on the render thread: frames read by the MP4 or Matroska reader (demux) go through the codec's
-//! bookkeeping (h264, hevc) to the graphics card's decoder (dxva); decoded pictures wait in display order in a
-//! short queue and are presented on the vertical blank once the clock (the sound device's) reaches them.
+//! bookkeeping (h264, hevc, av1) to the graphics card's decoder (dxva); decoded pictures wait in display order in
+//! a short queue and are presented on the vertical blank once the clock (the sound device's) reaches them.
 //! Pictures never leave the graphics card. When the graphics card cannot decode an H.264 stream (or software
 //! decoding is asked for), reelport's own decoder (soft) decodes on the processor and each picture shown is
-//! copied to a texture. HEVC has no software decoder: a graphics card that cannot decode it stops the file.
+//! copied to a texture. HEVC and AV1 have no software decoder: a graphics card that cannot decode them stops the
+//! file.
 
 use crate::clock::{Clock, Sound};
 use crate::demux::{Codec, Demuxer, Video};
-use crate::{dxva, flags, h264, hevc, mp4, render, soft, Command, Shared};
+use crate::{av1, dxva, flags, h264, hevc, mp4, render, soft, Command, Shared};
 use std::collections::VecDeque;
 use std::fs::File;
 use std::path::Path;
@@ -25,6 +26,9 @@ const EXTRA_SURFACES: u32 = 1 + AHEAD as u32 + 1 + 1 + 1;
 pub enum Book {
     H264 { params: h264::Params, sps: Box<h264::Sps>, dpb: h264::Dpb, length_size: u8 },
     Hevc { params: hevc::Params, sps: Box<hevc::Sps>, dpb: hevc::Dpb, length_size: u8 },
+    /// AV1: the header state and the surface in each of the eight reference slots (each slot holds its surface
+    /// once). Frames come out in decoding order, so nothing waits for output.
+    Av1 { av1: Box<av1::Av1>, seq: Box<av1::SequenceHeader>, slots: [Option<u32>; 8] },
 }
 
 impl Book {
@@ -33,6 +37,7 @@ impl Book {
         match self {
             Book::H264 { sps, .. } => (sps.vui.matrix, sps.vui.full_range, 8),
             Book::Hevc { sps, .. } => (sps.matrix, sps.full_range, sps.bit_depth_luma as u32),
+            Book::Av1 { seq, .. } => (seq.matrix_coefficients, seq.color_range, seq.bit_depth),
         }
     }
 
@@ -41,6 +46,10 @@ impl Book {
         match self {
             Book::H264 { dpb, .. } => dpb.clear(),
             Book::Hevc { dpb, .. } => dpb.clear(),
+            Book::Av1 { av1, slots, .. } => {
+                av1.reset();
+                slots.iter_mut().filter_map(|s| s.take()).collect()
+            }
         }
     }
 
@@ -55,6 +64,7 @@ impl Book {
                 let d = dpb.flush();
                 (d.output.iter().map(|f| (f.id, f.tag)).collect(), d.released)
             }
+            Book::Av1 { .. } => (Vec::new(), Vec::new()),
         }
     }
 }
@@ -86,6 +96,19 @@ fn hevc_book(config: &[u8], first: &[u8]) -> Result<Book, String> {
     Ok(Book::Hevc { params, sps: Box::new(sps), dpb: hevc::Dpb::new(), length_size: c.length_size })
 }
 
+/// The sequence header from the configuration record (av1C, or Matroska's CodecPrivate), else from the first
+/// temporal unit.
+fn av1_book(config: &[u8], first: &[u8]) -> Result<Book, String> {
+    let from_config = if config.is_empty() { None } else { av1::parse_av1c(config)? };
+    let seq = match from_config {
+        Some(s) => s,
+        None => av1::sequence_header_in(first)?.ok_or("the AV1 stream has no sequence header")?,
+    };
+    av1::check_supported(&seq)?;
+    let state = av1::Av1 { seq: Some(seq.clone()), ..Default::default() };
+    Ok(Book::Av1 { av1: Box::new(state), seq: Box::new(seq), slots: [None; 8] })
+}
+
 pub fn open(path: &Path, mark: &dyn Fn(&str)) -> Result<Source, String> {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let mut file = File::open(path).map_err(|e| format!("can't open {name}: {e}"))?;
@@ -107,7 +130,7 @@ pub fn open(path: &Path, mark: &dyn Fn(&str)) -> Result<Source, String> {
         }
         Codec::Hevc => hevc_book(&video.config, &first).map_err(|e| format!("{name}: {e}"))?,
         Codec::Vp9 => return Err(format!("{name}: VP9 ({}) is not decoded yet (decoding it on the graphics card needs Microsoft's DXVA VP9 specification)", video.container)),
-        Codec::Av1 => return Err(format!("{name}: AV1 ({}) is not decoded yet", video.container)),
+        Codec::Av1 => av1_book(&video.config, &first).map_err(|e| format!("{name}: {e}"))?,
     };
     Ok(Source { file, demux, video, book, first: Some((first, packet.pts)) })
 }
@@ -154,6 +177,12 @@ impl Dec {
         match self {
             Dec::Hw(d) => d.decode_hevc(pic, cur, id),
             Dec::Sw(..) => Err("reelport has no software HEVC decoder".into()),
+        }
+    }
+    pub fn decode_av1(&mut self, seq: &av1::SequenceHeader, frame: &av1::Frame, sample: &[u8], id: u32, slots: &[Option<u32>; 8]) -> Result<(), String> {
+        match self {
+            Dec::Hw(d) => d.decode_av1(seq, frame, sample, id, slots),
+            Dec::Sw(..) => Err("reelport has no software AV1 decoder".into()),
         }
     }
     pub fn made_for(&self) -> (u32, u32, u32) {
@@ -407,8 +436,58 @@ impl Stream {
                 let done = dpb.finish(&cur, id, tag);
                 self.take(done.output.iter().map(|f| (f.id, f.tag)).collect(), done.released);
             }
+            Book::Av1 { .. } => return self.decode_av1(data, tag),
         }
         Ok(Some(Pic { surface, pts }))
+    }
+
+    /// One AV1 temporal unit: its frames decoded in order, each refreshing the slots it names; the frame it shows
+    /// goes out with the sample's time. Returns the picture shown (None when the unit gave none: frames before
+    /// the first key frame, or skipped on the way to a seek's target).
+    fn decode_av1(&mut self, data: &[u8], tag: i64) -> Result<Option<Pic>, String> {
+        let pts = seconds(tag);
+        let Book::Av1 { av1, seq, slots } = &mut self.src.book else { unreachable!() };
+        let jobs = av1.temporal_unit(data)?;
+        if let Some(s) = &av1.seq {
+            **seq = s.clone();
+        }
+        let skip_before = self.skip_before;
+        // on the way to a seek's target: a frame nothing refers to is not decoded (it is not shown either)
+        let skip = |h: &av1::FrameHeader| h.refresh_frame_flags == 0 && pts < skip_before;
+        let (done, result) = av1::play(jobs, slots, &mut Av1Target { dec: &mut self.dec, seq, data }, &skip);
+        self.decoded += done.decoded;
+        self.skipped += done.skipped;
+        let shown = done.shown.filter(|_| result.is_ok());
+        self.take(shown.map(|id| (id, tag)).into_iter().collect(), done.held);
+        result?;
+        Ok(shown.map(|surface| Pic { surface, pts }))
+    }
+}
+
+/// The decoder as the AV1 reference bookkeeping (av1::play) uses it.
+struct Av1Target<'a> {
+    dec: &'a mut Dec,
+    seq: &'a av1::SequenceHeader,
+    data: &'a [u8],
+}
+
+impl av1::Target for Av1Target<'_> {
+    fn acquire(&mut self) -> Option<u32> {
+        self.dec.acquire()
+    }
+    fn retain(&mut self, id: u32) {
+        self.dec.retain(id);
+    }
+    fn release(&mut self, id: u32) {
+        self.dec.release(id);
+    }
+    fn decode(&mut self, frame: &av1::Frame, id: u32, slots: &[Option<u32>; av1::NUM_REF_FRAMES]) -> Result<(), String> {
+        let h = &frame.header;
+        let (_, _, vw, vh) = self.dec.visible();
+        if (h.upscaled_width, h.frame_height) != (vw, vh) {
+            return Err(format!("the picture size changes inside the stream to {}x{} (not supported yet)", h.upscaled_width, h.frame_height));
+        }
+        self.dec.decode_av1(self.seq, frame, self.data, id, slots)
     }
 }
 
@@ -430,6 +509,18 @@ pub fn stream_for(dev: &render::Device, src: Source, f: u32) -> Result<Stream, S
             let coded = (sps.width.next_multiple_of(16), sps.height.next_multiple_of(16));
             let dec = dxva::Decoder::new_for(&dev.device, &dev.context, &profile, coded, sps.visible(), sps.dpb_frames() + EXTRA_SURFACES, hevc_shape(sps), &dev.adapter)
                 .map_err(|e| format!("{e} (reelport has no software HEVC decoder)"))?;
+            return Ok(Stream::new(src, Dec::Hw(dec)));
+        }
+        Book::Av1 { seq, .. } => {
+            if f & flags::SOFTWARE != 0 {
+                return Err("reelport has no software AV1 decoder (the graphics card decodes AV1)".into());
+            }
+            let profile = if seq.bit_depth == 10 { dxva::AV1_MAIN10 } else { dxva::AV1_MAIN };
+            let coded = (seq.max_width.next_multiple_of(16), seq.max_height.next_multiple_of(16));
+            let visible = (0, 0, seq.max_width, seq.max_height);
+            let surfaces = av1::NUM_REF_FRAMES as u32 + EXTRA_SURFACES;
+            let dec = dxva::Decoder::new_for(&dev.device, &dev.context, &profile, coded, visible, surfaces, (seq.max_width, seq.max_height, seq.bit_depth), &dev.adapter)
+                .map_err(|e| format!("{e} (reelport has no software AV1 decoder)"))?;
             return Ok(Stream::new(src, Dec::Hw(dec)));
         }
     };
@@ -776,3 +867,4 @@ pub fn sound_thread(shared: Arc<Shared>) {
         }
     }
 }
+

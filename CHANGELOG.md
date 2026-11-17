@@ -30,4 +30,11 @@
 - Decoded frames are bit-exact with FFmpeg's: 4800 of 4800 frames over 11 H.264 and HEVC files in MP4 and Matroska on the RTX 4060, 720 of 720 HEVC frames on the Intel UHD 770.
 - Playing HEVC against VLC 3.0.24 (1080p30 to 2160p60): first picture after 332 to 342 ms (VLC: 562 to 601 ms), seeks show the first picture in 5.8 to 7.5 ms and the exact frame in 9.8 to 10.6 ms (VLC: 66 to 105 ms), 1.8 to 3.1 % of one CPU core (VLC: 5.9 to 9.9 %), 37 to 47 MB of private memory (VLC: 89 to 226 MB), no dropped frames.
 - `rp_decode_frames` gives 10-bit video as P010.
-- VP9 and AV1 tracks are found and named, and the file stops with a message: they are not decoded yet.
+- VP9 tracks are found and named, and the file stops with a message: VP9 is not decoded yet.
+- Plays AV1 (Main profile: 4:2:0, 8 and 10 bits) in MP4, Matroska and WebM, decoded on the graphics card through D3D11VA. reelport reads the sequence and frame headers, the tile groups and the eight reference slots itself, written from the AV1 specification. Superres, loop restoration, quantiser matrices, segmentation, several tiles and tile groups, frames shown again later (`show_existing_frame`) and film grain decode.
+- AV1 headers as reelport reads them agree with FFmpeg's reading of the same files: 0 differences in 660,977 syntax elements of 16,318 frame headers over 19 files (`tools/av1trace.py`).
+- AV1 film grain is applied by the graphics card. On the RTX 4060 the frames with grain are identical to FFmpeg's; the Intel UHD 770 adds grain of the same strength in its own pattern (up to 4 levels away from FFmpeg's, 0.47 on average), so its frames with grain are not identical.
+- Refused by name: AV1 profiles 1 and 2 (4:4:4 and 4:2:2), monochrome, spatial layers, a picture size that changes inside the stream, and graphics cards without AV1 decoding (there is no software AV1 decoder).
+- Damaged AV1 files give an error, never a crash: 20,000 damaged copies of the four AV1 test files, and of the frames inside them, through the reader, the headers and the reference bookkeeping in the tests: 0 panics, 0 lost surfaces.
+- Works around an NVIDIA driver fault: the RTX 4060's driver (32.0.16.1714) ended the process at the 25th AV1 frame when each frame asked for a status report, so reelport asks for none.
+- `av1headers.exe` (an example program) prints AV1 frame headers as reelport reads them; `tools/av1trace.py` compares them with FFmpeg's.

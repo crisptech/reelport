@@ -1,4 +1,4 @@
-//! reelport: plays sound and video without FFmpeg. Today: H.264 and HEVC in MP4, Matroska and WebM, decoded
+//! reelport: plays sound and video without FFmpeg. Today: H.264, HEVC and AV1 in MP4, Matroska and WebM, decoded
 //! on the graphics card (Direct3D 11 video), the pictures staying on the card from the decoder to the screen, shown on the
 //! vertical blank against the sound device's clock. Sound itself is not decoded yet (the clock runs on a
 //! stream of silence).
@@ -32,6 +32,7 @@
 //! With the environment variable REELPORT_TRACE set to a file path, the trace is written there once the first
 //! frame is up and again on every later moment.
 
+pub mod av1;
 pub mod clock;
 pub mod demux;
 pub mod dxva;

@@ -467,3 +467,206 @@ fn matroska_and_hevc_mutation_loop_never_panics() {
     assert!(err > cases / 10, "the mutations should break many files ({err} errors)");
     assert!(ok > cases / 20, "some damaged files should still play ({ok})");
 }
+
+// ---- AV1 ----------------------------------------------------------------------------------------------------------
+/// Surfaces with reference counts for av1::play, checking what a decoder would be given: picture parameters
+/// of the right size, tiles inside their sample, a surface in every slot an inter frame refers to.
+struct Pool {
+    refs: Vec<u32>,
+    seq: crate::av1::SequenceHeader,
+    sample: usize,
+    fault: Option<String>,
+    /// A control: the first release is lost, which the loop must report as a leak.
+    forget_one: bool,
+}
+
+impl crate::av1::Target for Pool {
+    fn acquire(&mut self) -> Option<u32> {
+        let i = self.refs.iter().position(|&r| r == 0)?;
+        self.refs[i] = 1;
+        Some(i as u32)
+    }
+    fn retain(&mut self, id: u32) {
+        self.refs[id as usize] += 1;
+    }
+    fn release(&mut self, id: u32) {
+        if std::mem::take(&mut self.forget_one) {
+            return;
+        }
+        match self.refs[id as usize].checked_sub(1) {
+            Some(n) => self.refs[id as usize] = n,
+            None => self.fault = Some(format!("LEAK: surface {id} released once too often")),
+        }
+    }
+    fn decode(&mut self, frame: &crate::av1::Frame, id: u32, slots: &[Option<u32>; 8]) -> Result<(), String> {
+        let p = crate::dxva::av1_pic_params(&self.seq, frame, id, slots, 0);
+        if p.len() != crate::dxva::AV1_PIC_PARAMS_SIZE {
+            return Err(format!("LEAK-like failure: picture parameters of {} octets", p.len()));
+        }
+        if frame.tiles.iter().any(|t| t.size == 0 || t.offset + t.size > self.sample) {
+            return Err("LEAK-like failure: a tile outside its sample".into());
+        }
+        let h = &frame.header;
+        if !h.frame_is_intra && h.ref_frame_idx.iter().any(|&r| slots[r].is_none()) {
+            return Err("LEAK-like failure: a reference slot without a surface".into());
+        }
+        Ok(())
+    }
+}
+
+/// Damage inside one AV1 sample (the OBUs), after the reader: the header parser sees it.
+fn damage_sample(buf: &mut Vec<u8>, rng: &mut Rng) {
+    if buf.is_empty() {
+        return;
+    }
+    match rng.below(4) {
+        0 => {
+            for _ in 0..1 + rng.below(4) {
+                let i = rng.below(buf.len());
+                buf[i] ^= 1 << rng.below(8);
+            }
+        }
+        1 => buf.truncate(rng.below(buf.len())),
+        2 => {
+            for _ in 0..1 + rng.below(8) {
+                let i = rng.below(buf.len());
+                buf[i] = rng.next() as u8;
+            }
+        }
+        _ => {
+            // the first 32 octets (OBU headers, sizes, the frame header) take the hits
+            let n = buf.len().min(32);
+            let i = rng.below(n);
+            buf[i] = rng.next() as u8;
+        }
+    }
+}
+
+/// The reader and the AV1 header parsing and reference bookkeeping on one file, as the player drives them, with a
+/// seek to the middle and on to the end; returns the frames shown.
+fn run_av1(file: &[u8]) -> Result<usize, String> {
+    run_av1_with(file, None, false)
+}
+
+/// run_av1, with some samples damaged after reading (`damage`), or with a release lost (`forget_one`, a control).
+fn run_av1_with(file: &[u8], mut damage: Option<&mut Rng>, forget_one: bool) -> Result<usize, String> {
+    use crate::av1;
+    use crate::demux::{Codec, Demuxer};
+    let mut cur = Cursor::new(file);
+    let (mut dm, video) = Demuxer::open(&mut cur)?;
+    if !matches!(video.codec, Codec::Av1) {
+        return Err(format!("{} is not AV1", video.codec.name()));
+    }
+    let seq = av1::parse_av1c(&video.config)?.ok_or("no sequence header")?;
+    av1::check_supported(&seq)?;
+    let mut st = av1::Av1 { seq: Some(seq.clone()), ..Default::default() };
+    let mut pool = Pool { refs: vec![0; 40], seq, sample: 0, fault: None, forget_one };
+    let mut slots = [None; av1::NUM_REF_FRAMES];
+    let (mut shown, mut units) = (0, 0);
+    let mut buf = Vec::new();
+    let mut outcome = Ok(());
+    'passes: for pass in 0..2 {
+        if pass == 1 {
+            dm.seek(&mut cur, video.duration / 2.0)?;
+            st.reset();
+            for id in slots.iter_mut().filter_map(|s| s.take()) {
+                av1::Target::release(&mut pool, id);
+            }
+        }
+        loop {
+            buf.clear();
+            let Some(_) = dm.next(&mut cur, &mut buf)? else { break };
+            units += 1;
+            if units > 10_000 {
+                return Err("the reader runs on and on".into());
+            }
+            if let Some(rng) = damage.as_deref_mut() {
+                if rng.below(3) == 0 {
+                    damage_sample(&mut buf, rng);
+                }
+            }
+            let jobs = match st.temporal_unit(&buf) {
+                Ok(j) => j,
+                Err(e) => {
+                    outcome = Err(e);
+                    break 'passes;
+                }
+            };
+            if let Some(s) = &st.seq {
+                pool.seq = s.clone();
+            }
+            pool.sample = buf.len();
+            let (done, r) = av1::play(jobs, &mut slots, &mut pool, &|_| false);
+            // the shown surface goes through the display queue at once
+            shown += done.shown.is_some() as usize;
+            for id in done.held {
+                av1::Target::release(&mut pool, id);
+            }
+            if let Err(e) = r {
+                outcome = Err(e);
+                break 'passes;
+            }
+        }
+    }
+    for id in slots.iter_mut().filter_map(|s| s.take()) {
+        av1::Target::release(&mut pool, id);
+    }
+    if let Some(f) = pool.fault {
+        return Err(f);
+    }
+    let lost = pool.refs.iter().filter(|&&r| r != 0).count();
+    if lost != 0 {
+        return Err(format!("LEAK: {lost} of 40 surfaces did not come back"));
+    }
+    outcome.map(|_| shown)
+}
+
+#[test]
+fn av1_mutation_loop_never_panics() {
+    use crate::av1::tests::{A64_10_MKV, A64_GRAIN, A64_LIVE, A64_MP4};
+    let cases = 20_000;
+    let start = Instant::now();
+    let files = [A64_MP4, A64_10_MKV, A64_GRAIN, A64_LIVE];
+    // the unmutated files go all the way: every unit, then from the middle on again
+    let whole: Vec<usize> = files.iter().map(|f| run_av1(f).unwrap()).collect();
+    // (the live copy has no duration, so its "middle" is the start)
+    assert_eq!(whole, [30 + 18, 20 + 10, 24 + 12, 24 + 24], "whole files");
+    // the control: a lost release is caught
+    let lost = run_av1_with(A64_MP4, None, true);
+    assert!(lost.as_ref().is_err_and(|e| e.contains("LEAK")), "{lost:?}");
+    let mut rng = Rng(0xa1a1_0000_0000_0001);
+    let mut inner = Rng(0xa1a1_0000_0000_0002);
+    let (mut ok, mut err, mut panics, mut leaks, mut hangs) = (0, 0, Vec::new(), Vec::new(), Vec::new());
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    for case in 0..cases {
+        // half the cases damage the file, half the samples the reader gives (the OBUs and frame headers)
+        let src = files[case % files.len()];
+        let damage_inside = case % 2 == 1;
+        let f = if damage_inside { src.to_vec() } else { mutate(src, &mut rng) };
+        let t0 = Instant::now();
+        let mut r = Rng(inner.next() | 1);
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_av1_with(&f, damage_inside.then_some(&mut r), false))) {
+            Ok(Ok(_)) => ok += 1,
+            Ok(Err(e)) if e.contains("LEAK") || e.contains("on and on") => leaks.push((case, e)),
+            Ok(Err(_)) => err += 1,
+            Err(_) => panics.push(case),
+        }
+        if t0.elapsed() > Duration::from_secs(2) {
+            hangs.push(case);
+        }
+    }
+    std::panic::set_hook(hook);
+    println!(
+        "av1 mutation loop: {cases} cases in {:.2} s: {ok} played through, {err} errors, {} panics, {} leaks, {} slow",
+        start.elapsed().as_secs_f64(),
+        panics.len(),
+        leaks.len(),
+        hangs.len()
+    );
+    assert!(panics.is_empty(), "panics in cases {panics:?}");
+    assert!(leaks.is_empty(), "leaks: {leaks:?}");
+    assert!(hangs.is_empty(), "slow cases: {hangs:?}");
+    assert!(err > cases / 10, "the mutations should break many files ({err} errors)");
+    assert!(ok > cases / 20, "some damaged files should still play ({ok})");
+}

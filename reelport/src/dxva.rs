@@ -5,10 +5,12 @@
 //! The decoder uses DXVA's short slice format: the accelerator parses the slice headers itself, so the host
 //! sends the picture parameters (with the decoded picture buffer as the reference frame list), the scaling
 //! matrices, one short slice control entry per slice and the slices with start codes. Written from the DXVA
-//! specification for H.264 and the Direct3D 11 video documentation.
+//! specification for H.264 and the Direct3D 11 video documentation. HEVC (Main, Main 10) works the same way
+//! with its own structures; AV1 (profile 0) sends DXVA_PicParams_AV1 with the eight reference slots' surfaces,
+//! one DXVA_Tile_AV1 per tile and the tiles' data (layouts from the dxva.h pages of Microsoft's documentation).
 
 use crate::h264::{Current, Picture, Ref, Sps, NO_SURFACE};
-use crate::hevc;
+use crate::{av1, hevc};
 use crate::sys::*;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
@@ -65,6 +67,9 @@ pub struct Profile {
 pub const H264: Profile = Profile { guid: H264_VLD_NOFGT, format: DXGI_FORMAT_NV12, name: "H.264 VLD", raw: &[2] };
 pub const HEVC_MAIN: Profile = Profile { guid: HEVC_VLD_MAIN, format: DXGI_FORMAT_NV12, name: "HEVC Main VLD", raw: &[1, 2] };
 pub const HEVC_MAIN10: Profile = Profile { guid: HEVC_VLD_MAIN10, format: DXGI_FORMAT_P010, name: "HEVC Main 10 VLD", raw: &[1, 2] };
+/// AV1 main profile: one decoder profile for 8 bits (NV12 surfaces) and 10 bits (P010).
+pub const AV1_MAIN: Profile = Profile { guid: AV1_VLD_PROFILE0, format: DXGI_FORMAT_NV12, name: "AV1 profile 0 VLD", raw: &[1, 2] };
+pub const AV1_MAIN10: Profile = Profile { guid: AV1_VLD_PROFILE0, format: DXGI_FORMAT_P010, name: "AV1 profile 0 VLD", raw: &[1, 2] };
 
 /// The decoder profiles the graphics card offers (for messages and tests).
 pub fn profiles(device: &Com) -> Result<Vec<GUID>, String> {
@@ -255,6 +260,201 @@ impl Decoder {
         buffers.push((buffer::BITSTREAM, &self.bits[..]));
         submit(&self.vctx, self.decoder.0, view, &buffers, ctbs)
     }
+
+    /// Decodes one AV1 frame into surface `target`: `sample` is the temporal unit its tiles are in, `slots` the
+    /// surface of each reference slot before this frame's refresh (None: empty).
+    pub fn decode_av1(&mut self, seq: &av1::SequenceHeader, frame: &av1::Frame, sample: &[u8], target: u32, slots: &[Option<u32>; 8]) -> Result<(), String> {
+        let view = self.views.get(target as usize).ok_or("bad decode surface")?.0;
+        // StatusReportFeedbackNumber 0: no status report. Direct3D 11 defines no way to read them back, and the
+        // RTX 4060's driver (32.0.16.1714) keeps 24 unread reports per decoder and then ends the process
+        // (0xc0000409 in nvwgf2umx.dll at the 25th frame; work\m6\progress-stage2.md)
+        let params = av1_pic_params(seq, frame, target, slots, 0);
+        // the tiles' data one after another, and a DXVA_Tile_AV1 for each
+        self.bits.clear();
+        let mut control = Vec::with_capacity(frame.tiles.len() * AV1_TILE_SIZE);
+        for t in &frame.tiles {
+            let data = sample.get(t.offset..t.offset + t.size).ok_or("damaged stream: a tile is outside its sample")?;
+            control.extend_from_slice(&(self.bits.len() as u32).to_le_bytes());
+            control.extend_from_slice(&(t.size as u32).to_le_bytes());
+            control.extend_from_slice(&t.row.to_le_bytes());
+            control.extend_from_slice(&t.col.to_le_bytes());
+            control.extend_from_slice(&[0, 0, 0xff, 0]); // Reserved16Bits, anchor_frame (none), Reserved8Bits
+            self.bits.extend_from_slice(data);
+        }
+        let used = self.bits.len();
+        self.bits.resize(used.div_ceil(128) * 128, 0);
+        let buffers = [(buffer::PICTURE_PARAMETERS, &params[..]), (buffer::SLICE_CONTROL, &control[..]), (buffer::BITSTREAM, &self.bits[..])];
+        submit(&self.vctx, self.decoder.0, view, &buffers, frame.tiles.len() as u32)
+    }
+}
+
+/// sizeof(DXVA_PicParams_AV1), sizeof(DXVA_PicEntry_AV1) and sizeof(DXVA_Tile_AV1).
+pub const AV1_PIC_PARAMS_SIZE: usize = 912;
+pub const AV1_PIC_ENTRY_SIZE: usize = 36;
+pub const AV1_TILE_SIZE: usize = 16;
+
+/// DXVA_PicParams_AV1, little-endian, the layout of the dxva.h documentation of that structure (every field at its
+/// natural alignment, which leaves no padding: 912 octets). Bit fields fill each unit from its lowest bit.
+pub fn av1_pic_params(seq: &av1::SequenceHeader, f: &av1::Frame, target: u32, slots: &[Option<u32>; 8], feedback: u32) -> Vec<u8> {
+    let h = &f.header;
+    let mut v = Vec::with_capacity(AV1_PIC_PARAMS_SIZE);
+    let u16le = |v: &mut Vec<u8>, x: u16| v.extend_from_slice(&x.to_le_bytes());
+    let u32le = |v: &mut Vec<u8>, x: u32| v.extend_from_slice(&x.to_le_bytes());
+    u32le(&mut v, h.upscaled_width);
+    u32le(&mut v, h.frame_height);
+    u32le(&mut v, seq.max_width);
+    u32le(&mut v, seq.max_height);
+    v.push(target as u8);
+    v.push(h.superres_denom as u8);
+    v.push(seq.bit_depth as u8);
+    v.push(seq.profile);
+    // tiles
+    v.push(h.tile_cols as u8);
+    v.push(h.tile_rows as u8);
+    u16le(&mut v, h.context_update_tile_id as u16);
+    for i in 0..64 {
+        u16le(&mut v, h.tile_widths_sb.get(i).copied().unwrap_or(0));
+    }
+    for i in 0..64 {
+        u16le(&mut v, h.tile_heights_sb.get(i).copied().unwrap_or(0));
+    }
+    let coding: u32 = seq.use_128x128_superblock as u32
+        | (seq.enable_intra_edge_filter as u32) << 1
+        | (seq.enable_interintra_compound as u32) << 2
+        | (seq.enable_masked_compound as u32) << 3
+        | (h.allow_warped_motion as u32) << 4
+        | (seq.enable_dual_filter as u32) << 5
+        | (seq.enable_jnt_comp as u32) << 6
+        | (h.allow_screen_content_tools as u32) << 7
+        | (h.force_integer_mv as u32) << 8
+        | (seq.enable_cdef as u32) << 9
+        | (seq.enable_restoration as u32) << 10
+        | (seq.film_grain_params_present as u32) << 11
+        | (h.allow_intrabc as u32) << 12
+        | (h.allow_high_precision_mv as u32) << 13
+        | (h.is_motion_mode_switchable as u32) << 14
+        | (seq.enable_filter_intra as u32) << 15
+        | (h.disable_frame_end_update_cdf as u32) << 16
+        | (h.disable_cdf_update as u32) << 17
+        | (h.reference_select as u32) << 18
+        | (h.skip_mode_present as u32) << 19
+        | (h.reduced_tx_set as u32) << 20
+        | (h.use_superres as u32) << 21
+        | (h.tx_mode as u32 & 3) << 22
+        | (h.use_ref_frame_mvs as u32) << 24
+        | (seq.enable_ref_frame_mvs as u32) << 25
+        | 1 << 26; // reference_frame_update: the 7.20 update follows every frame decoded
+    u32le(&mut v, coding);
+    v.push(
+        (h.frame_type & 3) | (h.show_frame as u8) << 2 | (h.showable_frame as u8) << 3 | (seq.subsampling_x as u8) << 4 | (seq.subsampling_y as u8) << 5 | (seq.mono_chrome as u8) << 6,
+    );
+    v.push(h.primary_ref_frame);
+    v.push(h.order_hint as u8);
+    v.push(if seq.enable_order_hint { seq.order_hint_bits as u8 } else { 0 });
+    // frame_refs[7]: DXVA_PicEntry_AV1 for LAST_FRAME .. ALTREF_FRAME
+    for i in 0..av1::REFS_PER_FRAME {
+        let (w, ht) = f.ref_sizes[i];
+        u32le(&mut v, if h.frame_is_intra { 0 } else { w });
+        u32le(&mut v, if h.frame_is_intra { 0 } else { ht });
+        let gm = &h.gm_params[i + 1];
+        for p in gm {
+            v.extend_from_slice(&p.to_le_bytes());
+        }
+        let invalid = !av1::shear_valid(gm);
+        v.push(invalid as u8 | (h.gm_type[i + 1] & 3) << 1);
+        v.push(if h.frame_is_intra { 0xff } else { h.ref_frame_idx[i] as u8 });
+        u16le(&mut v, 0);
+    }
+    for s in slots {
+        v.push(s.map_or(0xff, |id| id as u8));
+    }
+    // loop_filter
+    v.extend_from_slice(&h.loop_filter_level);
+    v.push(h.loop_filter_sharpness);
+    v.push(h.loop_filter_delta_enabled as u8 | (h.loop_filter_delta_update as u8) << 1 | (h.delta_lf_multi as u8) << 2 | (h.delta_lf_present as u8) << 3);
+    v.extend(h.loop_filter_ref_deltas.iter().map(|&d| d as u8));
+    v.extend(h.loop_filter_mode_deltas.iter().map(|&d| d as u8));
+    v.push(h.delta_lf_res);
+    v.extend_from_slice(&h.lr_type);
+    for l in h.lr_unit_log2 {
+        u16le(&mut v, l);
+    }
+    u16le(&mut v, 0);
+    // quantization
+    v.push(h.delta_q_present as u8 | (h.delta_q_res & 3) << 1);
+    v.push(h.base_q_idx);
+    for d in [h.delta_q_y_dc, h.delta_q_u_dc, h.delta_q_v_dc, h.delta_q_u_ac, h.delta_q_v_ac] {
+        v.push(d as u8);
+    }
+    if h.using_qmatrix {
+        v.extend_from_slice(&[h.qm_y, h.qm_u, h.qm_v]);
+    } else {
+        v.extend_from_slice(&[0xff; 3]);
+    }
+    u16le(&mut v, 0);
+    // cdef
+    v.push(h.cdef_damping_minus_3 & 3 | (h.cdef_bits & 3) << 2);
+    for (p, s) in h.cdef_y {
+        v.push(p & 63 | (s & 3) << 6);
+    }
+    for (p, s) in h.cdef_uv {
+        v.push(p & 63 | (s & 3) << 6);
+    }
+    v.push(h.interpolation_filter);
+    // segmentation
+    v.push(h.segmentation_enabled as u8 | (h.segmentation_update_map as u8) << 1 | (h.segmentation_update_data as u8) << 2 | (h.segmentation_temporal_update as u8) << 3);
+    v.extend_from_slice(&[0; 3]);
+    for seg in &h.feature_enabled {
+        v.push(seg.iter().enumerate().fold(0u8, |m, (j, &on)| m | (on as u8) << j));
+    }
+    for seg in &h.feature_data {
+        for d in seg {
+            v.extend_from_slice(&d.to_le_bytes());
+        }
+    }
+    // film_grain
+    let g = &h.film_grain;
+    let on = seq.film_grain_params_present && g.apply;
+    let flags: u16 = if on {
+        1 | (g.scaling_minus_8 as u16 & 3) << 1
+            | (g.chroma_scaling_from_luma as u16) << 3
+            | (g.ar_coeff_lag as u16 & 3) << 4
+            | (g.ar_coeff_shift_minus_6 as u16 & 3) << 6
+            | (g.grain_scale_shift as u16 & 3) << 8
+            | (g.overlap as u16) << 10
+            | (g.clip_to_restricted_range as u16) << 11
+            | ((seq.matrix_coefficients == 0) as u16) << 12
+    } else {
+        0
+    };
+    u16le(&mut v, flags);
+    u16le(&mut v, if on { g.seed } else { 0 });
+    let points = |v: &mut Vec<u8>, p: &[(u8, u8)], n: usize| {
+        for i in 0..n {
+            let (x, y) = if on { p.get(i).copied().unwrap_or((0, 0)) } else { (0, 0) };
+            v.extend_from_slice(&[x, y]);
+        }
+        v.push(if on { p.len() as u8 } else { 0 });
+    };
+    points(&mut v, &g.points_y, 14);
+    points(&mut v, &g.points_cb, 10);
+    points(&mut v, &g.points_cr, 10);
+    let coeffs = |v: &mut Vec<u8>, c: &[u8], n: usize| {
+        for i in 0..n {
+            v.push(if on { c.get(i).copied().unwrap_or(0) } else { 0 });
+        }
+    };
+    coeffs(&mut v, &g.ar_y, 24);
+    coeffs(&mut v, &g.ar_cb, 25);
+    coeffs(&mut v, &g.ar_cr, 25);
+    let m = |x: u8| if on { x } else { 0 };
+    v.extend_from_slice(&[m(g.cb_mult), m(g.cb_luma_mult), m(g.cr_mult), m(g.cr_luma_mult), 0]);
+    u16le(&mut v, if on { g.cb_offset } else { 0 });
+    u16le(&mut v, if on { g.cr_offset } else { 0 });
+    u32le(&mut v, 0); // Reserved32Bits
+    u32le(&mut v, feedback);
+    debug_assert_eq!(v.len(), AV1_PIC_PARAMS_SIZE);
+    v
 }
 
 /// One picture through the accelerator: BeginFrame, the buffers, SubmitDecoderBuffers, EndFrame. `units` is the
@@ -618,6 +818,60 @@ mod tests {
     use crate::h264::{self, Done, Dpb, Params};
     use crate::mp4;
     use std::io::Cursor;
+
+    /// Which AV1 decoders this machine's adapters offer: profile, surface formats, configurations at 1080p and
+    /// 2160p (ConfigBitstreamRaw values). Prints only (needs the graphics adapters).
+    #[test]
+    #[ignore = "needs the graphics adapters: cargo test --release -- --ignored --nocapture adapters"]
+    fn adapters_name_their_av1_decoders() {
+        for (name, f) in [("default adapter", 0), ("Intel adapter (flag 1024)", crate::flags::INTEGRATED_GPU), ("WARP", crate::flags::WARP)] {
+            let dev = match crate::render::create_device(f, &|_| {}) {
+                Ok(d) => d,
+                Err(e) => {
+                    println!("{name}: no device ({e})");
+                    continue;
+                }
+            };
+            let list = profiles(&dev.device).unwrap_or_default();
+            println!("{name} = {}: {} decoder profiles", dev.adapter, list.len());
+            for (g, what) in [(AV1_VLD_PROFILE0, "AV1 profile 0"), (AV1_VLD_PROFILE1, "AV1 profile 1"), (AV1_VLD_PROFILE2, "AV1 profile 2"), (HEVC_VLD_MAIN10, "HEVC Main 10")] {
+                if !list.contains(&g) {
+                    println!("  {what}: not offered");
+                    continue;
+                }
+                let vdev = dev.device.query(&IID_ID3D11VIDEODEVICE).unwrap();
+                // SAFETY: ID3D11VideoDevice queries with valid in and out parameters
+                unsafe {
+                    let format: unsafe extern "system" fn(*mut c_void, *const GUID, u32, *mut i32) -> i32 = vdev.method(slot::VDEV_CHECK_VIDEO_DECODER_FORMAT);
+                    let count: unsafe extern "system" fn(*mut c_void, *const D3D11_VIDEO_DECODER_DESC, *mut u32) -> i32 = vdev.method(slot::VDEV_GET_VIDEO_DECODER_CONFIG_COUNT);
+                    let get: unsafe extern "system" fn(*mut c_void, *const D3D11_VIDEO_DECODER_DESC, u32, *mut D3D11_VIDEO_DECODER_CONFIG) -> i32 = vdev.method(slot::VDEV_GET_VIDEO_DECODER_CONFIG);
+                    let mut line = format!("  {what}: offered;");
+                    for (fmt, fname) in [(DXGI_FORMAT_NV12, "NV12"), (DXGI_FORMAT_P010, "P010")] {
+                        let mut ok = 0;
+                        let hr = format(vdev.0, &g, fmt, &mut ok);
+                        line += &format!(" {fname} {}", if hr >= 0 && ok != 0 { "yes" } else { "no" });
+                        if hr < 0 || ok == 0 {
+                            continue;
+                        }
+                        for (w, h) in [(1920, 1088), (3840, 2160), (8192, 4352)] {
+                            let desc = D3D11_VIDEO_DECODER_DESC { Guid: g, SampleWidth: w, SampleHeight: h, OutputFormat: fmt };
+                            let mut n = 0;
+                            let hr = count(vdev.0, &desc, &mut n);
+                            let mut raws = Vec::new();
+                            for i in 0..if hr >= 0 { n } else { 0 } {
+                                let mut c = D3D11_VIDEO_DECODER_CONFIG::default();
+                                if get(vdev.0, &desc, i, &mut c) >= 0 {
+                                    raws.push((c.ConfigBitstreamRaw, c.ConfigMinRenderTargetBuffCount));
+                                }
+                            }
+                            line += &format!(" [{w}x{h}: {}]", if hr < 0 { format!("{hr:#x}") } else { format!("raw/min surfaces {raws:?}") });
+                        }
+                    }
+                    println!("{line}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn picture_parameters_have_the_dxva_layout() {

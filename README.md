@@ -2,19 +2,19 @@
 
 A media library for playing sound and video on Windows without FFmpeg, for Latheport 2.0.
 
-**Status: M6 stage 1, two video codecs in three containers.** reelport plays **H.264 and HEVC video in MP4,
-Matroska (.mkv) and WebM**: its own MP4 and Matroska readers, its own H.264 and HEVC bookkeeping, and
+**Status: M6 stage 2, three video codecs in three containers.** reelport plays **H.264, HEVC and AV1 video in
+MP4, Matroska (.mkv) and WebM**: its own MP4 and Matroska readers, its own H.264, HEVC and AV1 bookkeeping, and
 
 - decoding on the graphics card through Direct3D 11 video (D3D11VA), the decoded pictures staying on the card
-  from the decoder to the screen (the default; H.264, HEVC Main and HEVC Main 10), or
+  from the decoder to the screen (the default; H.264, HEVC Main and Main 10, AV1 Main at 8 and 10 bits), or
 - its own **software H.264 decoder**, written from the ITU-T H.264 standard, when the graphics card cannot decode
   an H.264 stream or when it is asked for (flag 2048). Each picture shown is then copied to a texture for the
-  same renderer. There is no software HEVC decoder: a graphics card that cannot decode HEVC stops the file with
-  a message that says so.
+  same renderer. There is no software HEVC or AV1 decoder: a graphics card that cannot decode them stops the
+  file with a message that says so.
 
 Pictures are shown on the vertical blank against the sound device's clock. **Sound is not decoded yet**: the
-clock runs on a stream of silence. **VP9 and AV1 are not decoded yet**: their tracks are found and named, and
-the file stops with a message (see "Not yet" below).
+clock runs on a stream of silence. **VP9 is not decoded yet**: its tracks are found and named, and the file
+stops with a message (see "Not yet" below).
 
 ## Matroska and WebM
 
@@ -77,12 +77,39 @@ launch can draw). The time code on screen against `rp_position` (20 s, then a se
 34 ms in 5 of 8 runs; in the other 3 the screen read 0 s throughout (twice on 2160p60, once on 1080p60) while
 playback went on. The cause is not found yet; 13 of 13 further loops of those screen reads were within 0.5 s.
 
+## AV1 on the graphics card
+
+AV1 Main profile (4:2:0, 8 or 10 bits) is decoded through D3D11VA. reelport reads the open bitstream units, the
+sequence header (from the `av1C` record or Matroska's CodecPrivate, or in the stream), the uncompressed frame
+headers with the state they depend on in the eight reference slots (order hints, frame sizes, loop filter
+deltas, segmentation, global motion, film grain), the set frame refs process and the tile groups, written from
+the AV1 specification; the graphics card does the rest. Each temporal unit shows one frame: a frame decoded
+now, or one decoded earlier and shown again (`show_existing_frame`). Decoding can start at any key frame, so a
+seek starts at the key frame at or before the target.
+
+Superres (frames coded narrower and widened), loop restoration, CDEF, quantiser matrices, segmentation, delta
+q and delta loop filter, several tiles in one or several tile groups, odd picture sizes and film grain decode.
+Film grain is applied by the graphics card: on the RTX 4060 the frames with grain are identical to FFmpeg's;
+the Intel UHD 770 adds grain of the same strength in its own pattern (up to 4 levels away from FFmpeg's, 0.47
+on average over 120 frames), so there the frames with grain are not identical.
+
+Refused by name: profiles 1 and 2 (4:4:4 and 4:2:2), monochrome, spatial layers, a picture size or bit depth
+that changes inside the stream, and graphics cards without AV1 decoding (WARP, older cards).
+
+The headers as reelport reads them agree with FFmpeg's reading of the same files (`tools/av1trace.py` against
+FFmpeg's `trace_headers`): 0 differences in 660,977 syntax elements of 16,318 frame headers over 19 files. 20,000
+damaged copies of the four AV1 test files, and of the frames inside them, went through the reader, the headers
+and the reference bookkeeping in the tests: 0 panics, 0 lost surfaces.
+
+The RTX 4060's driver (32.0.16.1714) ends the process at the 25th AV1 frame when every frame asks for a status
+report (`StatusReportFeedbackNumber`), and Direct3D 11 has no call to read those reports, so reelport asks for
+none.
+
 ## Not yet
 
 - **VP9** is found in WebM, Matroska and MP4 but not decoded: decoding it on the graphics card needs Microsoft's
   DirectX Video Acceleration specification for VP9 (the layout of `DXVA_PicParams_VP9`), which is only offered
   as a download and not on Microsoft's documentation site.
-- **AV1** is found in MP4 and Matroska but not decoded yet.
 
 `reelport.dll` opens its own window, Direct3D 11 device, file and sound device on its own threads, so the
 first picture is up while the program that called it (a PyInstaller + PySide6 app, say) is still starting.
@@ -209,9 +236,10 @@ is also written there.
 
 ## Requirements
 
-Windows 10 or 11 with Direct3D 11. 8-bit 4:2:0 H.264 or 8- and 10-bit 4:2:0 HEVC, frame pictures (no interlaced
-video), in MP4 files that are not fragmented or in Matroska and WebM files. For decoding on the graphics card:
-H.264 and HEVC decoding through Direct3D 11 with the short slice format (NVIDIA and Intel tested). The software decoder needs a 64-bit x86 processor for its vector code (it has scalar
+Windows 10 or 11 with Direct3D 11. 8-bit 4:2:0 H.264, 8- and 10-bit 4:2:0 HEVC or AV1 Main, frame pictures (no
+interlaced video), in MP4 files that are not fragmented or in Matroska and WebM files. For decoding on the
+graphics card: H.264 and HEVC decoding through Direct3D 11 with the short slice format, AV1 profile 0 decoding
+(NVIDIA and Intel tested). The software decoder needs a 64-bit x86 processor for its vector code (it has scalar
 code for anything else). Without a sound device the clock falls back to the system timer.
 
 ## Build
@@ -231,7 +259,9 @@ cargo test --release
 `h264soft decode|compare|bench INPUT [OUT.yuv|REF.yuv] [--frames N] [--threads N] [--scalar]`, where INPUT is an
 MP4 file or a raw H.264 byte stream. `tools\matrix.py` makes the libx264 feature streams and compares every frame
 with FFmpeg's (FFmpeg on PATH); `tools\conformance.py` runs the JVT conformance bitstreams when their zip files
-are under `work\conformance\h264\`.
+are under `work\conformance\h264\`. `av1headers.exe INPUT [--frames N]` prints the AV1 frame headers of an MP4,
+Matroska or WebM file as reelport reads them, one line each; `tools\av1trace.py FILE...` compares them with
+FFmpeg's reading (`--shift 1` is the control that must fail).
 
 ## License
 
