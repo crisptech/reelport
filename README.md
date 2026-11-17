@@ -109,6 +109,12 @@ FFmpeg's `trace_headers`): 0 differences in 660,977 syntax elements of 16,318 fr
 damaged copies of the four AV1 test files, and of the frames inside them, went through the reader, the headers
 and the reference bookkeeping in the tests: 0 panics, 0 lost surfaces.
 
+Against VLC 3.0.24 (players taking turns, measured as for HEVC above), reelport shows the first picture after
+333 to 337 ms (VLC 545 to 555), seeks in 10.8 to 11.5 ms (VLC 64 to 129), uses 1.5, 2.4 and 2.5 % of a core for
+1080p30, 1080p60 and 2160p60 (VLC 4.2, 6.6 and 6.8) and drops no frames; private memory is 51 and 54 MB at 1080p
+(VLC 59 and 62) but 105 MB at 2160p60 (VLC 98: not traced yet). The on-screen clock check passed on 1080p60 and
+2160p60 and failed on 1080p30 (one read of 189 was 133 ms off; the limit is 87 ms).
+
 The RTX 4060's driver (32.0.16.1714) ends the process at the 25th AV1 frame when every frame asks for a status
 report (`StatusReportFeedbackNumber`), and Direct3D 11 has no call to read those reports, so reelport asks for
 none.
