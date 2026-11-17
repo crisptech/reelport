@@ -90,11 +90,19 @@ seek starts at the key frame at or before the target.
 Superres (frames coded narrower and widened), loop restoration, CDEF, quantiser matrices, segmentation, delta
 q and delta loop filter, several tiles in one or several tile groups, odd picture sizes and film grain decode.
 Film grain is applied by the graphics card: on the RTX 4060 the frames with grain are identical to FFmpeg's;
-the Intel UHD 770 adds grain of the same strength in its own pattern (up to 4 levels away from FFmpeg's, 0.47
-on average over 120 frames), so there the frames with grain are not identical.
+the Intel UHD 770 adds grain of the same strength in its own pattern (up to 4 levels away from FFmpeg's, 0.48
+on average over 120 frames, where FFmpeg's frames with and without grain are up to 2 apart, 0.28 on average), so
+there the frames with grain are not identical.
 
 Refused by name: profiles 1 and 2 (4:4:4 and 4:2:2), monochrome, spatial layers, a picture size or bit depth
 that changes inside the stream, and graphics cards without AV1 decoding (WARP, older cards).
+
+Decoded frames are bit-exact with FFmpeg's (libdav1d): 3400 of 3400 frames over 15 files on the RTX 4060 (the
+corpus's three AV1 files, a 10-bit clip in MP4 and in Matroska, and ten clips made with libaom and SVT-AV1:
+random access and low delay, superres, loop restoration, quantiser matrices with segmentation and delta q, 2x2
+tiles, 642x362 in WebM, 10 bits at 642x362, a live recording without Cues, film grain), and 1140 of 1140 over the
+14 files without film grain on the Intel UHD 770. Every file is compared twice in the middle of a keyframe
+interval: with FFmpeg seeking, and with FFmpeg decoding from frame 0 and the frames picked by number.
 
 The headers as reelport reads them agree with FFmpeg's reading of the same files (`tools/av1trace.py` against
 FFmpeg's `trace_headers`): 0 differences in 660,977 syntax elements of 16,318 frame headers over 19 files. 20,000

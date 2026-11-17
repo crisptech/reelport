@@ -32,8 +32,9 @@
 - `rp_decode_frames` gives 10-bit video as P010.
 - VP9 tracks are found and named, and the file stops with a message: VP9 is not decoded yet.
 - Plays AV1 (Main profile: 4:2:0, 8 and 10 bits) in MP4, Matroska and WebM, decoded on the graphics card through D3D11VA. reelport reads the sequence and frame headers, the tile groups and the eight reference slots itself, written from the AV1 specification. Superres, loop restoration, quantiser matrices, segmentation, several tiles and tile groups, frames shown again later (`show_existing_frame`) and film grain decode.
+- AV1 frames are bit-exact with FFmpeg's (libdav1d): 3400 of 3400 frames over 15 files on the RTX 4060, film grain included, and 1140 of 1140 frames over 14 files without film grain on the Intel UHD 770.
 - AV1 headers as reelport reads them agree with FFmpeg's reading of the same files: 0 differences in 660,977 syntax elements of 16,318 frame headers over 19 files (`tools/av1trace.py`).
-- AV1 film grain is applied by the graphics card. On the RTX 4060 the frames with grain are identical to FFmpeg's; the Intel UHD 770 adds grain of the same strength in its own pattern (up to 4 levels away from FFmpeg's, 0.47 on average), so its frames with grain are not identical.
+- AV1 film grain is applied by the graphics card. On the RTX 4060 the frames with grain are identical to FFmpeg's; the Intel UHD 770 adds grain of the same strength in its own pattern (up to 4 levels away from FFmpeg's, 0.48 on average), so its frames with grain are not identical.
 - Refused by name: AV1 profiles 1 and 2 (4:4:4 and 4:2:2), monochrome, spatial layers, a picture size that changes inside the stream, and graphics cards without AV1 decoding (there is no software AV1 decoder).
 - Damaged AV1 files give an error, never a crash: 20,000 damaged copies of the four AV1 test files, and of the frames inside them, through the reader, the headers and the reference bookkeeping in the tests: 0 panics, 0 lost surfaces.
 - Works around an NVIDIA driver fault: the RTX 4060's driver (32.0.16.1714) ended the process at the 25th AV1 frame when each frame asked for a status report, so reelport asks for none.
