@@ -4,7 +4,8 @@
 //!                                                      little-endian integers (left-justified) for PCM and FLAC,
 //!                                                      32-bit floats for Vorbis and float PCM
 //!   sound bench INPUT                                  decodes the whole track, prints the time it took
-//!   sound resample FROM TO                             pass band ripple and stop band (alias) figures
+//!   sound resample FROM TO [--linear]                  pass band ripple and stop band (alias) figures
+//!                                                      (--linear: the control, linear interpolation)
 //!
 //! Each prints one line of JSON. Samples before position 0 (Vorbis start trimming) are dropped, as are those
 //! before S after a seek. Exit code 0: done; 1: an error (printed).
@@ -20,8 +21,8 @@ fn main() {
     let r = match args.get(1).map(|s| s.as_str()) {
         Some("decode") if args.len() >= 4 => decode(&args[2], Some(&args[3]), opt("--start"), opt("--seconds")),
         Some("bench") if args.len() >= 3 => decode(&args[2], None, None, None),
-        Some("resample") if args.len() >= 4 => resample(args[2].parse().unwrap_or(44100), args[3].parse().unwrap_or(48000)),
-        _ => Err("usage: sound decode INPUT OUT [--start S] [--seconds T] | sound bench INPUT | sound resample FROM TO".into()),
+        Some("resample") if args.len() >= 4 => resample(args[2].parse().unwrap_or(44100), args[3].parse().unwrap_or(48000), args.iter().any(|a| a == "--linear")),
+        _ => Err("usage: sound decode INPUT OUT [--start S] [--seconds T] | sound bench INPUT | sound resample FROM TO [--linear]".into()),
     };
     match r {
         Ok(line) => println!("{line}"),
@@ -110,7 +111,8 @@ fn decode(path: &str, out_path: Option<&str>, start: Option<f64>, seconds: Optio
 
 /// Pass band ripple (worst deviation from 0 dB at 40 frequencies up to 20 kHz scaled to the lower rate) and
 /// the worst alias or image level (tones in the band that cannot be represented), in dB.
-fn resample(from: u32, to: u32) -> Result<String, String> {
+/// `linear`: the control, linear interpolation in place of the resampler (its figures must miss the marks).
+fn resample(from: u32, to: u32, linear: bool) -> Result<String, String> {
     let n = 1 << 15;
     let level = |x: &[f32], rate: f64, f: f64| {
         let (mut re, mut im) = (0.0f64, 0.0f64);
@@ -125,6 +127,16 @@ fn resample(from: u32, to: u32) -> Result<String, String> {
     };
     let through = |f: f64| {
         let x: Vec<f32> = (0..n).map(|i| 0.5 * (2.0 * std::f64::consts::PI * f * i as f64 / from as f64).sin() as f32).collect();
+        if linear {
+            let step = from as f64 / to as f64;
+            return (0..((n as f64 - 1.0) / step) as usize)
+                .map(|k| {
+                    let t = k as f64 * step;
+                    let (i, fr) = (t as usize, (t - t.floor()) as f32);
+                    x[i] * (1.0 - fr) + x[(i + 1).min(n - 1)] * fr
+                })
+                .collect();
+        }
         let mut r = Resampler::new(from, to, 1);
         let mut y = Vec::new();
         for c in x.chunks(1024) {
@@ -181,7 +193,7 @@ fn resample(from: u32, to: u32) -> Result<String, String> {
     r.run(&x, &mut y);
     let ms = t1.elapsed().as_secs_f64() * 1000.0;
     Ok(format!(
-        "{{\"from\":{from},\"to\":{to},\"taps\":{taps},\"pass_edge_hz\":{pass_edge:.0},\"ripple_db\":{ripple:.5},\"worst_alias_db\":{alias:.1},\"alias_tones\":{tested},\
+        "{{\"linear_control\":{linear},\"from\":{from},\"to\":{to},\"taps\":{taps},\"pass_edge_hz\":{pass_edge:.0},\"ripple_db\":{ripple:.5},\"worst_alias_db\":{alias:.1},\"alias_tones\":{tested},\
          \"stereo_10s_ms\":{ms:.2},\"measure_ms\":{:.0}}}",
         t0.elapsed().as_secs_f64() * 1000.0
     ))

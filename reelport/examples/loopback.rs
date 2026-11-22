@@ -5,8 +5,8 @@
 //!
 //! One line of JSON: `onsets` (performance-counter seconds, the clock Python's time.perf_counter reads, of the
 //! first sample above the threshold after at least GAP ms below it), `peak_dbfs`, `packets`. With --ready, FILE
-//! is written once the capture runs (so a caller can start what it measures). With --live, each onset is also
-//! printed as it comes (`onset T`, before the JSON line). Exit code 1: no loopback capture.
+//! is written once the capture runs (so a caller can start what it measures). With --live, `ready` is printed once
+//! the capture runs and each onset as it comes (`onset T`), before the JSON line. Exit code 1: no loopback capture.
 
 use std::io::Write;
 
@@ -28,6 +28,11 @@ fn main() {
     };
     if let Some(p) = opt("--ready") {
         let _ = std::fs::write(p, "ready");
+    }
+    if live {
+        let mut o = std::io::stdout().lock();
+        let _ = writeln!(o, "ready");
+        let _ = o.flush();
     }
     let threshold = 10f64.powf(threshold_db / 20.0) as f32;
     let rate = lb.format.rate as f64;
