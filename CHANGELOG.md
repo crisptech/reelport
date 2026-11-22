@@ -9,6 +9,16 @@
 - Damaged sound files are read safely: 20000 damaged files decoded, seeked and played with no crash.
 - Sound files start playing 154 to 172 ms after launch from host A (VLC 3.0.24: 337 to 377 ms) with 0.8 to 0.9 % of one CPU core (VLC: 1.4 to 2.3 %); a seek is heard after about 18 ms.
 - Sound and picture stay in step: the sound leads the picture by 6 to 9 ms (VLC 3.0.24: trails by 12 to 14 ms).
+- Opus is decoded and played, in Ogg (.opus), Matroska, WebM and MP4: SILK, CELT and hybrid frames, mono, stereo and up to 8 channels, every frame size from 2.5 to 60 ms and packets of up to 120 ms. The pre-skip, the end trimming and the output gain are applied, and seeking starts 80 ms early so the sound is right at the target.
+- Opus accuracy against FFmpeg's libopus decoder over 56 test files: RFC 6716's quality check passes on all of them, files that use only SILK are bit-exact, and the rest are within 1.2e-5 of full scale (SNR 99.4 dB or better).
+- Lost or damaged Opus frames are concealed instead of stopping the sound (CELT frames with noise, so they sound different from libopus's concealment).
+- Opus with more than 2 channels comes out in the usual WAVE order (front left, front right, centre, LFE, back, side).
+- MP4 sound tracks stop where the edit list ends, so the encoder's padding at the end of an Opus or FLAC track is no longer played.
+- FLAC in MP4 with a `dfLa` box of a version other than 0 is refused with a message.
+- An Ogg Vorbis or Opus file of a single page keeps its end trimmed after a seek.
+- Matroska, WebM and MP4 files with sound and no video (a .webm or .mka of Opus, say) play as sound files, without a graphics device; finding out reads their headers (0.15 to 0.45 ms here, 2.1 ms for a 20 MB MP4 read for the first time).
+- Damaged sound files: 20000 damaged copies of 14 test files (6 of them Opus) decoded, seeked and played with no crash.
+- `tools/opus_compare.py`: RFC 6716's quality check for Opus decoders in Python; `sound.exe decode` writes Opus as 32-bit floats.
 - New library: reelport.dll with a plain C interface, usable from C, Rust and Python's ctypes.
 - Plays H.264 video in MP4: its own MP4 reader (sample tables, edit lists), H.264 parameter sets, slice headers, picture order count, reference marking and output order, and decoding on the graphics card through Direct3D 11 video.
 - Decoded pictures stay on the graphics card: the renderer samples the decoder's surfaces directly, with the colour matrix and range the stream asks for (BT.709 or BT.601 by picture size when it does not say).

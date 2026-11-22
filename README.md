@@ -23,22 +23,43 @@ reelport reads and decodes sound itself:
 - **Files**: WAV (RIFF, RF64 and BW64; PCM of 8, 16, 24 and 32 bits, 32- and 64-bit floats, WAVE_FORMAT_EXTENSIBLE
   with its channel mask), native FLAC (with or without an ID3 tag in front), Ogg (RFC 3533: pages checked by
   their CRC, packets across pages, damaged pages skipped, seeking by bisection on the granule position) with
-  Vorbis or FLAC, and the sound tracks of Matroska/WebM (FLAC, Vorbis, PCM; CodecDelay and DiscardPadding are
-  honoured) and MP4 (FLAC).
+  Vorbis, FLAC or Opus (RFC 7845: pre-skip, end trimming by the last granule position, output gain, seeking
+  80 ms early), and the sound tracks of Matroska/WebM (FLAC, Vorbis, Opus, PCM; CodecDelay, SeekPreRoll and
+  DiscardPadding are honoured) and MP4 (FLAC and Opus; the edit list's start and end are honoured).
 - **Decoders**: PCM; FLAC from RFC 9639 (every subframe type, fixed orders 0 to 4, linear prediction of orders
   1 to 32, wasted bits, the three stereo decorrelations, 4 to 32 bits, 1 to 8 channels, CRC-8 and CRC-16
   checked); Vorbis I from the Xiph.Org specification (floor 1, residues 0 to 2, coupling, inverse MDCT through
-  a complex FFT). Floor 0 Vorbis streams are refused. Opus, AAC, MP3, AC-3 and DTS are not decoded yet.
+  a complex FFT); Opus from RFC 6716 with the decoder changes of RFC 8251: SILK (narrow, medium and wide band),
+  CELT and hybrid frames, mono and stereo, every frame size from 2.5 to 60 ms, all four packet codes (up to
+  120 ms a packet), the mode transitions with their redundant frames, and up to 8 channels in channel mapping
+  families 0 and 1 (Vorbis order, given out in WAVE order). Floor 0 Vorbis streams and Opus mapping families
+  other than 0 and 1 (ambisonics, unnamed channels) are refused. AAC, MP3, AC-3 and DTS are not decoded yet.
 - **Accuracy**: PCM and FLAC are bit-exact with FFmpeg's decoders and Vorbis is within 3.6e-7 of full scale
-  (SNR 135.7 dB or better) over 118 test files, whole and after a seek.
-- **Damaged files**: 20000 damaged copies of eight small sound files (WAV, FLAC, Ogg, Matroska, WebM, MP4)
-  decode, seek and play through the mixer and resampler with no crash, no lost samples and none slower than 2 s.
+  (SNR 135.7 dB or better) over 118 test files, whole and after a seek. Opus against FFmpeg's libopus decoder
+  (float output) on 56 files made with FFmpeg's libopus encoder (every mode, bandwidth and frame size, mono,
+  stereo, 3.0 to 7.1, 6 to 510 kbit/s, VBR, constrained VBR and CBR, in-band FEC, DTX, the encoder's own mode
+  switches, output gain; in Ogg, WebM, Matroska and MP4): `opus_compare` (RFC 6716 section 6) passes on all of
+  them (quality 95.4 % or more, 99.3 % or more without DTX), SILK-only files are bit-exact, the others are within
+  1.2e-5 of full scale (SNR 99.4 dB or better); 7 seeks match too. Controls that must fail do: the output 2.5 ms
+  late, one SILK step and one CELT step broken on purpose, and a wrong channel order.
+- **Lost Opus frames** are concealed. SILK frames are concealed as the RFC's reference decoder does (identical to
+  libopus's output, or within 4e-3 of full scale where libopus differs, and identical again two frames on); CELT
+  frames by shaped noise, the simplest concealment the RFC allows, where libopus extrapolates the pitch, so a
+  lost CELT frame sounds different and the difference fades over a few frames. In-band FEC data is read past, not
+  used to rebuild a lost packet.
+- **Opus in MP4** (`Opus` sample entry, `dOps` box) is read as FFmpeg writes it: the layout (OpusHead's fields,
+  big-endian, after a version octet, without the magic) was worked out from FFmpeg's files, not from the
+  encapsulation specification, which was not at hand.
+- **Damaged files**: 20000 damaged copies of fourteen small sound files (WAV, FLAC, Ogg, Matroska, WebM, MP4;
+  six of them Opus) decode, seek and play through the mixer and resampler with no crash, no lost samples and
+  none slower than 2 s.
 - **Playback**: the sound is mixed to the device's channels (centre and surrounds folded in at -3 dB, LFE
   dropped when the device has none) and resampled to the device's rate by a polyphase windowed-sinc filter
   (flat to 0.01 dB up to 20 kHz between 44.1 and 48 kHz, aliases below -90 dB), then written into the WASAPI
   stream that is the clock: pictures follow the sound device. The device's own format is used and never
   changed. A file with no sound reelport decodes plays against silence, as before.
-- **Sound files** (WAV, FLAC, Ogg) play without a graphics device: the window opens and the sound starts
+- **Sound files** (WAV, FLAC, Ogg, and Matroska, WebM or MP4 files with sound and no video) play without a
+  graphics device: the window opens and the sound starts
   about 30 to 40 ms after `rp_quickstart`.
 
 ### Measured (M6: sound files against VLC 3.0.24)
@@ -355,7 +376,10 @@ with FFmpeg's (FFmpeg on PATH); `tools\conformance.py` runs the JVT conformance 
 are under `work\conformance\h264\`. `av1headers.exe INPUT [--frames N]` prints the AV1 frame headers of an MP4,
 Matroska or WebM file as reelport reads them, one line each; `tools\av1trace.py FILE...` compares them with
 FFmpeg's reading (`--shift 1` is the control that must fail). `vp9headers.exe INPUT [--frames N]` and
-`tools\vp9trace.py FILE...` do the same for VP9's uncompressed headers.
+`tools\vp9trace.py FILE...` do the same for VP9's uncompressed headers. `sound.exe decode INPUT OUT` writes a sound
+track as reelport decodes it (raw, interleaved), and `tools\opus_compare.py [-s] REF.sw OUT.sw` is RFC 6716's
+quality check for Opus decoders, written in Python (NumPy). Opus's tables are generated from RFC 6716 by
+`tools\opus_tables.py`. See [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
 
 ## License
 

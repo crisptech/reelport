@@ -2,11 +2,13 @@
 //!
 //!   sound decode INPUT OUT [--start S] [--seconds T]   decoded samples to OUT, raw and interleaved: 32-bit
 //!                                                      little-endian integers (left-justified) for PCM and FLAC,
-//!                                                      32-bit floats for Vorbis and float PCM
+//!                                                      32-bit floats for Vorbis, Opus and float PCM
 //!   sound bench INPUT                                  decodes the whole track, prints the time it took
+//!   sound probe INPUT                                  whether the player takes INPUT as a sound file
 //!   sound resample FROM TO [--linear]                  pass band ripple and stop band (alias) figures
 //!                                                      (--linear: the control, linear interpolation)
 //!
+//! SOUND_FAULT=silk|celt|order (Opus) turns on a test-only control that must fail an accuracy comparison.
 //! Each prints one line of JSON. Samples before position 0 (Vorbis start trimming) are dropped, as are those
 //! before S after a seek. Exit code 0: done; 1: an error (printed).
 
@@ -21,8 +23,13 @@ fn main() {
     let r = match args.get(1).map(|s| s.as_str()) {
         Some("decode") if args.len() >= 4 => decode(&args[2], Some(&args[3]), opt("--start"), opt("--seconds")),
         Some("bench") if args.len() >= 3 => decode(&args[2], None, None, None),
+        Some("probe") if args.len() >= 3 => {
+            let t0 = Instant::now();
+            let s = reelport::sound::is_sound_file(std::path::Path::new(&args[2]));
+            Ok(format!("{{\"sound_file\":{s},\"probe_ms\":{:.3}}}", t0.elapsed().as_secs_f64() * 1000.0))
+        }
         Some("resample") if args.len() >= 4 => resample(args[2].parse().unwrap_or(44100), args[3].parse().unwrap_or(48000), args.iter().any(|a| a == "--linear")),
-        _ => Err("usage: sound decode INPUT OUT [--start S] [--seconds T] | sound bench INPUT | sound resample FROM TO [--linear]".into()),
+        _ => Err("usage: sound decode INPUT OUT [--start S] [--seconds T] | sound bench INPUT | sound probe INPUT | sound resample FROM TO [--linear]".into()),
     };
     match r {
         Ok(line) => println!("{line}"),
@@ -38,6 +45,13 @@ fn decode(path: &str, out_path: Option<&str>, start: Option<f64>, seconds: Optio
     let f = File::open(path).map_err(|e| format!("can't open {path}: {e}"))?;
     let mut t = Track::open(Box::new(BufReader::with_capacity(1 << 16, f)))?;
     let open_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    // a control that must fail the accuracy checks (Opus): SOUND_FAULT=silk, celt or order
+    match std::env::var("SOUND_FAULT").as_deref() {
+        Ok("silk") => t.set_test_fault(1),
+        Ok("celt") => t.set_test_fault(2),
+        Ok("order") => t.set_test_fault(3),
+        _ => {}
+    }
     let ch = t.info.channels as usize;
     let rate = t.info.rate as f64;
     let from = match start {

@@ -1,5 +1,5 @@
 //! Sound: the readers (WAV, native FLAC, Ogg, and the sound tracks of MP4 and Matroska/WebM), the decoders
-//! (PCM, FLAC, Vorbis), the channel mix and the resampler. A `Track` hands out decoded blocks with the
+//! (PCM, FLAC, Vorbis, Opus), the channel mix and the resampler. A `Track` hands out decoded blocks with the
 //! number of their first sample; seeking lands at or before the time asked for, and the caller drops what
 //! comes before it. Portable: no Windows types.
 
@@ -7,6 +7,7 @@ pub mod bits;
 pub mod flac;
 pub mod mix;
 pub mod ogg;
+pub mod opus;
 pub mod resample;
 pub mod vorbis;
 pub mod wav;
@@ -62,14 +63,16 @@ enum Dec {
     Pcm(wav::Pcm),
     Flac(Box<flac::Decoder>),
     Vorbis(Box<vorbis::Decoder>),
+    Opus(Box<opus::Decoder>),
 }
 
 enum Reader {
     Wav { w: wav::Wav, at: u64 },
     Flac { first: u64, len: u64, buf: Vec<u8>, buf_at: u64, meta: Box<flac::Metadata> },
     Ogg(Box<ogg::Stream<Box<dyn Source>>>),
-    /// `delay`: the track's CodecDelay (ns), subtracted from block times (RFC 9559).
-    Mkv { m: Box<mkv::Matroska>, walker: Box<mkv::Walker>, delay: i64 },
+    /// `delay`: the track's CodecDelay (ns), subtracted from block times (RFC 9559); `preroll`: how far before
+    /// a seek target decoding starts (ns; SeekPreRoll for Opus).
+    Mkv { m: Box<mkv::Matroska>, walker: Box<mkv::Walker>, delay: i64, preroll: i64 },
     Mp4 { track: Box<mp4::Track>, next: usize },
 }
 
@@ -85,10 +88,38 @@ pub struct Track {
     known_end: Option<i64>,
     /// Vorbis in Ogg: reading from the first audio page (a first page that is also the last one is end-trimmed).
     from_start: bool,
+    /// Opus in Ogg: the pre-skip, taken off granule positions (RFC 7845 4).
+    granule_offset: i64,
+    /// Ogg: a seek landed on the first audio page (the packets after it are placed from the start).
+    restart: bool,
     buf: Vec<u8>,
 }
 
 const VORBIS_CHANNELS: u32 = 8;
+
+/// Whether a file plays as a sound file (no graphics device): WAV, FLAC and Ogg by their first octets, and
+/// Matroska, WebM and MP4 files with a sound track and no video track (their headers are read to find out).
+pub fn is_sound_file(path: &std::path::Path) -> bool {
+    let Ok(f) = std::fs::File::open(path) else { return false };
+    let mut f = std::io::BufReader::with_capacity(1 << 16, f);
+    let mut head = [0u8; 8];
+    if f.read_exact(&mut head).is_err() {
+        return false;
+    }
+    if matches!(&head[..4], b"RIFF" | b"RF64" | b"BW64" | b"fLaC" | b"OggS") || head[..3] == *b"ID3" {
+        return true;
+    }
+    if f.seek(SeekFrom::Start(0)).is_err() {
+        return false;
+    }
+    if u32::from_be_bytes(head[..4].try_into().unwrap()) == mkv::id::EBML {
+        return mkv::read(&mut f).is_ok_and(|m| m.video_track().is_none() && m.sound_tracks().next().is_some());
+    }
+    if &head[4..8] == b"ftyp" {
+        return mp4::read(&mut f).is_ok_and(|m| m.video_track().is_none() && !m.tracks.iter().any(|t| &t.handler == b"vide") && m.sound_track().is_some());
+    }
+    false
+}
 
 fn io<T>(r: std::io::Result<T>) -> Result<T> {
     r.map_err(|e| format!("can't read the file: {e}"))
@@ -129,6 +160,42 @@ fn vorbis_dec(id: &[u8], setup: &[u8]) -> Result<(Dec, Info)> {
     }
     let info = Info { codec: "Vorbis", rate: d.ident.rate, channels: ch, mask: flac::default_mask(ch), float: true, ..Default::default() };
     Ok((Dec::Vorbis(Box::new(d)), info))
+}
+
+/// Seek pre-roll for Opus (RFC 7845 4.6: at least 80 ms), in samples at 48 kHz.
+const OPUS_PREROLL: i64 = 3840;
+
+fn opus_dec(head: &opus::Head) -> Result<(Dec, Info)> {
+    let d = opus::Decoder::new(head)?;
+    let ch = head.channels as u32;
+    let info = Info { codec: "Opus", rate: opus::RATE, channels: ch, mask: flac::default_mask(ch), float: true, ..Default::default() };
+    Ok((Dec::Opus(Box::new(d)), info))
+}
+
+/// The metadata blocks of an MP4 dfLa box (a full box, version 0: a reader stops at other versions).
+fn dfla_metadata(config: &[u8]) -> Result<&[u8]> {
+    match config {
+        [0, 0, 0, 0, rest @ ..] => Ok(rest),
+        [v, _, _, _, ..] if *v != 0 => Err(format!("FLAC in MP4: dfLa version {v} is not supported (0 is)")),
+        [_, _, _, _, ..] => Err("damaged file: the dfLa box's flags are not 0".into()),
+        _ => Err("damaged file: the dfLa box is short".into()),
+    }
+}
+
+/// An MP4 dOps box as an OpusHead (inferred from files FFmpeg writes: big-endian fields in OpusHead's order
+/// after a version octet, no magic).
+fn dops_head(d: &[u8]) -> Result<opus::Head> {
+    if d.len() < 11 || d[0] != 0 {
+        return Err("damaged file: the dOps box is short or not version 0".into());
+    }
+    let mut h = b"OpusHead".to_vec();
+    h.push(1);
+    h.push(d[1]);
+    h.extend(u16::from_be_bytes([d[2], d[3]]).to_le_bytes());
+    h.extend(u32::from_be_bytes([d[4], d[5], d[6], d[7]]).to_le_bytes());
+    h.extend(i16::from_be_bytes([d[8], d[9]]).to_le_bytes());
+    h.extend(&d[10..]);
+    opus::Head::parse(&h)
 }
 
 fn flac_info(meta: &flac::Metadata) -> Result<Info> {
@@ -175,7 +242,7 @@ impl Track {
     }
 
     fn new(file: Option<Box<dyn Source>>, reader: Reader, dec: Dec, info: Info) -> Track {
-        Track { file, reader, dec, info, unplaced: VecDeque::new(), ready: VecDeque::new(), known_end: None, from_start: true, buf: Vec::new() }
+        Track { file, reader, dec, info, unplaced: VecDeque::new(), ready: VecDeque::new(), known_end: None, from_start: true, granule_offset: 0, restart: false, buf: Vec::new() }
     }
 
     fn open_wav(mut file: Box<dyn Source>) -> Result<Track> {
@@ -212,8 +279,23 @@ impl Track {
     }
 
     fn open_ogg(file: Box<dyn Source>) -> Result<Track> {
-        let mut s = ogg::Stream::open(file, |p| (p.len() >= 7 && &p[..7] == b"\x01vorbis") || (p.len() >= 13 && &p[..5] == b"\x7FFLAC"))?;
+        let mut s = ogg::Stream::open(file, |p| (p.len() >= 7 && &p[..7] == b"\x01vorbis") || (p.len() >= 13 && &p[..5] == b"\x7FFLAC") || (p.len() >= 19 && &p[..8] == b"OpusHead"))?;
         let first = s.packet()?.ok_or("damaged Ogg file: the stream has no packets")?;
+        if first.data.starts_with(b"OpusHead") {
+            // Opus in Ogg (RFC 7845 3): OpusHead, then OpusTags, then the audio
+            let head = opus::Head::parse(&first.data)?;
+            let tags = s.packet()?.ok_or("damaged Ogg Opus file: no OpusTags header")?;
+            if !tags.data.starts_with(b"OpusTags") {
+                return Err("damaged Ogg Opus file: the second packet is not OpusTags".into());
+            }
+            let (dec, mut info) = opus_dec(&head)?;
+            info.container = "Ogg";
+            s.data_start = s.pages.pos;
+            let mut t = Track::new(None, Reader::Ogg(Box::new(s)), dec, info);
+            t.granule_offset = head.pre_skip as i64;
+            t.info.duration = t.ogg_duration();
+            return Ok(t);
+        }
         if first.data[0] == 1 {
             let comment = s.packet()?.ok_or("damaged Ogg Vorbis file: no comment header")?;
             if comment.data.first() != Some(&3) {
@@ -265,7 +347,7 @@ impl Track {
             }
         }
         s.pages.pos = keep;
-        g.map_or(0.0, |g| g.max(0) as f64 / self.info.rate.max(1) as f64)
+        g.map_or(0.0, |g| (g - self.granule_offset).max(0) as f64 / self.info.rate.max(1) as f64)
     }
 
     fn open_mkv(mut file: Box<dyn Source>) -> Result<Track> {
@@ -285,6 +367,8 @@ impl Track {
                     }
                     Some(vorbis_dec(h[0], h[2])?)
                 }
+                // CodecPrivate is the OpusHead (draft-ietf-cellar-codec 3.4.32)
+                "A_OPUS" => Some(opus_dec(&opus::Head::parse(&t.private)?)?),
                 "A_FLAC" => {
                     let p = &t.private;
                     if p.len() < 4 || &p[..4] != b"fLaC" {
@@ -311,8 +395,18 @@ impl Track {
                     info.container = if m.doc_type == "webm" { "WebM" } else { "Matroska" };
                     info.duration = m.duration.unwrap_or(0.0);
                     let walker = mkv::Walker::new(&m, t.number);
-                    let delay = t.codec_delay.min(i64::MAX as u64) as i64;
-                    return Ok(Track::new(Some(file), Reader::Mkv { m: Box::new(m.clone()), walker: Box::new(walker), delay }, dec, info));
+                    let mut delay = t.codec_delay.min(i64::MAX as u64) as i64;
+                    let mut preroll = t.seek_pre_roll.min(1 << 40) as i64;
+                    if let Dec::Opus(d) = &dec {
+                        // CodecDelay is required for Opus; a file without it gets the pre-skip, which it encodes
+                        if delay == 0 {
+                            delay = d.head.pre_skip as i64 * 1_000_000_000 / 48_000;
+                        }
+                        preroll = preroll.max(80_000_000);
+                    } else if matches!(dec, Dec::Vorbis(_)) {
+                        preroll = preroll.max(100_000_000);
+                    }
+                    return Ok(Track::new(Some(file), Reader::Mkv { m: Box::new(m.clone()), walker: Box::new(walker), delay, preroll }, dec, info));
                 }
                 None => names.push(t.codec_id.clone()),
             }
@@ -326,17 +420,24 @@ impl Track {
             let what: Vec<String> = movie.tracks.iter().filter(|t| &t.handler == b"soun").map(|t| t.codec.iter().map(|&c| if c.is_ascii_graphic() { c as char } else { '?' }).collect()).collect();
             return Err(if what.is_empty() { "no sound track".into() } else { format!("no sound track in a codec reelport decodes ({} found)", what.join(", ")) });
         };
-        let (_, config) = t.config.clone().unwrap_or_default();
-        // dfLa: a full box (version and flags), then the metadata blocks
-        if config.len() < 4 {
-            return Err("damaged file: the dfLa box is short".into());
-        }
-        let (meta, _) = flac::parse_metadata(&config[4..])?;
-        let mut info = flac_info(&meta)?;
+        let (kind, config) = t.config.clone().unwrap_or_default();
+        let (dec, mut info) = if &kind == b"dOps" {
+            opus_dec(&dops_head(&config)?)?
+        } else {
+            let (meta, _) = flac::parse_metadata(dfla_metadata(&config)?)?;
+            (Dec::Flac(Box::new(flac::Decoder::new(meta.info))), flac_info(&meta)?)
+        };
         info.container = "MP4";
-        info.duration = t.duration_seconds();
-        let dec = Dec::Flac(Box::new(flac::Decoder::new(meta.info)));
+        info.duration = t.edit_end.map_or(t.duration_seconds(), |e| t.seconds(e));
         Ok(Track::new(Some(file), Reader::Mp4 { track: Box::new(t), next: 0 }, dec, info))
+    }
+
+    /// Test-only: a control for the accuracy checks that must make a comparison fail (Opus: 1 a SILK step
+    /// wrong, 2 a CELT step wrong, 3 the channel order wrong). Other decoders ignore it.
+    pub fn set_test_fault(&mut self, what: u8) {
+        if let Dec::Opus(d) = &mut self.dec {
+            d.set_fault(what);
+        }
     }
 
     /// The decoder's name and the container, for the stats.
@@ -351,7 +452,7 @@ impl Track {
         loop {
             if let Some((pos, data, frames)) = self.ready.pop_front() {
                 out.float.extend_from_slice(&data[..frames * self.info.channels as usize]);
-                return Ok(Some(Block { pos, frames }));
+                return Ok(Some(Block { pos: pos - self.granule_offset, frames }));
             }
             match self.step(out)? {
                 Step::Block(b) => return Ok(Some(b)),
@@ -393,6 +494,7 @@ impl Track {
                 Err(flac::FrameError::Bad(e)) => Err(e),
             },
             Dec::Vorbis(d) => Ok((d.decode(data, &mut out.float), None)),
+            Dec::Opus(d) => Ok((d.decode(Some(data), 0, &mut out.float)?, None)),
         }
     }
 
@@ -469,15 +571,23 @@ impl Track {
                             Err(_) => Ok(Step::Again),
                         }
                     }
-                    Dec::Vorbis(d) => {
+                    Dec::Vorbis(_) | Dec::Opus(_) => {
                         if p.after_gap {
-                            d.reset();
+                            match &mut self.dec {
+                                Dec::Vorbis(d) => d.reset(),
+                                Dec::Opus(d) => d.reset(),
+                                _ => {}
+                            }
                             self.known_end = None;
-                            self.from_start = false;
+                            self.from_start = std::mem::take(&mut self.restart);
                             self.unplaced.clear();
                         }
                         let mut tmp = Vec::new();
-                        let mut n = d.decode(&p.data, &mut tmp);
+                        let mut n = match &mut self.dec {
+                            Dec::Vorbis(d) => d.decode(&p.data, &mut tmp),
+                            Dec::Opus(d) => d.decode(Some(&p.data), 0, &mut tmp).unwrap_or(0),
+                            _ => 0,
+                        };
                         match self.known_end {
                             Some(e) if self.unplaced.is_empty() => {
                                 if let (true, Some(g)) = (p.eos, p.granule) {
@@ -513,7 +623,7 @@ impl Track {
                     Dec::Pcm(_) => Ok(Step::End),
                 }
             }
-            Reader::Mkv { m, walker, delay } => {
+            Reader::Mkv { m, walker, delay, .. } => {
                 let file = self.file.as_mut().unwrap();
                 self.buf.clear();
                 let Some(f) = walker.read(file, m, &mut self.buf)? else { return Ok(Step::End) };
@@ -548,7 +658,21 @@ impl Track {
                 mp4::read_sample(file, &s, &mut self.buf)?;
                 let pos = self.known_end.unwrap_or((s.pts as i128 * rate as i128 / track.timescale.max(1) as i128) as i64);
                 match Self::decode_packet(&mut self.dec, &self.buf, out, ch) {
-                    Ok((frames, _)) => {
+                    Ok((mut frames, _)) => {
+                        // the edit list's end: the padding after it is dropped
+                        if let Some(end) = track.edit_end {
+                            let end = (end as i128 * rate as i128 / track.timescale.max(1) as i128) as i64;
+                            if pos + frames as i64 > end {
+                                let keep = (end - pos).clamp(0, frames as i64) as usize;
+                                let drop = (frames - keep) * ch as usize;
+                                if self.info.float {
+                                    out.float.truncate(out.float.len() - drop);
+                                } else {
+                                    out.int.truncate(out.int.len() - drop);
+                                }
+                                frames = keep;
+                            }
+                        }
                         self.known_end = Some(pos + frames as i64);
                         Ok(Step::Block(Block { pos, frames }))
                     }
@@ -587,26 +711,32 @@ impl Track {
                         d.reset();
                         2 * d.ident.bs1 as i64
                     }
+                    Dec::Opus(d) => {
+                        d.reset();
+                        OPUS_PREROLL
+                    }
                     _ => 0,
                 };
-                s.seek(target - margin)?;
+                let g = target + self.granule_offset - margin;
+                s.seek(g)?;
                 self.known_end = None;
-                self.from_start = target - margin <= 0;
-                if target - margin <= 0 {
+                // landing on the first audio page: its packets are placed from the start (a stream of one
+                // page is end-trimmed)
+                self.from_start = g <= 0 || s.pages.pos <= s.data_start;
+                self.restart = self.from_start;
+                if g <= 0 {
                     // from the start: positions come from the first granule again
                     s.seek(-1)?;
                 }
             }
-            Reader::Mkv { m, walker, delay } => {
+            Reader::Mkv { m, walker, delay, preroll } => {
                 let file = self.file.as_mut().unwrap();
-                let margin = match &mut self.dec {
-                    Dec::Vorbis(d) => {
-                        d.reset();
-                        0.1
-                    }
-                    _ => 0.0,
-                };
-                let t = ((seconds - margin).max(0.0) * 1e9) as i64 + *delay;
+                match &mut self.dec {
+                    Dec::Vorbis(d) => d.reset(),
+                    Dec::Opus(d) => d.reset(),
+                    _ => {}
+                }
+                let t = ((seconds.max(0.0) * 1e9) as i64 - *preroll).max(0) + *delay;
                 if walker.has_cues(m) {
                     walker.seek(file, m, t)?;
                 } else if !walker.seek_near(m, t) {
@@ -624,7 +754,11 @@ impl Track {
             }
             Reader::Mp4 { track, next } => {
                 let ts = track.timescale.max(1) as i64;
-                let t = (seconds.max(0.0) * ts as f64) as i64;
+                let mut t = (seconds.max(0.0) * ts as f64) as i64;
+                if let Dec::Opus(d) = &mut self.dec {
+                    d.reset();
+                    t -= OPUS_PREROLL * ts / 48_000;
+                }
                 *next = track.samples.partition_point(|s| s.pts <= t).saturating_sub(1);
             }
         }
@@ -809,6 +943,91 @@ mod tests {
         let h = xiph_headers(&d).unwrap();
         assert_eq!(h.iter().map(|p| p.len()).collect::<Vec<_>>(), vec![259, 3, 5]);
         assert!(xiph_headers(&[2, 255]).is_err());
+    }
+
+    fn decode_all(file: &[u8]) -> (Track, Vec<f32>, i64) {
+        let mut t = Track::open(Box::new(Cursor::new(file.to_vec()))).unwrap();
+        let ch = t.info.channels as usize;
+        let mut out = Out::default();
+        let mut all = Vec::new();
+        let mut first = None;
+        while let Some(b) = t.next(&mut out).unwrap() {
+            first.get_or_insert(b.pos);
+            let lo = ((-b.pos).max(0) as usize).min(b.frames);
+            all.extend_from_slice(&out.float[lo * ch..b.frames * ch]);
+            out.clear();
+        }
+        (t, all, first.unwrap_or(0))
+    }
+
+    #[test]
+    fn opus_in_ogg_webm_and_mp4() {
+        use crate::mutate::S64;
+        // Ogg (RFC 7845): the pre-skip comes off the start, the last granule position trims the end
+        let (t, ogg, first) = decode_all(S64[8]);
+        assert_eq!((t.info.codec, t.info.container, t.info.rate, t.info.channels, t.info.mask, t.info.float), ("Opus", "Ogg", 48000, 2, 3, true));
+        assert!((t.info.duration - 0.25).abs() < 1e-9, "{}", t.info.duration);
+        assert_eq!((ogg.len() / 2, first), (12000, -120));
+        // Matroska (CodecDelay, the OpusHead as CodecPrivate) and MP4 (dOps, the edit list) decode alike
+        let (t, webm, first) = decode_all(S64[12]);
+        assert_eq!((t.info.container, first), ("WebM", -120));
+        assert_eq!(webm, ogg);
+        let (t, mp4, first) = decode_all(S64[13]);
+        assert_eq!((t.info.container, first), ("MP4", -120));
+        assert!((t.info.duration - 0.25).abs() < 1e-9, "{}", t.info.duration);
+        assert_eq!(mp4, ogg);
+        // seeking starts at least 80 ms early (pre-roll) and not more than a page or block further
+        for f in [S64[8], S64[12], S64[13]] {
+            let mut t = Track::open(Box::new(Cursor::new(f.to_vec()))).unwrap();
+            t.seek(0.2).unwrap();
+            let mut out = Out::default();
+            let b = t.next(&mut out).unwrap().unwrap();
+            // (the Ogg fixture is one page: its seek lands on the start)
+            assert!(b.pos <= 9600 - 3840 && b.pos >= -120, "{} starts at {}", t.info.container, b.pos);
+        }
+    }
+
+    #[test]
+    fn opus_surround_comes_out_in_wave_order() {
+        // FFmpeg's 5.1 source: FL 440, FR 550, FC 660, LFE 50, BL 770, BR 880 Hz; Opus stores them in the Vorbis
+        // order (mapping family 1); out they come in the WAVE order again
+        let (t, s, _) = decode_all(crate::mutate::S64[11]);
+        assert_eq!((t.info.channels, t.info.mask), (6, 0x3F));
+        let n = s.len() / 6;
+        let from = 2400;
+        for (c, want) in [440.0, 550.0, 660.0, 50.0, 770.0, 880.0].iter().enumerate() {
+            let mut crossings = 0;
+            for i in from + 1..n {
+                if (s[i * 6 + c] >= 0.0) != (s[(i - 1) * 6 + c] >= 0.0) {
+                    crossings += 1;
+                }
+            }
+            let f = crossings as f64 / 2.0 / ((n - from - 1) as f64 / 48000.0);
+            assert!((f - want).abs() < want * 0.05 + 5.0, "channel {c}: {f:.0} Hz, not {want}");
+        }
+    }
+
+    #[test]
+    fn files_without_video_play_as_sound_files() {
+        let fx = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures");
+        for (name, sound) in [("s64.wav", true), ("s64.opus", true), ("s64-opus.webm", true), ("s64-flac.mka", true), ("s64-opus.mp4", true), ("s64-flac.mp4", true), ("h64.mkv", false), ("h64.mp4", false), ("v64.webm", false), ("a64.mp4", false)] {
+            assert_eq!(is_sound_file(&fx.join(name)), sound, "{name}");
+        }
+        assert!(!is_sound_file(&fx.join("not-there.webm")));
+    }
+
+    #[test]
+    fn mp4_sound_configuration_boxes() {
+        // dfLa is a full box: version 0, flags 0 (isoflac 3.3.2); other versions are refused
+        assert_eq!(dfla_metadata(&[0, 0, 0, 0, 0x80, 1]).unwrap(), &[0x80, 1]);
+        assert!(dfla_metadata(&[1, 0, 0, 0, 0x80]).unwrap_err().contains("version 1"));
+        assert!(dfla_metadata(&[0, 0, 0]).is_err());
+        // dOps: OpusHead's fields, big-endian, after a version octet
+        let h = dops_head(&[0, 2, 0x01, 0x38, 0, 0, 0xBB, 0x80, 0xFF, 0x00, 0]).unwrap();
+        assert_eq!((h.channels, h.pre_skip, h.input_rate, h.gain, h.family), (2, 312, 48000, -256, 0));
+        let h = dops_head(&[0, 6, 0, 0x78, 0, 0, 0xBB, 0x80, 0, 0, 1, 4, 2, 0, 4, 1, 2, 3, 5]).unwrap();
+        assert_eq!((h.streams, h.coupled, h.mapping.clone()), (4, 2, vec![0, 4, 1, 2, 3, 5]));
+        assert!(dops_head(&[1, 2, 0, 0, 0, 0, 0xBB, 0x80, 0, 0, 0]).is_err());
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! reelport: plays sound and video without FFmpeg. Today: H.264, HEVC, AV1 and VP9 in MP4, Matroska and WebM, decoded
 //! on the graphics card (Direct3D 11 video), the pictures staying on the card from the decoder to the screen, shown on the
-//! vertical blank against the sound device's clock, which plays the file's sound (WAV, FLAC, Vorbis; see `sound`)
-//! or silence. Sound files (WAV, FLAC, Ogg) play without a graphics device.
+//! vertical blank against the sound device's clock, which plays the file's sound (WAV, FLAC, Vorbis, Opus; see `sound`)
+//! or silence. Sound files (WAV, FLAC, Ogg, and Matroska, WebM or MP4 without video) play without a graphics device.
 //!
 //! C interface (also usable from Rust and from Python's ctypes):
 //!
@@ -405,12 +405,7 @@ fn loader_thread(shared: Arc<Shared>, video: PathBuf) {
 
 /// Whether a file is a sound file (by its first octets): WAV/RF64, FLAC (with or without an ID3 tag) or Ogg.
 fn sound_file(path: &std::path::Path) -> bool {
-    use std::io::Read;
-    let mut head = [0u8; 4];
-    match std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut head)) {
-        Ok(()) => matches!(&head, b"RIFF" | b"RF64" | b"BW64" | b"fLaC" | b"OggS") || head[..3] == *b"ID3",
-        Err(_) => false,
-    }
+    sound::is_sound_file(path)
 }
 
 // ---- C interface -------------------------------------------------------------------------------------------------

@@ -843,7 +843,7 @@ fn vp9_mutation_loop_never_panics() {
 const WHOLE_VP9: [usize; 4] = [30 + 18, 20 + 10, 24 + 12, 30 + 30];
 
 // ---- sound -----------------------------------------------------------------------------------------------------
-const S64: [&[u8]; 8] = [
+pub(crate) const S64: [&[u8]; 14] = [
     include_bytes!("../fixtures/s64.wav"),
     include_bytes!("../fixtures/s64.flac"),
     include_bytes!("../fixtures/s64-6ch.flac"),
@@ -852,11 +852,19 @@ const S64: [&[u8]; 8] = [
     include_bytes!("../fixtures/s64-vorbis.webm"),
     include_bytes!("../fixtures/s64-flac.mka"),
     include_bytes!("../fixtures/s64-flac.mp4"),
+    include_bytes!("../fixtures/s64.opus"),
+    include_bytes!("../fixtures/s64-silk.opus"),
+    include_bytes!("../fixtures/s64-hybrid.opus"),
+    include_bytes!("../fixtures/s64-6ch.opus"),
+    include_bytes!("../fixtures/s64-opus.webm"),
+    include_bytes!("../fixtures/s64-opus.mp4"),
 ];
 
 /// Samples decoded from each whole sound fixture (frames per channel) and an FNV-1a hash of them. Checked against
-/// FFmpeg's decoding (bit-exact for WAV and FLAC, within 1.8e-7 for Vorbis; Ogg and WebM decode alike).
-const S64_WHOLE: [(u64, u64); 8] = [
+/// FFmpeg's decoding (bit-exact for WAV and FLAC, within 1.8e-7 for Vorbis; Ogg and WebM decode alike; Opus
+/// against FFmpeg's libopus decoder: opus_compare 99.8 or better, SNR 108 dB or better, SILK bit-exact; Opus in
+/// Ogg, WebM and MP4 decode alike).
+const S64_WHOLE: [(u64, u64); 14] = [
     (2000, 0x182d_05cd_a0ea_6ba5),
     (2000, 0x34e6_af56_8bdf_00a5),
     (2756, 0xe71b_5453_38dc_e105),
@@ -865,6 +873,12 @@ const S64_WHOLE: [(u64, u64); 8] = [
     (2000, 0x6490_1131_b5ec_3332),
     (2000, 0x34e6_af56_8bdf_00a5),
     (2000, 0xbb48_1075_2569_8f03),
+    (12000, 0x9810_c499_a748_f8a8),
+    (12000, 0xd765_2125_a57a_cca5),
+    (12000, 0x8ea6_df38_48ef_094c),
+    (12000, 0xe84d_6fdb_8edd_40f1),
+    (12000, 0x9810_c499_a748_f8a8),
+    (12000, 0x9810_c499_a748_f8a8),
 ];
 
 #[derive(Debug, PartialEq, Eq)]

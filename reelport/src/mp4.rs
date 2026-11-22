@@ -56,7 +56,7 @@ pub struct Track {
     pub height: u16,
     pub avc: Option<AvcConfig>,
     /// The decoder configuration box of a video sample entry (avcC, hvcC, vpcC or av1C) or a sound sample
-    /// entry (dfLa) and its contents.
+    /// entry (dfLa, dOps) and its contents.
     pub config: Option<([u8; 4], Vec<u8>)>,
     /// From a sound sample entry: channels, bits per sample and the sample rate (its integer part).
     pub channels: u16,
@@ -67,6 +67,9 @@ pub struct Track {
     pub keys: Vec<u32>,
     /// Indexes into `samples` in presentation order.
     pub display_order: Vec<u32>,
+    /// Where the first real edit of the edit list ends (presentation time, track timescale): sound after it is
+    /// not played (the encoder's padding at the end of an Opus or FLAC track).
+    pub edit_end: Option<i64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -354,6 +357,7 @@ fn parse_trak(trak: &[u8], movie_scale: u32, file_len: u64) -> Result<Track> {
         None => Edit::default(),
     };
     build_samples(stbl, &mut t, edit, file_len)?;
+    t.edit_end = edit.len.map(|l| edit.delay.saturating_add(l));
     Ok(t)
 }
 
@@ -403,6 +407,7 @@ fn parse_stsd(stsd: &[u8], t: &mut Track) -> Result<()> {
 fn parse_sound_entry(kind: [u8; 4], entry: &[u8], t: &mut Track) -> Result<()> {
     let config: &[u8; 4] = match &kind {
         b"fLaC" => b"dfLa",
+        b"Opus" => b"dOps",
         _ => return Ok(()),
     };
     let mut e = Cur::new(entry);
@@ -460,6 +465,8 @@ struct Edit {
     /// Track timescale.
     delay: i64,
     start: i64,
+    /// The first real edit's duration (track timescale).
+    len: Option<i64>,
 }
 
 fn parse_elst(elst: &[u8], movie_scale: u32, track_scale: u32) -> Result<Edit> {
@@ -480,6 +487,9 @@ fn parse_elst(elst: &[u8], movie_scale: u32, track_scale: u32) -> Result<Edit> {
             e.delay = e.delay.saturating_add(d);
         } else {
             e.start = media;
+            if dur > 0 {
+                e.len = Some((dur as u128 * track_scale as u128 / movie_scale.max(1) as u128).min(i64::MAX as u128 / 4) as i64);
+            }
             break;
         }
     }
