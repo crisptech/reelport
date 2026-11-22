@@ -670,3 +670,174 @@ fn av1_mutation_loop_never_panics() {
     assert!(err > cases / 10, "the mutations should break many files ({err} errors)");
     assert!(ok > cases / 20, "some damaged files should still play ({ok})");
 }
+// ---- VP9 ----------------------------------------------------------------------------------------------------------
+/// Surfaces with reference counts for vp9::play, checking what a decoder would be given: picture parameters of
+/// the right size, the frame inside its sample and long enough for its headers, a surface in every slot an inter
+/// frame refers to.
+struct Vp9Pool {
+    refs: Vec<u32>,
+    sample: usize,
+    fault: Option<String>,
+    /// A control: the first release is lost, which the loop must report as a leak.
+    forget_one: bool,
+}
+
+impl crate::vp9::Target for Vp9Pool {
+    fn acquire(&mut self) -> Option<u32> {
+        let i = self.refs.iter().position(|&r| r == 0)?;
+        self.refs[i] = 1;
+        Some(i as u32)
+    }
+    fn retain(&mut self, id: u32) {
+        self.refs[id as usize] += 1;
+    }
+    fn release(&mut self, id: u32) {
+        if std::mem::take(&mut self.forget_one) {
+            return;
+        }
+        match self.refs[id as usize].checked_sub(1) {
+            Some(n) => self.refs[id as usize] = n,
+            None => self.fault = Some(format!("LEAK: surface {id} released once too often")),
+        }
+    }
+    fn decode(&mut self, frame: &crate::vp9::Frame, id: u32, slots: &[Option<u32>; 8]) -> Result<(), String> {
+        let p = crate::dxva::vp9_pic_params(frame, id, slots, 0);
+        if p.len() != crate::dxva::VP9_PIC_PARAMS_SIZE {
+            return Err(format!("LEAK-like failure: picture parameters of {} octets", p.len()));
+        }
+        let h = &frame.header;
+        if frame.offset + frame.size > self.sample || h.uncompressed_header_size + h.header_size_in_bytes as usize > frame.size {
+            return Err("LEAK-like failure: a frame outside its sample".into());
+        }
+        if !h.frame_is_intra() && h.ref_frame_idx.iter().any(|&r| slots[r as usize].is_none()) {
+            return Err("LEAK-like failure: a reference slot without a surface".into());
+        }
+        Ok(())
+    }
+}
+
+/// The reader and the VP9 header parsing and reference bookkeeping on one file, as the player drives them, with a
+/// seek to the middle and on to the end; returns the frames shown.
+fn run_vp9(file: &[u8]) -> Result<usize, String> {
+    run_vp9_with(file, None, false)
+}
+
+/// run_vp9, with some samples damaged after reading (`damage`), or with a release lost (`forget_one`, a control).
+fn run_vp9_with(file: &[u8], mut damage: Option<&mut Rng>, forget_one: bool) -> Result<usize, String> {
+    use crate::demux::{Codec, Demuxer};
+    use crate::vp9;
+    let mut cur = Cursor::new(file);
+    let (mut dm, video) = Demuxer::open(&mut cur)?;
+    if !matches!(video.codec, Codec::Vp9) {
+        return Err(format!("{} is not VP9", video.codec.name()));
+    }
+    let mut st = vp9::Vp9::default();
+    let mut pool = Vp9Pool { refs: vec![0; 40], sample: 0, fault: None, forget_one };
+    let mut slots = [None; vp9::NUM_REF_FRAMES];
+    let (mut shown, mut units) = (0, 0);
+    let mut buf = Vec::new();
+    let mut outcome = Ok(());
+    'passes: for pass in 0..2 {
+        if pass == 1 {
+            dm.seek(&mut cur, video.duration / 2.0)?;
+            st.reset();
+            for id in slots.iter_mut().filter_map(|s| s.take()) {
+                vp9::Target::release(&mut pool, id);
+            }
+        }
+        loop {
+            buf.clear();
+            let Some(_) = dm.next(&mut cur, &mut buf)? else { break };
+            units += 1;
+            if units > 10_000 {
+                return Err("the reader runs on and on".into());
+            }
+            if let Some(rng) = damage.as_deref_mut() {
+                if rng.below(3) == 0 {
+                    damage_sample(&mut buf, rng);
+                }
+            }
+            let jobs = match st.sample(&buf) {
+                Ok(j) => j,
+                Err(e) => {
+                    outcome = Err(e);
+                    break 'passes;
+                }
+            };
+            pool.sample = buf.len();
+            let (done, r) = vp9::play(jobs, &mut slots, &mut pool, &|_| false);
+            shown += done.shown.is_some() as usize;
+            for id in done.held {
+                vp9::Target::release(&mut pool, id);
+            }
+            if let Err(e) = r {
+                outcome = Err(e);
+                break 'passes;
+            }
+        }
+    }
+    for id in slots.iter_mut().filter_map(|s| s.take()) {
+        vp9::Target::release(&mut pool, id);
+    }
+    if let Some(f) = pool.fault {
+        return Err(f);
+    }
+    let lost = pool.refs.iter().filter(|&&r| r != 0).count();
+    if lost != 0 {
+        return Err(format!("LEAK: {lost} of 40 surfaces did not come back"));
+    }
+    outcome.map(|_| shown)
+}
+
+#[test]
+fn vp9_mutation_loop_never_panics() {
+    use crate::vp9::tests::{V64_10_MKV, V64_LIVE, V64_MP4, V64_WEBM};
+    let cases = 20_000;
+    let start = Instant::now();
+    let files = [V64_WEBM, V64_10_MKV, V64_MP4, V64_LIVE];
+    // the unmutated files go all the way: every sample, then from the middle on again
+    let whole: Vec<usize> = files.iter().map(|f| run_vp9(f).unwrap()).collect();
+    assert_eq!(whole, WHOLE_VP9, "whole files");
+    // the control: a lost release is caught
+    let lost = run_vp9_with(V64_WEBM, None, true);
+    assert!(lost.as_ref().is_err_and(|e| e.contains("LEAK")), "{lost:?}");
+    let mut rng = Rng(0x9090_0000_0000_0001);
+    let mut inner = Rng(0x9090_0000_0000_0002);
+    let (mut ok, mut err, mut panics, mut leaks, mut hangs) = (0, 0, Vec::new(), Vec::new(), Vec::new());
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    for case in 0..cases {
+        // half the cases damage the file, half the samples the reader gives (superframe indexes, frame headers)
+        let src = files[case % files.len()];
+        let damage_inside = case % 2 == 1;
+        let f = if damage_inside { src.to_vec() } else { mutate(src, &mut rng) };
+        let t0 = Instant::now();
+        let mut r = Rng(inner.next() | 1);
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_vp9_with(&f, damage_inside.then_some(&mut r), false))) {
+            Ok(Ok(_)) => ok += 1,
+            Ok(Err(e)) if e.contains("LEAK") || e.contains("on and on") => leaks.push((case, e)),
+            Ok(Err(_)) => err += 1,
+            Err(_) => panics.push(case),
+        }
+        if t0.elapsed() > Duration::from_secs(2) {
+            hangs.push(case);
+        }
+    }
+    std::panic::set_hook(hook);
+    println!(
+        "vp9 mutation loop: {cases} cases in {:.2} s: {ok} played through, {err} errors, {} panics, {} leaks, {} slow",
+        start.elapsed().as_secs_f64(),
+        panics.len(),
+        leaks.len(),
+        hangs.len()
+    );
+    assert!(panics.is_empty(), "panics in cases {panics:?}");
+    assert!(leaks.is_empty(), "leaks: {leaks:?}");
+    assert!(hangs.is_empty(), "slow cases: {hangs:?}");
+    assert!(err > cases / 10, "the mutations should break many files ({err} errors)");
+    assert!(ok > cases / 20, "some damaged files should still play ({ok})");
+}
+
+/// Frames shown by run_vp9 on the whole fixtures (all samples, then from the middle on again; the live copy has
+/// no duration, so its "middle" is the start).
+const WHOLE_VP9: [usize; 4] = [30 + 18, 20 + 10, 24 + 12, 30 + 30];

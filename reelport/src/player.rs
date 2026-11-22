@@ -1,14 +1,14 @@
 //! Playback on the render thread: frames read by the MP4 or Matroska reader (demux) go through the codec's
-//! bookkeeping (h264, hevc, av1) to the graphics card's decoder (dxva); decoded pictures wait in display order in
+//! bookkeeping (h264, hevc, av1, vp9) to the graphics card's decoder (dxva); decoded pictures wait in display order in
 //! a short queue and are presented on the vertical blank once the clock (the sound device's) reaches them.
 //! Pictures never leave the graphics card. When the graphics card cannot decode an H.264 stream (or software
 //! decoding is asked for), reelport's own decoder (soft) decodes on the processor and each picture shown is
-//! copied to a texture. HEVC and AV1 have no software decoder: a graphics card that cannot decode them stops the
+//! copied to a texture. HEVC, AV1 and VP9 have no software decoder: a graphics card that cannot decode them stops the
 //! file.
 
 use crate::clock::{Clock, Sound};
 use crate::demux::{Codec, Demuxer, Video};
-use crate::{av1, dxva, flags, h264, hevc, mp4, render, soft, Command, Shared};
+use crate::{av1, dxva, flags, h264, hevc, mp4, render, soft, vp9, Command, Shared};
 use std::collections::VecDeque;
 use std::fs::File;
 use std::path::Path;
@@ -29,6 +29,20 @@ pub enum Book {
     /// AV1: the header state and the surface in each of the eight reference slots (each slot holds its surface
     /// once). Frames come out in decoding order, so nothing waits for output.
     Av1 { av1: Box<av1::Av1>, seq: Box<av1::SequenceHeader>, slots: [Option<u32>; 8] },
+    /// VP9: the header state, the surface in each of the eight reference slots (held once each) and the first
+    /// key frame's header (size, bit depth and colour). Frames come out in decoding order.
+    Vp9 { vp9: Box<vp9::Vp9>, slots: [Option<u32>; 8], key: Box<vp9::FrameHeader> },
+}
+
+/// H.273 matrix coefficients for a VP9 color_space (7.2.2); CS_UNKNOWN is unspecified (2).
+fn vp9_matrix(color_space: u8) -> u8 {
+    match color_space {
+        1 | 3 => 6,
+        2 => 1,
+        4 => 7,
+        5 => 9,
+        _ => 2,
+    }
 }
 
 impl Book {
@@ -38,6 +52,7 @@ impl Book {
             Book::H264 { sps, .. } => (sps.vui.matrix, sps.vui.full_range, 8),
             Book::Hevc { sps, .. } => (sps.matrix, sps.full_range, sps.bit_depth_luma as u32),
             Book::Av1 { seq, .. } => (seq.matrix_coefficients, seq.color_range, seq.bit_depth),
+            Book::Vp9 { key, .. } => (vp9_matrix(key.color_space), key.color_range, key.bit_depth),
         }
     }
 
@@ -48,6 +63,10 @@ impl Book {
             Book::Hevc { dpb, .. } => dpb.clear(),
             Book::Av1 { av1, slots, .. } => {
                 av1.reset();
+                slots.iter_mut().filter_map(|s| s.take()).collect()
+            }
+            Book::Vp9 { vp9, slots, .. } => {
+                vp9.reset();
                 slots.iter_mut().filter_map(|s| s.take()).collect()
             }
         }
@@ -64,7 +83,7 @@ impl Book {
                 let d = dpb.flush();
                 (d.output.iter().map(|f| (f.id, f.tag)).collect(), d.released)
             }
-            Book::Av1 { .. } => (Vec::new(), Vec::new()),
+            Book::Av1 { .. } | Book::Vp9 { .. } => (Vec::new(), Vec::new()),
         }
     }
 }
@@ -109,6 +128,12 @@ fn av1_book(config: &[u8], first: &[u8]) -> Result<Book, String> {
     Ok(Book::Av1 { av1: Box::new(state), seq: Box::new(seq), slots: [None; 8] })
 }
 
+/// The first sample must start with a key frame (the size, bit depth and colour come from it).
+fn vp9_book(first: &[u8]) -> Result<Book, String> {
+    let key = vp9::key_frame_in(first)?.ok_or("the VP9 stream does not start with a key frame")?;
+    Ok(Book::Vp9 { vp9: Box::default(), slots: [None; 8], key: Box::new(key) })
+}
+
 pub fn open(path: &Path, mark: &dyn Fn(&str)) -> Result<Source, String> {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let mut file = File::open(path).map_err(|e| format!("can't open {name}: {e}"))?;
@@ -129,7 +154,7 @@ pub fn open(path: &Path, mark: &dyn Fn(&str)) -> Result<Source, String> {
             Book::H264 { params, sps: Box::new(sps), dpb: h264::Dpb::new(), length_size: avc.length_size }
         }
         Codec::Hevc => hevc_book(&video.config, &first).map_err(|e| format!("{name}: {e}"))?,
-        Codec::Vp9 => return Err(format!("{name}: VP9 ({}) is not decoded yet (decoding it on the graphics card needs Microsoft's DXVA VP9 specification)", video.container)),
+        Codec::Vp9 => vp9_book(&first).map_err(|e| format!("{name}: {e}"))?,
         Codec::Av1 => av1_book(&video.config, &first).map_err(|e| format!("{name}: {e}"))?,
     };
     Ok(Source { file, demux, video, book, first: Some((first, packet.pts)) })
@@ -183,6 +208,12 @@ impl Dec {
         match self {
             Dec::Hw(d) => d.decode_av1(seq, frame, sample, id, slots),
             Dec::Sw(..) => Err("reelport has no software AV1 decoder".into()),
+        }
+    }
+    pub fn decode_vp9(&mut self, frame: &vp9::Frame, data: &[u8], id: u32, slots: &[Option<u32>; 8]) -> Result<(), String> {
+        match self {
+            Dec::Hw(d) => d.decode_vp9(frame, data, id, slots),
+            Dec::Sw(..) => Err("reelport has no software VP9 decoder".into()),
         }
     }
     pub fn made_for(&self) -> (u32, u32, u32) {
@@ -249,6 +280,8 @@ impl Dec {
 pub struct Pic {
     pub surface: u32,
     pub pts: f64,
+    /// The picture's size (VP9 may change it from frame to frame; the top left of the surface holds it).
+    pub size: (u32, u32),
 }
 
 fn seconds(ns: i64) -> f64 {
@@ -272,6 +305,8 @@ pub struct Stream {
     /// Pictures before a seek's target that nothing refers to, not decoded.
     pub skipped: u64,
     pub frame: f64,
+    /// The size of the picture in each surface, when it is not the decoder's visible size (VP9).
+    sizes: Vec<(u32, u32)>,
 }
 
 impl Stream {
@@ -290,7 +325,14 @@ impl Stream {
             decoded: 0,
             skipped: 0,
             frame,
+            sizes: Vec::new(),
         }
+    }
+
+    /// The size of the picture in surface `id`.
+    pub fn size_of(&self, id: u32) -> (u32, u32) {
+        let (_, _, w, h) = self.dec.visible();
+        self.sizes.get(id as usize).copied().filter(|s| s.0 > 0).unwrap_or((w, h))
     }
 
     pub fn duration(&self) -> f64 {
@@ -333,7 +375,8 @@ impl Stream {
             }
             self.last_out = pts;
             self.dec.retain(id);
-            self.queue.push_back(Pic { surface: id, pts });
+            let size = self.size_of(id);
+            self.queue.push_back(Pic { surface: id, pts, size });
         }
         for id in released {
             self.dec.release(id);
@@ -437,8 +480,9 @@ impl Stream {
                 self.take(done.output.iter().map(|f| (f.id, f.tag)).collect(), done.released);
             }
             Book::Av1 { .. } => return self.decode_av1(data, tag),
+            Book::Vp9 { .. } => return self.decode_vp9(data, tag),
         }
-        Ok(Some(Pic { surface, pts }))
+        Ok(Some(Pic { surface, pts, size: self.size_of(surface) }))
     }
 
     /// One AV1 temporal unit: its frames decoded in order, each refreshing the slots it names; the frame it shows
@@ -460,7 +504,60 @@ impl Stream {
         let shown = done.shown.filter(|_| result.is_ok());
         self.take(shown.map(|id| (id, tag)).into_iter().collect(), done.held);
         result?;
-        Ok(shown.map(|surface| Pic { surface, pts }))
+        Ok(shown.map(|surface| Pic { surface, pts, size: self.size_of(surface) }))
+    }
+
+    /// One VP9 sample: its frames (a superframe's one by one) decoded in order, each refreshing the slots it
+    /// names; the frame it shows goes out with the sample's time.
+    fn decode_vp9(&mut self, data: &[u8], tag: i64) -> Result<Option<Pic>, String> {
+        let pts = seconds(tag);
+        let Book::Vp9 { vp9, slots, key } = &mut self.src.book else { unreachable!() };
+        let jobs = vp9.sample(data)?;
+        let skip_before = self.skip_before;
+        // on the way to a seek's target: a frame nothing refers to is not decoded (it is not shown either)
+        let skip = |h: &vp9::FrameHeader| h.refresh_frame_flags == 0 && pts < skip_before;
+        let mut t = Vp9Target { dec: &mut self.dec, data, key, sizes: &mut self.sizes };
+        let (done, result) = vp9::play(jobs, slots, &mut t, &skip);
+        self.decoded += done.decoded;
+        self.skipped += done.skipped;
+        let shown = done.shown.filter(|_| result.is_ok());
+        self.take(shown.map(|id| (id, tag)).into_iter().collect(), done.held);
+        result?;
+        Ok(shown.map(|surface| Pic { surface, pts, size: self.size_of(surface) }))
+    }
+}
+
+/// The decoder as the VP9 reference bookkeeping (vp9::play) uses it.
+struct Vp9Target<'a> {
+    dec: &'a mut Dec,
+    data: &'a [u8],
+    key: &'a vp9::FrameHeader,
+    sizes: &'a mut Vec<(u32, u32)>,
+}
+
+impl vp9::Target for Vp9Target<'_> {
+    fn acquire(&mut self) -> Option<u32> {
+        self.dec.acquire()
+    }
+    fn retain(&mut self, id: u32) {
+        self.dec.retain(id);
+    }
+    fn release(&mut self, id: u32) {
+        self.dec.release(id);
+    }
+    fn decode(&mut self, frame: &vp9::Frame, id: u32, slots: &[Option<u32>; vp9::NUM_REF_FRAMES]) -> Result<(), String> {
+        let h = &frame.header;
+        if h.bit_depth != self.key.bit_depth {
+            return Err(format!("the bit depth changes inside the stream to {} (not supported)", h.bit_depth));
+        }
+        let data = self.data.get(frame.offset..frame.offset + frame.size).ok_or("damaged stream: a frame is outside its sample")?;
+        self.dec.decode_vp9(frame, data, id, slots)?;
+        let i = id as usize;
+        if self.sizes.len() <= i {
+            self.sizes.resize(i + 1, (0, 0));
+        }
+        self.sizes[i] = (h.width, h.height);
+        Ok(())
     }
 }
 
@@ -509,6 +606,20 @@ pub fn stream_for(dev: &render::Device, src: Source, f: u32) -> Result<Stream, S
             let coded = (sps.width.next_multiple_of(16), sps.height.next_multiple_of(16));
             let dec = dxva::Decoder::new_for(&dev.device, &dev.context, &profile, coded, sps.visible(), sps.dpb_frames() + EXTRA_SURFACES, hevc_shape(sps), &dev.adapter)
                 .map_err(|e| format!("{e} (reelport has no software HEVC decoder)"))?;
+            return Ok(Stream::new(src, Dec::Hw(dec)));
+        }
+        Book::Vp9 { key, .. } => {
+            if f & flags::SOFTWARE != 0 {
+                return Err("reelport has no software VP9 decoder (the graphics card decodes VP9)".into());
+            }
+            let profile = if key.bit_depth == 10 { dxva::VP9_PROFILE2 } else { dxva::VP9_PROFILE0 };
+            // surfaces as large as the largest picture the container or the first key frame names
+            let (w, h) = (key.width.max(src.video.width), key.height.max(src.video.height));
+            let coded = (w.next_multiple_of(16), h.next_multiple_of(16));
+            let visible = (0, 0, key.width, key.height);
+            let surfaces = vp9::NUM_REF_FRAMES as u32 + EXTRA_SURFACES;
+            let dec = dxva::Decoder::new_for(&dev.device, &dev.context, &profile, coded, visible, surfaces, (w, h, key.bit_depth), &dev.adapter)
+                .map_err(|e| format!("{e} (reelport has no software VP9 decoder)"))?;
             return Ok(Stream::new(src, Dec::Hw(dec)));
         }
         Book::Av1 { seq, .. } => {
@@ -613,7 +724,8 @@ pub fn run(shared: &Shared) -> Result<(), String> {
         // SAFETY: posting to a window this library made; a closed window just drops the message
         unsafe { crate::sys::PostMessageW(hwnd, render::MSG_SHOW, 0, 0) };
     }
-    let mut p = Playback { st, clock: Clock::new(), shown: first, black, vsync: 1.0 / 60.0, last_wait: None, timer: crate::sys::Timer::new() };
+    let look = (matrix, full_range, bits, (visible.2, visible.3));
+    let mut p = Playback { st, clock: Clock::new(), shown: first, black, vsync: 1.0 / 60.0, last_wait: None, timer: crate::sys::Timer::new(), look };
     p.calibrate(&mut r);
     shared.mark(&format!("vertical blank every {:.2} ms", p.vsync * 1000.0));
     if let Ok(mut s) = shared.stats.lock() {
@@ -632,10 +744,21 @@ struct Playback {
     vsync: f64,
     last_wait: Option<Instant>,
     timer: crate::sys::Timer,
+    /// Matrix coefficients, full range, bits per sample and the picture size the renderer is set up for.
+    look: (u8, bool, u32, (u32, u32)),
 }
 
 impl Playback {
     fn show(&mut self, r: &mut render::Renderer, pic: Pic, sync: u32) -> Result<(), String> {
+        if pic.size != self.look.3 {
+            // a VP9 picture of another size: the renderer samples the part of the surface it fills
+            let (matrix, full_range, bits, _) = self.look;
+            let p010 = self.st.dec.format() == crate::sys::DXGI_FORMAT_P010;
+            let colour = render::colour_bits(matrix, full_range, (0, 0, pic.size.0, pic.size.1), self.st.dec.coded(), if p010 { bits.max(10) } else { 8 });
+            let (texture, slices) = self.st.dec.source();
+            r.set_source(texture, slices, self.st.dec.format(), &colour, pic.size)?;
+            self.look.3 = pic.size;
+        }
         let slice = self.st.dec.present(&r.device().context, pic.surface)?;
         r.draw(if self.black { None } else { Some(slice) }, sync)?;
         let old = std::mem::replace(&mut self.shown, pic);
@@ -773,7 +896,7 @@ impl Playback {
             }
         };
         self.st.dec.retain(preview.surface);
-        self.show(r, Pic { surface: preview.surface, pts: key }, 0)?;
+        self.show(r, Pic { surface: preview.surface, pts: key, size: preview.size }, 0)?;
         let first_ms = ms_since(at);
         // on to the exact frame: earlier pictures are decoded but not shown
         while self.st.queue.is_empty() && !(self.st.eos) {
@@ -825,13 +948,14 @@ pub fn decode_frames(path: &Path, start: f64, count: u32, f: u32, mut each: impl
     while n < count {
         if let Some(p) = st.queue.pop_front() {
             match &st.dec {
-                Dec::Hw(d) => data = dxva::read_back(&dev.device, &dev.context, d, p.surface)?,
+                Dec::Hw(d) => data = dxva::read_back_at(&dev.device, &dev.context, d, p.surface, (0, 0, p.size.0, p.size.1))?,
                 Dec::Sw(d, _) => {
                     let frame = d.frame(p.surface).ok_or("a decoded picture is missing")?;
                     frame.get().ok_or("a decoded picture is missing")?.write_nv12(vis, &mut data);
                 }
             }
             st.dec.release(p.surface);
+            let (w, h) = if matches!(st.dec, Dec::Hw(_)) { p.size } else { (w, h) };
             if !each(n, p.pts, &data, w, h) {
                 break;
             }

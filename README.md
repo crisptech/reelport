@@ -2,19 +2,20 @@
 
 A media library for playing sound and video on Windows without FFmpeg, for Latheport 2.0.
 
-**Status: M6 stage 2, three video codecs in three containers.** reelport plays **H.264, HEVC and AV1 video in
-MP4, Matroska (.mkv) and WebM**: its own MP4 and Matroska readers, its own H.264, HEVC and AV1 bookkeeping, and
+**Status: M6 stage 3, four video codecs in three containers.** reelport plays **H.264, HEVC, AV1 and VP9 video
+in MP4, Matroska (.mkv) and WebM**: its own MP4 and Matroska readers, its own H.264, HEVC, AV1 and VP9 bookkeeping,
+and
 
 - decoding on the graphics card through Direct3D 11 video (D3D11VA), the decoded pictures staying on the card
-  from the decoder to the screen (the default; H.264, HEVC Main and Main 10, AV1 Main at 8 and 10 bits), or
+  from the decoder to the screen (the default; H.264, HEVC Main and Main 10, AV1 Main at 8 and 10 bits, VP9
+  profiles 0 and 2), or
 - its own **software H.264 decoder**, written from the ITU-T H.264 standard, when the graphics card cannot decode
   an H.264 stream or when it is asked for (flag 2048). Each picture shown is then copied to a texture for the
-  same renderer. There is no software HEVC or AV1 decoder: a graphics card that cannot decode them stops the
-  file with a message that says so.
+  same renderer. There is no software HEVC, AV1 or VP9 decoder: a graphics card that cannot decode them stops
+  the file with a message that says so.
 
 Pictures are shown on the vertical blank against the sound device's clock. **Sound is not decoded yet**: the
-clock runs on a stream of silence. **VP9 is not decoded yet**: its tracks are found and named, and the file
-stops with a message (see "Not yet" below).
+clock runs on a stream of silence.
 
 ## Matroska and WebM
 
@@ -119,11 +120,32 @@ The RTX 4060's driver (32.0.16.1714) ends the process at the 25th AV1 frame when
 report (`StatusReportFeedbackNumber`), and Direct3D 11 has no call to read those reports, so reelport asks for
 none.
 
-## Not yet
+## VP9 on the graphics card
 
-- **VP9** is found in WebM, Matroska and MP4 but not decoded: decoding it on the graphics card needs Microsoft's
-  DirectX Video Acceleration specification for VP9 (the layout of `DXVA_PicParams_VP9`), which is only offered
-  as a download and not on Microsoft's documentation site.
+VP9 profile 0 (8 bits) and profile 2 at 10 bits, 4:2:0, are decoded through D3D11VA, in WebM, Matroska and MP4
+(`vp09`). reelport splits superframes into their frames, reads each uncompressed header with the state it depends
+on (the eight reference slots' sizes and formats, loop filter deltas and segmentation features carried from frame
+to frame, whether the previous frame's motion vectors may be used), written from the VP9 bitstream specification,
+and hands the accelerator the picture parameters of Microsoft's DXVA specification for VP8 and VP9 with the whole
+frame; the graphics card reads the compressed header and the tiles. Hidden frames (alternate references in
+superframes) are decoded and not shown, a frame shown again (`show_existing_frame`) is shown from its slot, and a
+picture that gets smaller at a key frame is decoded into the same surfaces (as the DXVA document allows) and
+drawn at its own size. Not tested on real streams, because the encoder here makes none: frames shown again,
+intra-only frames and a size change between references (the accelerator scales the references; reelport passes
+each reference's size).
+
+Refused by name: profiles 1 and 3 (4:4:4, 4:2:2, 4:4:0), 12 bits, a bit depth that changes inside the stream, a
+picture larger than the first one (or than the container's size), and graphics cards without VP9 decoding.
+The RTX 4060 offers no VP9 decoding for very small pictures (96x56 here: no decoder configuration); the Intel
+UHD 770 decodes them.
+
+The headers as reelport reads them agree with FFmpeg's reading of the same files (`tools/vp9trace.py` against
+FFmpeg's `trace_headers`): 0 differences in 9497 frames of 14 files (the corpus's three VP9 files and eleven clips
+made with libvpx-vp9: hidden frames in superframes at 8 and 10 bits, odd sizes in Matroska and MP4, 4x2 tiles
+with backward adaptation and segmentation, variance segmentation, error resilient frames, lossless, a live
+recording, a size change at a key frame). 20,000 damaged copies of the four VP9 test files, and of the frames
+inside them, went through the reader, the headers and the reference bookkeeping in the tests: 0 panics, 0 lost
+surfaces.
 
 `reelport.dll` opens its own window, Direct3D 11 device, file and sound device on its own threads, so the
 first picture is up while the program that called it (a PyInstaller + PySide6 app, say) is still starting.
@@ -250,10 +272,10 @@ is also written there.
 
 ## Requirements
 
-Windows 10 or 11 with Direct3D 11. 8-bit 4:2:0 H.264, 8- and 10-bit 4:2:0 HEVC or AV1 Main, frame pictures (no
+Windows 10 or 11 with Direct3D 11. 8-bit 4:2:0 H.264, 8- and 10-bit 4:2:0 HEVC, AV1 Main or VP9, frame pictures (no
 interlaced video), in MP4 files that are not fragmented or in Matroska and WebM files. For decoding on the
-graphics card: H.264 and HEVC decoding through Direct3D 11 with the short slice format, AV1 profile 0 decoding
-(NVIDIA and Intel tested). The software decoder needs a 64-bit x86 processor for its vector code (it has scalar
+graphics card: H.264 and HEVC decoding through Direct3D 11 with the short slice format, AV1 profile 0 decoding,
+VP9 profile 0 and 10-bit profile 2 decoding (NVIDIA and Intel tested). The software decoder needs a 64-bit x86 processor for its vector code (it has scalar
 code for anything else). Without a sound device the clock falls back to the system timer.
 
 ## Build
@@ -275,7 +297,8 @@ MP4 file or a raw H.264 byte stream. `tools\matrix.py` makes the libx264 feature
 with FFmpeg's (FFmpeg on PATH); `tools\conformance.py` runs the JVT conformance bitstreams when their zip files
 are under `work\conformance\h264\`. `av1headers.exe INPUT [--frames N]` prints the AV1 frame headers of an MP4,
 Matroska or WebM file as reelport reads them, one line each; `tools\av1trace.py FILE...` compares them with
-FFmpeg's reading (`--shift 1` is the control that must fail).
+FFmpeg's reading (`--shift 1` is the control that must fail). `vp9headers.exe INPUT [--frames N]` and
+`tools\vp9trace.py FILE...` do the same for VP9's uncompressed headers.
 
 ## License
 
