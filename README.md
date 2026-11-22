@@ -113,8 +113,13 @@ and the reference bookkeeping in the tests: 0 panics, 0 lost surfaces.
 Against VLC 3.0.24 (players taking turns, measured as for HEVC above), reelport shows the first picture after
 333 to 337 ms (VLC 545 to 555), seeks in 10.8 to 11.5 ms (VLC 64 to 129), uses 1.5, 2.4 and 2.5 % of a core for
 1080p30, 1080p60 and 2160p60 (VLC 4.2, 6.6 and 6.8) and drops no frames; private memory is 51 and 54 MB at 1080p
-(VLC 59 and 62) but 105 MB at 2160p60 (VLC 98: not traced yet). The on-screen clock check passed on 1080p60 and
-2160p60 and failed on 1080p30 (one read of 189 was 133 ms off; the limit is 87 ms).
+(VLC 59 and 62) but 105 MB at 2160p60 (VLC 97 to 98 in two of three later runs, 121 in the third). The cause:
+the RTX 4060's driver adds about 50 MB to the player's own memory at the first AV1 inter frame (it stays at 72 MB
+when no inter frame is sent; fewer surfaces or the other bitstream format change nothing), which HEVC and VP9 do
+not have. The on-screen clock check passes on all three; on 1080p30 it first failed (a read 133 ms off) because
+some of that file's encoded pictures show another time code (FFmpeg's own frames 64, 72 and 74 read 4 frames
+early, 27 of the first 750 frames read another code): such reads are now set aside and counted, and 4 of 4
+repeats pass (worst 69.6 to 80.0 ms, limit 86.7).
 
 The RTX 4060's driver (32.0.16.1714) ends the process at the 25th AV1 frame when every frame asks for a status
 report (`StatusReportFeedbackNumber`), and Direct3D 11 has no call to read those reports, so reelport asks for
@@ -146,6 +151,18 @@ with backward adaptation and segmentation, variance segmentation, error resilien
 recording, a size change at a key frame). 20,000 damaged copies of the four VP9 test files, and of the frames
 inside them, went through the reader, the headers and the reference bookkeeping in the tests: 0 panics, 0 lost
 surfaces.
+
+Decoded frames are bit-exact with FFmpeg's (libvpx-vp9's decoder): 2865 of 2865 frames over 13 files on the RTX
+4060 (the corpus's three VP9 files and ten of those clips; for 10 bits at an odd width against FFmpeg's planar
+output, because its conversion to P010 leaves the last chroma column out), and 1155 of 1155 on the Intel UHD 770.
+Every file is compared twice in the middle of a keyframe interval: with FFmpeg seeking, and with FFmpeg decoding
+from frame 0 and the frames picked by number.
+
+Against VLC 3.0.24 (players taking turns, measured as for HEVC above), reelport shows the first picture after
+380 to 385 ms (VLC 599 to 620), seeks in 7.0 to 13.4 ms to the first picture and 10.8 to 16.0 ms to the exact
+frame (VLC 100 to 319), uses 1.95, 3.39 and 3.64 % of a core for 1080p30, 1080p60 and 2160p60 (VLC 6.15, 9.52 and
+10.4) and 39.3, 39.4 and 52.6 MB of private memory (VLC 59.5, 61.9 and 116.6), and drops no frames. The on-screen
+clock check passed on all three (worst read 32.1, 20.2 and 18.7 ms off).
 
 `reelport.dll` opens its own window, Direct3D 11 device, file and sound device on its own threads, so the
 first picture is up while the program that called it (a PyInstaller + PySide6 app, say) is still starting.
