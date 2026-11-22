@@ -7,6 +7,8 @@
 - Sound is mixed to the sound device's channels and resampled to its rate (flat to 0.01 dB up to 20 kHz, aliases below -90 dB); the device's format is never changed.
 - `rp_stats` names the sound track and how it is played (`sound`).
 - Damaged sound files are read safely: 20000 damaged files decoded, seeked and played with no crash.
+- Sound files start playing 154 to 172 ms after launch from host A (VLC 3.0.24: 337 to 377 ms) with 0.8 to 0.9 % of one CPU core (VLC: 1.4 to 2.3 %); a seek is heard after about 18 ms.
+- Sound and picture stay in step: the sound leads the picture by 6 to 9 ms (VLC 3.0.24: trails by 12 to 14 ms).
 - New library: reelport.dll with a plain C interface, usable from C, Rust and Python's ctypes.
 - Plays H.264 video in MP4: its own MP4 reader (sample tables, edit lists), H.264 parameter sets, slice headers, picture order count, reference marking and output order, and decoding on the graphics card through Direct3D 11 video.
 - Decoded pictures stay on the graphics card: the renderer samples the decoder's surfaces directly, with the colour matrix and range the stream asks for (BT.709 or BT.601 by picture size when it does not say).

@@ -41,6 +41,22 @@ reelport reads and decodes sound itself:
 - **Sound files** (WAV, FLAC, Ogg) play without a graphics device: the window opens and the sound starts
   about 30 to 40 ms after `rp_quickstart`.
 
+### Measured (M6: sound files against VLC 3.0.24)
+
+Host A (PyInstaller + PySide6) launched with the file, against VLC 3.0.24 with its own settings, taking turns, 3
+runs each; what reaches the speakers is read by WASAPI loopback capture (medians):
+
+| File | Launch to sound | CPU (one core) | Private memory | Seek to sound |
+|---|---|---|---|---|
+| FLAC 44.1 kHz | 163 ms (VLC 377) | 0.9 % (VLC 2.3) | 20.3 MB (VLC 19.2) | 18 ms (VLC 24) |
+| Vorbis in Ogg 44.1 kHz | 172 ms (VLC 368) | 0.9 % (VLC 1.4) | 20.5 MB (VLC 19.1) | 19 ms (VLC: no sound, it stops) |
+| WAV 16-bit 44.1 kHz | 154 ms (VLC 337) | 0.8 % (VLC 1.6) | 20.2 MB (VLC 20.8) | 18 ms (VLC 20) |
+
+Memory is a tie within 1.4 MB (reelport's figure is the whole host process, Python and Qt included). VLC 3.0.24
+stops playing after a seek in these Ogg Vorbis files. A/V sync (a white frame and a click every second, the screen
+read at 168 times a second): sound 6 to 9 ms ahead of the picture with a spread of 3 to 6 ms (VLC: 12 to 14 ms
+behind, spread 3 to 15 ms).
+
 ## Matroska and WebM
 
 The Matroska reader is written from IETF RFC 9559. It reads the EBML header, the Segment with its SeekHead, Info
