@@ -10,6 +10,7 @@
 - Sound files start playing 154 to 172 ms after launch from host A (VLC 3.0.24: 337 to 377 ms) with 0.8 to 0.9 % of one CPU core (VLC: 1.4 to 2.3 %); a seek is heard after about 18 ms.
 - Sound and picture stay in step: the sound leads the picture by 6 to 9 ms (VLC 3.0.24: trails by 12 to 14 ms).
 - Opus is decoded and played, in Ogg (.opus), Matroska, WebM and MP4: SILK, CELT and hybrid frames, mono, stereo and up to 8 channels, every frame size from 2.5 to 60 ms and packets of up to 120 ms. The pre-skip, the end trimming and the output gain are applied, and seeking starts 80 ms early so the sound is right at the target.
+- Opus files start playing 159 to 163 ms after launch from host A (VLC 3.0.24: 331 to 335 ms) with 0.9 to 1.0 % of one CPU core (VLC: 1.5 to 2.5 %); a seek is heard after 21 ms in Ogg (VLC: 611 ms) and 28 ms in WebM (VLC: 30 ms).
 - Opus accuracy against FFmpeg's libopus decoder over 56 test files: RFC 6716's quality check passes on all of them, files that use only SILK are bit-exact, and the rest are within 1.2e-5 of full scale (SNR 99.4 dB or better).
 - Lost or damaged Opus frames are concealed instead of stopping the sound (CELT frames with noise, so they sound different from libopus's concealment).
 - Opus with more than 2 channels comes out in the usual WAVE order (front left, front right, centre, LFE, back, side).

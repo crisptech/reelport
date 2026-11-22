@@ -72,8 +72,13 @@ runs each; what reaches the speakers is read by WASAPI loopback capture (medians
 | FLAC 44.1 kHz | 163 ms (VLC 377) | 0.9 % (VLC 2.3) | 20.3 MB (VLC 19.2) | 18 ms (VLC 24) |
 | Vorbis in Ogg 44.1 kHz | 172 ms (VLC 368) | 0.9 % (VLC 1.4) | 20.5 MB (VLC 19.1) | 19 ms (VLC: no sound, it stops) |
 | WAV 16-bit 44.1 kHz | 154 ms (VLC 337) | 0.8 % (VLC 1.6) | 20.2 MB (VLC 20.8) | 18 ms (VLC 20) |
+| Opus in Ogg 48 kHz, 128 kbit/s | 159 ms (VLC 331) | 0.9 % (VLC 1.5) | 20.3 MB (VLC 19.3) | 21 ms (VLC 611) |
+| Opus in WebM 48 kHz, 128 kbit/s | 163 ms (VLC 335) | 1.0 % (VLC 2.5) | 20.2 MB (VLC 19.2) | 28 ms (VLC 30) |
 
-Memory is a tie within 1.4 MB (reelport's figure is the whole host process, Python and Qt included). VLC 3.0.24
+Memory is a tie within 1.4 MB (reelport's figure is the whole host process, Python and Qt included). The Opus rows
+were measured the same way later (M6 stage 5, same controls, all passing); a seek in Opus decodes from 80 ms
+before the target, which is most of the WebM seek's time; reelport decodes these files at 185 to 193 times real
+time on one core. VLC 3.0.24
 stops playing after a seek in these Ogg Vorbis files. A/V sync (a white frame and a click every second, the screen
 read at 168 times a second): sound 6 to 9 ms ahead of the picture with a spread of 3 to 6 ms (VLC: 12 to 14 ms
 behind, spread 3 to 15 ms).
