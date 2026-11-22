@@ -969,26 +969,152 @@ pub fn decode_frames(path: &Path, start: f64, count: u32, f: u32, mut each: impl
     Ok(n)
 }
 
-/// The sound thread: opens the device, hands it to the clock and keeps it fed with silence.
-pub fn sound_thread(shared: Arc<Shared>) {
-    match Sound::open() {
-        Ok(s) => {
-            let s = Arc::new(s);
-            shared.mark("sound device ready");
-            shared.update(|st| st.sound = Some(Some(s.clone())));
-            loop {
-                if shared.wait_closing(Duration::from_millis(50)) {
-                    break;
-                }
-                if s.feed().is_err() {
-                    break;
-                }
+/// The sound thread: opens the file's sound track and the sound device, hands the device to the clock and keeps
+/// it fed with the decoded sound (silence when the file has none reelport decodes). For a sound-only file it
+/// also owns the clock and answers the commands (there is no render thread).
+pub fn sound_thread(shared: Arc<Shared>, path: std::path::PathBuf) {
+    let sound_only = shared.sound_only;
+    let track = match File::open(&path) {
+        Ok(f) => match crate::sound::Track::open(Box::new(std::io::BufReader::with_capacity(1 << 16, f))) {
+            Ok(t) => {
+                shared.mark("sound track opened");
+                Some(t)
             }
+            Err(e) => {
+                shared.mark(&format!("no sound played: {e}"));
+                if let Ok(mut s) = shared.stats.lock() {
+                    s.sound = format!("none ({e})");
+                }
+                None
+            }
+        },
+        Err(e) => {
+            shared.mark(&format!("can't open the file for sound: {e}"));
+            None
         }
+    };
+    if let (Some(t), Ok(mut s)) = (&track, shared.stats.lock()) {
+        s.sound = t.describe();
+        if sound_only {
+            s.decoder = t.describe();
+            s.duration = t.info.duration;
+        }
+    }
+    let snd = match Sound::open() {
+        Ok(s) => Arc::new(s),
         Err(e) => {
             shared.mark(&format!("no sound device, using the performance counter ({})", e.replace("failed", "gave")));
             shared.update(|st| st.sound = Some(None));
+            return;
+        }
+    };
+    let f = snd.format;
+    shared.mark(&format!("sound device ready ({} Hz, {} channels, {})", f.rate, f.channels, if f.float { "float" } else { "integer" }));
+    let mut pipe = crate::sound::Pipeline::new(track, f.rate, f.channels, f.mask);
+    if let Ok(mut s) = shared.stats.lock() {
+        if let Some(t) = &pipe.track {
+            if t.info.rate != f.rate || t.info.channels != f.channels {
+                s.sound = format!("{}; to the device's {} Hz, {} channels", t.describe(), f.rate, f.channels);
+            }
         }
     }
+    let mut clock = Clock::new();
+    if sound_only {
+        clock.use_sound(snd.clone());
+        clock.play_from(0.0);
+        if let Ok(mut s) = shared.stats.lock() {
+            s.clock = clock.source();
+        }
+    } else {
+        shared.update(|st| st.sound = Some(Some(snd.clone())));
+    }
+    let timer = crate::sys::Timer::new();
+    let wake = &snd.wake;
+    let mut epoch = u64::MAX;
+    let mut buf = Vec::new();
+    // the first sound: written, then played (the frame index of its first sample in its epoch)
+    let mut first_sound: Option<(u64, u64)> = None;
+    let mut heard = false;
+    let mut seek_at: Option<(Instant, f64)> = None;
+    loop {
+        if shared.wait_closing(Duration::ZERO) {
+            break;
+        }
+        if sound_only {
+            let commands = shared.take_commands();
+            for c in commands {
+                match c {
+                    Command::Pause => clock.pause(),
+                    Command::Play => clock.resume(),
+                    Command::Toggle if clock.running() => clock.pause(),
+                    Command::Toggle => clock.resume(),
+                    Command::Seek(t, at) => {
+                        let t = t.clamp(0.0, pipe.track.as_ref().map_or(0.0, |tr| tr.info.duration).max(0.0));
+                        clock.set(t);
+                        seek_at = Some((at, t));
+                    }
+                }
+            }
+        }
+        // feed the device
+        let (e, free, at) = snd.room();
+        if e != epoch {
+            pipe.seek(at);
+            epoch = e;
+        }
+        if free > 0 {
+            buf.clear();
+            pipe.take(free as usize, &mut buf);
+            let written_before = snd.line().0;
+            let n = snd.write(e, &buf);
+            if n > 0 && first_sound.is_none() && snd.running() {
+                if let Some(i) = buf.iter().position(|&v| v != 0.0) {
+                    first_sound = Some((e, written_before + (i / f.channels as usize) as u64));
+                    shared.mark("first sound written");
+                    shared.presented.store(true, std::sync::atomic::Ordering::Release);
+                    shared.write_trace();
+                }
+            }
+            if let Some((at, t)) = seek_at.take() {
+                let ms = ms_since(at);
+                shared.mark(&format!("seek {t:.3}: sound written {ms:.1} ms"));
+                if let Ok(mut s) = shared.stats.lock() {
+                    s.seeks += 1;
+                    s.seek_first_ms = ms;
+                    s.seek_exact_ms = ms;
+                    s.seek_landed = t;
+                }
+            }
+        }
+        if let (Some((fe, frame)), false) = (first_sound, heard) {
+            if snd.played(fe, frame) {
+                heard = true;
+                shared.mark("first sound played");
+            }
+        }
+        if let Some(err) = pipe.error.take() {
+            shared.mark(&format!("sound stopped: {err}"));
+        }
+        let (written, running, _) = snd.line();
+        if sound_only {
+            if let Ok(mut s) = shared.stats.lock() {
+                let now = clock.now();
+                s.position = now.clamp(0.0, s.duration.max(0.0));
+                s.paused = !running;
+                let played = snd.position().unwrap_or(0.0) * f.rate as f64;
+                s.ended = pipe.done() && played + 1.0 >= written as f64 - free as f64;
+                s.ended = s.ended && now >= s.duration - 0.05;
+            }
+        }
+        // sleep until the buffer is down to about 60 ms (a command or seek wakes it at once)
+        let (_, free2, _) = snd.room();
+        let buffered = snd.buffer_frames().saturating_sub(free2) as f64 / f.rate as f64;
+        let wait = if first_sound.is_some() && !heard { 0.002 } else { (buffered - 0.06).clamp(0.003, 0.1) };
+        if sound_only {
+            timer.wait_or(wait, &shared.kick);
+        } else {
+            timer.wait_or(wait, wake);
+        }
+    }
+    clock.pause();
 }
-

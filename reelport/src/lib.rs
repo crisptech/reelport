@@ -1,7 +1,7 @@
 //! reelport: plays sound and video without FFmpeg. Today: H.264, HEVC, AV1 and VP9 in MP4, Matroska and WebM, decoded
 //! on the graphics card (Direct3D 11 video), the pictures staying on the card from the decoder to the screen, shown on the
-//! vertical blank against the sound device's clock. Sound itself is not decoded yet (the clock runs on a
-//! stream of silence).
+//! vertical blank against the sound device's clock, which plays the file's sound (WAV, FLAC, Vorbis; see `sound`)
+//! or silence. Sound files (WAV, FLAC, Ogg) play without a graphics device.
 //!
 //! C interface (also usable from Rust and from Python's ctypes):
 //!
@@ -45,6 +45,7 @@ mod mutate;
 pub mod player;
 mod render;
 pub mod soft;
+pub mod sound;
 mod sys;
 mod trace;
 pub mod vp9;
@@ -115,6 +116,8 @@ pub struct Stats {
     pub decoder: String,
     pub clock: &'static str,
     pub size: (u32, u32),
+    /// The sound track and how it is played ("none (why)" when there is none reelport decodes).
+    pub sound: String,
 }
 
 fn json_str(s: &str) -> String {
@@ -136,7 +139,7 @@ impl Stats {
         format!(
             "{{\"shown\":{},\"late\":{},\"dropped\":{},\"decoded\":{},\"skipped\":{},\"order_errors\":{},\"position\":{:.4},\"shown_pts\":{:.4},\
              \"duration\":{:.4},\"paused\":{},\"ended\":{},\"seeks\":{},\"seek_first_ms\":{:.2},\"seek_exact_ms\":{:.2},\
-             \"seek_landed\":{:.4},\"width\":{},\"height\":{},\"decoder\":{},\"clock\":{}}}",
+             \"seek_landed\":{:.4},\"width\":{},\"height\":{},\"decoder\":{},\"clock\":{},\"sound\":{}}}",
             self.shown,
             self.late,
             self.dropped,
@@ -156,6 +159,7 @@ impl Stats {
             self.size.1,
             json_str(&self.decoder),
             json_str(self.clock),
+            json_str(&self.sound),
         )
     }
 }
@@ -163,6 +167,8 @@ impl Stats {
 pub struct Shared {
     pub trace: trace::Trace,
     pub flags: u32,
+    /// A sound file (WAV, FLAC, Ogg): no render thread, the sound thread plays it and answers the commands.
+    pub sound_only: bool,
     trace_file: Option<PathBuf>,
     presented: AtomicBool,
     open: AtomicBool,
@@ -231,6 +237,11 @@ impl Shared {
 
     fn command(&self, c: Command) {
         self.update(|s| s.commands.push(c));
+    }
+
+    /// The commands waiting (the sound thread takes them for a sound-only file).
+    fn take_commands(&self) -> Vec<Command> {
+        self.state.lock().map(|mut s| std::mem::take(&mut s.commands)).unwrap_or_default()
     }
 }
 
@@ -392,6 +403,16 @@ fn loader_thread(shared: Arc<Shared>, video: PathBuf) {
     shared.update(|s| s.source = Some(got));
 }
 
+/// Whether a file is a sound file (by its first octets): WAV/RF64, FLAC (with or without an ID3 tag) or Ogg.
+fn sound_file(path: &std::path::Path) -> bool {
+    use std::io::Read;
+    let mut head = [0u8; 4];
+    match std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut head)) {
+        Ok(()) => matches!(&head, b"RIFF" | b"RF64" | b"BW64" | b"fLaC" | b"OggS") || head[..3] == *b"ID3",
+        Err(_) => false,
+    }
+}
+
 // ---- C interface -------------------------------------------------------------------------------------------------
 unsafe fn wstr(p: *const u16) -> Option<String> {
     if p.is_null() {
@@ -424,9 +445,11 @@ pub unsafe extern "C" fn rp_quickstart(video: *const u16, reserved: *const u16, 
     let _ = reserved;
     let Some(video) = wstr(video) else { return std::ptr::null_mut() };
     let video = PathBuf::from(video);
+    let sound_only = sound_file(&video);
     let shared = Arc::new(Shared {
         trace: trace::Trace::new(zero),
         flags,
+        sound_only,
         trace_file: std::env::var_os("REELPORT_TRACE").map(PathBuf::from),
         presented: AtomicBool::new(false),
         open: AtomicBool::new(true),
@@ -440,15 +463,24 @@ pub unsafe extern "C" fn rp_quickstart(video: *const u16, reserved: *const u16, 
     let title = video.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "reelport".into());
     let mut threads = Vec::new();
     let spawn = |name: &str, f: Box<dyn FnOnce() + Send>| std::thread::Builder::new().name(name.into()).spawn(f).ok();
+    // a sound file: the sound thread first (it plays it), no graphics device
+    if sound_only {
+        let s = shared.clone();
+        threads.extend(spawn("reelport-sound", Box::new(move || player::sound_thread(s, video))));
+        let s = shared.clone();
+        threads.extend(spawn("reelport-window", Box::new(move || window_thread(s, title))));
+        return Box::into_raw(Box::new(Handle { shared, threads }));
+    }
     // the device first: it is the long pole (the driver loads on its first device in a process)
     let s = shared.clone();
     threads.extend(spawn("reelport-render", Box::new(move || render_thread(s))));
     let s = shared.clone();
     threads.extend(spawn("reelport-window", Box::new(move || window_thread(s, title))));
     let s = shared.clone();
-    threads.extend(spawn("reelport-load", Box::new(move || loader_thread(s, video))));
+    let path = video.clone();
+    threads.extend(spawn("reelport-load", Box::new(move || loader_thread(s, path))));
     let s = shared.clone();
-    threads.extend(spawn("reelport-sound", Box::new(move || player::sound_thread(s))));
+    threads.extend(spawn("reelport-sound", Box::new(move || player::sound_thread(s, video))));
     Box::into_raw(Box::new(Handle { shared, threads }))
 }
 
@@ -617,6 +649,6 @@ mod tests {
         let j = s.json();
         assert!(j.starts_with("{\"shown\":3,"));
         assert!(j.contains("\"decoder\":\"a \\\"b\\\" \\\\ c\""));
-        assert!(j.ends_with("\"clock\":\"x\"}"));
+        assert!(j.ends_with("\"clock\":\"x\",\"sound\":\"\"}"));
     }
 }

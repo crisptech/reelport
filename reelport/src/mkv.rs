@@ -79,6 +79,7 @@ pub mod id {
     pub const BLOCK: u32 = 0xA1;
     pub const BLOCK_DURATION: u32 = 0x9B;
     pub const REFERENCE_BLOCK: u32 = 0xFB;
+    pub const DISCARD_PADDING: u32 = 0x75A2;
     pub const CUES: u32 = 0x1C53_BB6B;
     pub const CUE_POINT: u32 = 0xBB;
     pub const CUE_TIME: u32 = 0xB3;
@@ -405,6 +406,11 @@ impl Matroska {
         self.tracks.iter().find(|t| t.kind == 1 && t.enabled)
     }
 
+    /// The enabled sound tracks, in file order.
+    pub fn sound_tracks(&self) -> impl Iterator<Item = &TrackEntry> {
+        self.tracks.iter().filter(|t| t.kind == 2 && t.enabled)
+    }
+
     pub fn seconds(&self, ns: i64) -> f64 {
         ns as f64 / 1e9
     }
@@ -715,6 +721,8 @@ pub struct Frame {
     pub size: u32,
     /// File offset of the Cluster the frame is in.
     pub cluster: u64,
+    /// Nanoseconds of the frame's end to drop after decoding (a BlockGroup's DiscardPadding; sound).
+    pub discard: i64,
 }
 
 /// Splits a block's data (from its track number on) into frames: `d` holds at least the header and lacing,
@@ -921,6 +929,7 @@ impl Walker {
     fn group<R: Read + Seek>(&mut self, io: &mut Io<R>, m: &Matroska, c: &ClusterAt, g: &Head, end: u64) -> Result<()> {
         let mut block = None;
         let mut referenced = false;
+        let mut discard = 0i64;
         let mut p = g.data;
         while p < end {
             let h = io.head(p, end, m.max_id, m.max_size)?;
@@ -930,12 +939,22 @@ impl Walker {
             match h.id {
                 id::BLOCK => block = Some((h.data, h.end(end) - h.data)),
                 id::REFERENCE_BLOCK => referenced = true,
+                id::DISCARD_PADDING => {
+                    let d = io.peek(h.data, (h.end(end) - h.data).min(8) as usize)?;
+                    discard = d.iter().fold(if d.first().is_some_and(|&b| b & 0x80 != 0) { -1i64 } else { 0 }, |a, &b| (a << 8) | b as i64);
+                }
                 _ => {}
             }
             p = h.end(end);
         }
         if let Some((at, size)) = block {
+            let before = self.pending.len();
             self.block(io, m, c, at, size, Some(!referenced))?;
+            if self.pending.len() > before {
+                if let Some(f) = self.pending.back_mut() {
+                    f.discard = discard;
+                }
+            }
         }
         Ok(())
     }
@@ -967,7 +986,7 @@ impl Walker {
         let step = t.default_duration.unwrap_or(0) as i64;
         for (i, (offset, size)) in frames.into_iter().enumerate() {
             let time = base as i64 + i as i64 * step;
-            let f = Frame { track, time, key: key && i == 0, invisible, offset, size, cluster: c.pos };
+            let f = Frame { track, time, key: key && i == 0, invisible, offset, size, cluster: c.pos, discard: 0 };
             if f.key {
                 if let Err(i) = self.keys.binary_search_by_key(&time, |e| e.0) {
                     self.keys.insert(i, (time, c.pos));
@@ -1018,6 +1037,20 @@ impl Walker {
                 Ok(None)
             }
         }
+    }
+
+    /// Positions the walker at the Cluster of the last cue point (of any track) at or before `t`, for a track
+    /// without cue points of its own (sound next to video); true when the file has cue points at all.
+    pub fn seek_near(&mut self, m: &Matroska, t: i64) -> bool {
+        let cue_ns = |c: &Cue| (c.time as f64 * m.timestamp_scale as f64) as i64;
+        let best = m.cues.iter().rev().find(|c| cue_ns(c) <= t).or(m.cues.first());
+        self.restart(best.map_or(m.first_cluster.unwrap_or(m.segment_end), |c| c.cluster), None);
+        !m.cues.is_empty()
+    }
+
+    /// Positions the walker at a Cluster (from a frame's `cluster`): its frames of the track come next.
+    pub fn restart_at(&mut self, cluster: u64) {
+        self.restart(cluster, None);
     }
 
     fn restart(&mut self, cluster: u64, key_at: Option<i64>) {

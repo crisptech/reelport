@@ -2,10 +2,14 @@
 
 ## Unreleased
 
+- Sound is decoded and played: WAV and RF64 (PCM 8 to 32 bits, floats), FLAC (native, in Ogg, Matroska and MP4), and Vorbis (in Ogg, Matroska and WebM). PCM and FLAC are bit-exact with FFmpeg and Vorbis is within 3.6e-7 of full scale over 118 test files.
+- Sound files play without a graphics device; the sound starts about 30 to 40 ms after `rp_quickstart`.
+- Sound is mixed to the sound device's channels and resampled to its rate (flat to 0.01 dB up to 20 kHz, aliases below -90 dB); the device's format is never changed.
+- `rp_stats` names the sound track and how it is played (`sound`).
 - New library: reelport.dll with a plain C interface, usable from C, Rust and Python's ctypes.
 - Plays H.264 video in MP4: its own MP4 reader (sample tables, edit lists), H.264 parameter sets, slice headers, picture order count, reference marking and output order, and decoding on the graphics card through Direct3D 11 video.
 - Decoded pictures stay on the graphics card: the renderer samples the decoder's surfaces directly, with the colour matrix and range the stream asks for (BT.709 or BT.601 by picture size when it does not say).
-- Pictures are shown on the vertical blank against the sound device's clock. Sound is not decoded yet: the clock runs on a stream of silence.
+- Pictures are shown on the vertical blank against the sound device's clock.
 - `rp_quickstart` opens the file and starts playing: the window, the graphics device, the file and the sound device start in parallel on the library's own threads, so the first picture is up about 360 ms after launch from a PyInstaller + PySide6 host (VLC 3.0.24: about 620 to 650 ms).
 - `rp_play`, `rp_pause`, `rp_seek` (shows the keyframe at or before the target at once, then the exact frame), `rp_position` and `rp_stats` (frames shown, late and dropped, the decoder in use, seek times).
 - Playback uses 2.0 to 3.5 % of one CPU core for 1080p30 to 2160p60 H.264 (VLC 3.0.24: 5.0 to 8.3 %) and 49 to 65 MB of private memory (VLC: 84 to 187 MB), with no dropped frames.

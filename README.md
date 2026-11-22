@@ -14,8 +14,30 @@ and
   same renderer. There is no software HEVC, AV1 or VP9 decoder: a graphics card that cannot decode them stops
   the file with a message that says so.
 
-Pictures are shown on the vertical blank against the sound device's clock. **Sound is not decoded yet**: the
-clock runs on a stream of silence.
+Pictures are shown on the vertical blank against the sound device's clock.
+
+## Sound
+
+reelport reads and decodes sound itself:
+
+- **Files**: WAV (RIFF, RF64 and BW64; PCM of 8, 16, 24 and 32 bits, 32- and 64-bit floats, WAVE_FORMAT_EXTENSIBLE
+  with its channel mask), native FLAC (with or without an ID3 tag in front), Ogg (RFC 3533: pages checked by
+  their CRC, packets across pages, damaged pages skipped, seeking by bisection on the granule position) with
+  Vorbis or FLAC, and the sound tracks of Matroska/WebM (FLAC, Vorbis, PCM; CodecDelay and DiscardPadding are
+  honoured) and MP4 (FLAC).
+- **Decoders**: PCM; FLAC from RFC 9639 (every subframe type, fixed orders 0 to 4, linear prediction of orders
+  1 to 32, wasted bits, the three stereo decorrelations, 4 to 32 bits, 1 to 8 channels, CRC-8 and CRC-16
+  checked); Vorbis I from the Xiph.Org specification (floor 1, residues 0 to 2, coupling, inverse MDCT through
+  a complex FFT). Floor 0 Vorbis streams are refused. Opus, AAC, MP3, AC-3 and DTS are not decoded yet.
+- **Accuracy**: PCM and FLAC are bit-exact with FFmpeg's decoders and Vorbis is within 3.6e-7 of full scale
+  (SNR 135.7 dB or better) over 118 test files, whole and after a seek.
+- **Playback**: the sound is mixed to the device's channels (centre and surrounds folded in at -3 dB, LFE
+  dropped when the device has none) and resampled to the device's rate by a polyphase windowed-sinc filter
+  (flat to 0.01 dB up to 20 kHz between 44.1 and 48 kHz, aliases below -90 dB), then written into the WASAPI
+  stream that is the clock: pictures follow the sound device. The device's own format is used and never
+  changed. A file with no sound reelport decodes plays against silence, as before.
+- **Sound files** (WAV, FLAC, Ogg) play without a graphics device: the window opens and the sound starts
+  about 30 to 40 ms after `rp_quickstart`.
 
 ## Matroska and WebM
 

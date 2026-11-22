@@ -239,6 +239,7 @@ pub const IID_IMMDEVICEENUMERATOR: GUID = GUID(0xa95664d2, 0x9614, 0x4f35, [0xa7
 pub const IID_IAUDIOCLIENT: GUID = GUID(0x1cb9ad4c, 0xdbfa, 0x4c32, [0xb1, 0x78, 0xc2, 0xf5, 0x68, 0xa7, 0x03, 0xb2]);
 pub const IID_IAUDIORENDERCLIENT: GUID = GUID(0xf294acfc, 0x3146, 0x4483, [0xa7, 0xbf, 0xad, 0xdc, 0xa7, 0xc2, 0x60, 0xe2]);
 pub const IID_IAUDIOCLOCK: GUID = GUID(0xcd63314f, 0x3fba, 0x4a1b, [0x81, 0x2c, 0xef, 0x96, 0x35, 0x87, 0x28, 0xe7]);
+pub const IID_IAUDIOCAPTURECLIENT: GUID = GUID(0xc8adbd64, 0xe71e, 0x48a0, [0xa4, 0xde, 0x18, 0x5c, 0x39, 0x5c, 0xd3, 0x17]);
 pub const IID_IDXGIFACTORY1: GUID = GUID(0x770aae78, 0xf26f, 0x4dba, [0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87]);
 pub const IID_IDXGIFACTORY2: GUID = GUID(0x50c83a1c, 0xe072, 0x4c48, [0x87, 0xb0, 0x36, 0x30, 0xfa, 0x36, 0xa6, 0xd0]);
 pub const IID_ID3D11TEXTURE2D: GUID = GUID(0x6f15aaf2, 0xd208, 0x4e89, [0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c]);
@@ -601,14 +602,20 @@ pub mod slot {
     // IAudioClient
     pub const AC_INITIALIZE: usize = 3;
     pub const AC_GET_BUFFER_SIZE: usize = 4;
+    pub const AC_GET_STREAM_LATENCY: usize = 5;
     pub const AC_GET_CURRENT_PADDING: usize = 6;
     pub const AC_GET_MIX_FORMAT: usize = 8;
     pub const AC_START: usize = 10;
     pub const AC_STOP: usize = 11;
+    pub const AC_RESET: usize = 12;
     pub const AC_GET_SERVICE: usize = 14;
     // IAudioRenderClient
     pub const ARC_GET_BUFFER: usize = 3;
     pub const ARC_RELEASE_BUFFER: usize = 4;
+    // IAudioCaptureClient
+    pub const ACC_GET_BUFFER: usize = 3;
+    pub const ACC_RELEASE_BUFFER: usize = 4;
+    pub const ACC_GET_NEXT_PACKET_SIZE: usize = 5;
     // IAudioClock
     pub const ACLK_GET_FREQUENCY: usize = 3;
     pub const ACLK_GET_POSITION: usize = 4;

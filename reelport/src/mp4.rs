@@ -55,8 +55,13 @@ pub struct Track {
     pub width: u16,
     pub height: u16,
     pub avc: Option<AvcConfig>,
-    /// The decoder configuration box of a video sample entry (avcC, hvcC, vpcC or av1C) and its contents.
+    /// The decoder configuration box of a video sample entry (avcC, hvcC, vpcC or av1C) or a sound sample
+    /// entry (dfLa) and its contents.
     pub config: Option<([u8; 4], Vec<u8>)>,
+    /// From a sound sample entry: channels, bits per sample and the sample rate (its integer part).
+    pub channels: u16,
+    pub sample_bits: u16,
+    pub sample_rate: u32,
     pub samples: Vec<Sample>,
     /// Indexes into `samples` of the sync samples, ascending.
     pub keys: Vec<u32>,
@@ -119,6 +124,11 @@ impl Movie {
     /// The first video track whose sample entry is one reelport knows (H.264, HEVC, VP9 or AV1).
     pub fn video_track(&self) -> Option<&Track> {
         self.tracks.iter().find(|t| &t.handler == b"vide" && t.config.is_some() && !t.samples.is_empty())
+    }
+
+    /// The first sound track whose sample entry is one reelport decodes (FLAC).
+    pub fn sound_track(&self) -> Option<&Track> {
+        self.tracks.iter().find(|t| &t.handler == b"soun" && t.config.is_some() && !t.samples.is_empty())
     }
 }
 
@@ -358,6 +368,9 @@ fn parse_stsd(stsd: &[u8], t: &mut Track) -> Result<()> {
         return Err("damaged file: a sample description is missing".into());
     };
     t.codec = kind;
+    if &t.handler == b"soun" {
+        return parse_sound_entry(kind, entry, t);
+    }
     // the video sample entries played, and the box that configures each one's decoder
     let config: &[u8; 4] = match &kind {
         b"avc1" | b"avc3" => b"avcC",
@@ -382,6 +395,33 @@ fn parse_stsd(stsd: &[u8], t: &mut Track) -> Result<()> {
     if config == b"avcC" {
         t.avc = Some(parse_avcc(body)?);
     }
+    t.config = Some((*config, body.to_vec()));
+    Ok(())
+}
+
+/// An AudioSampleEntry (ISO/IEC 14496-12 12.2.3; QuickTime versions 1 and 2 add fields after it).
+fn parse_sound_entry(kind: [u8; 4], entry: &[u8], t: &mut Track) -> Result<()> {
+    let config: &[u8; 4] = match &kind {
+        b"fLaC" => b"dfLa",
+        _ => return Ok(()),
+    };
+    let mut e = Cur::new(entry);
+    e.skip(8)?;
+    let version = e.u16()?;
+    e.skip(6)?;
+    t.channels = e.u16()?;
+    t.sample_bits = e.u16()?;
+    e.skip(4)?;
+    t.sample_rate = e.u32()? >> 16;
+    e.skip(match version {
+        1 => 16,
+        2 => 36,
+        _ => 0,
+    })?;
+    let rest = &entry[e.p..];
+    let Some(body) = first(rest, config)? else {
+        return Err(format!("damaged file: a {} track has no {} box", fourcc(&kind), fourcc(config)));
+    };
     t.config = Some((*config, body.to_vec()));
     Ok(())
 }
