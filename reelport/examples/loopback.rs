@@ -1,11 +1,14 @@
 //! Listens to what the default sound device plays (WASAPI loopback, shared mode: nothing about the device or
 //! its format is changed) and prints when sound starts and when each click or tone burst comes:
 //!
-//!   loopback SECONDS [--threshold DBFS] [--gap MS] [--ready FILE]
+//!   loopback SECONDS [--threshold DBFS] [--gap MS] [--ready FILE] [--live]
 //!
 //! One line of JSON: `onsets` (performance-counter seconds, the clock Python's time.perf_counter reads, of the
 //! first sample above the threshold after at least GAP ms below it), `peak_dbfs`, `packets`. With --ready, FILE
-//! is written once the capture runs (so a caller can start what it measures). Exit code 1: no loopback capture.
+//! is written once the capture runs (so a caller can start what it measures). With --live, each onset is also
+//! printed as it comes (`onset T`, before the JSON line). Exit code 1: no loopback capture.
+
+use std::io::Write;
 
 use reelport::clock::Loopback;
 
@@ -15,6 +18,7 @@ fn main() {
     let seconds: f64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(5.0);
     let threshold_db: f64 = opt("--threshold").and_then(|v| v.parse().ok()).unwrap_or(-70.0);
     let gap_ms: f64 = opt("--gap").and_then(|v| v.parse().ok()).unwrap_or(150.0);
+    let live = args.iter().any(|a| a == "--live");
     let lb = match Loopback::open() {
         Ok(l) => l,
         Err(e) => {
@@ -41,6 +45,11 @@ fn main() {
                 let t = t0 + i as f64 / rate;
                 if last_loud.is_none_or(|l| t - l > gap_ms / 1000.0) {
                     onsets.push(t);
+                    if live {
+                        let mut o = std::io::stdout().lock();
+                        let _ = writeln!(o, "onset {t:.6}");
+                        let _ = o.flush();
+                    }
                 }
                 last_loud = Some(t);
             }

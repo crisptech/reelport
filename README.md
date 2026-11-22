@@ -31,6 +31,8 @@ reelport reads and decodes sound itself:
   a complex FFT). Floor 0 Vorbis streams are refused. Opus, AAC, MP3, AC-3 and DTS are not decoded yet.
 - **Accuracy**: PCM and FLAC are bit-exact with FFmpeg's decoders and Vorbis is within 3.6e-7 of full scale
   (SNR 135.7 dB or better) over 118 test files, whole and after a seek.
+- **Damaged files**: 20000 damaged copies of eight small sound files (WAV, FLAC, Ogg, Matroska, WebM, MP4)
+  decode, seek and play through the mixer and resampler with no crash, no lost samples and none slower than 2 s.
 - **Playback**: the sound is mixed to the device's channels (centre and surrounds folded in at -3 dB, LFE
   dropped when the device has none) and resampled to the device's rate by a polyphase windowed-sinc filter
   (flat to 0.01 dB up to 20 kHz between 44.1 and 48 kHz, aliases below -90 dB), then written into the WASAPI

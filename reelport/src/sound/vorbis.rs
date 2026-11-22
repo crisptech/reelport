@@ -125,8 +125,9 @@ impl Codebook {
         }
         let dims = b.u(16) as usize;
         let entries = b.u(24) as usize;
-        if entries == 0 {
-            return bad("a codebook with no entries");
+        // every entry costs at least one bit of the header (its length or its used flag)
+        if entries == 0 || entries > b.left() {
+            return bad("a codebook with no entries, or more than the setup header holds");
         }
         let mut lengths = vec![0u8; entries];
         if !b.bit() {
@@ -164,8 +165,8 @@ impl Codebook {
                 return bad("the setup header ends inside a codebook's lookup table");
             }
             let mult: Vec<u32> = (0..count).map(|_| b.u(value_bits)).collect();
-            if entries.saturating_mul(dims) > 1 << 26 {
-                return bad("a codebook too large");
+            if entries.saturating_mul(dims) > 1 << 22 {
+                return bad("a codebook too large (more than 4 M values)");
             }
             vq = vec![0f32; entries * dims];
             for e in 0..entries {

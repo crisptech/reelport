@@ -60,8 +60,8 @@ impl Mix {
             if put(i, s, 1.0) {
                 continue;
             }
-            let pair = |a: u32, b: u32| (a, b);
-            let done = match s {
+            // a source channel the output lacks goes to its nearest neighbours (dropped when none is there)
+            match s {
                 FC if mono_src => {
                     let a = put(i, FL, 1.0);
                     let b = put(i, FR, 1.0);
@@ -77,14 +77,12 @@ impl Mix {
                     put(i, side, if s == FLC || s == FRC { H } else { 1.0 }) || put(i, FC, H)
                 }
                 BL | BR | SL | SR => {
-                    let left = s == BL || s == SL;
                     let (other, front) = match s {
-                        BL => pair(SL, FL),
-                        BR => pair(SR, FR),
-                        SL => pair(BL, FL),
-                        _ => pair(BR, FR),
+                        BL => (SL, FL),
+                        BR => (SR, FR),
+                        SL => (BL, FL),
+                        _ => (BR, FR),
                     };
-                    let _ = left;
                     put(i, other, 1.0) || put(i, front, H) || put(i, FC, 0.5)
                 }
                 BC => {
@@ -98,7 +96,6 @@ impl Mix {
                     a || b || put(i, FC, H)
                 }
             };
-            let _ = done;
         }
         Mix::finish(src_channels, dst_channels, m)
     }

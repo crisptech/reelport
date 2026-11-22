@@ -841,3 +841,160 @@ fn vp9_mutation_loop_never_panics() {
 /// Frames shown by run_vp9 on the whole fixtures (all samples, then from the middle on again; the live copy has
 /// no duration, so its "middle" is the start).
 const WHOLE_VP9: [usize; 4] = [30 + 18, 20 + 10, 24 + 12, 30 + 30];
+
+// ---- sound -----------------------------------------------------------------------------------------------------
+const S64: [&[u8]; 8] = [
+    include_bytes!("../fixtures/s64.wav"),
+    include_bytes!("../fixtures/s64.flac"),
+    include_bytes!("../fixtures/s64-6ch.flac"),
+    include_bytes!("../fixtures/s64.ogg"),
+    include_bytes!("../fixtures/s64-flac.oga"),
+    include_bytes!("../fixtures/s64-vorbis.webm"),
+    include_bytes!("../fixtures/s64-flac.mka"),
+    include_bytes!("../fixtures/s64-flac.mp4"),
+];
+
+/// Samples decoded from each whole sound fixture (frames per channel) and an FNV-1a hash of them. Checked against
+/// FFmpeg's decoding (bit-exact for WAV and FLAC, within 1.8e-7 for Vorbis; Ogg and WebM decode alike).
+const S64_WHOLE: [(u64, u64); 8] = [
+    (2000, 0x182d_05cd_a0ea_6ba5),
+    (2000, 0x34e6_af56_8bdf_00a5),
+    (2756, 0xe71b_5453_38dc_e105),
+    (2000, 0x6490_1131_b5ec_3332),
+    (2000, 0x34e6_af56_8bdf_00a5),
+    (2000, 0x6490_1131_b5ec_3332),
+    (2000, 0x34e6_af56_8bdf_00a5),
+    (2000, 0xbb48_1075_2569_8f03),
+];
+
+#[derive(Debug, PartialEq, Eq)]
+struct SoundRun {
+    frames: u64,
+    hash: u64,
+}
+
+/// A sound file through the whole portable path: the track decoded to its end (every block's samples must be its
+/// frames times the channels), then again from the middle after a seek, then through the pipeline to 48 kHz
+/// stereo (each call must give exactly the frames asked for, all finite). `forget` (a control) loses one frame
+/// of one block from the count, which must be reported as a leak.
+fn run_sound(file: &[u8], forget: bool) -> Result<SoundRun, String> {
+    use crate::sound::{Out, Pipeline, Track};
+    let start = Instant::now();
+    let mut t = Track::open(Box::new(Cursor::new(file.to_vec())))?;
+    let ch = t.info.channels as usize;
+    let mut out = Out::default();
+    let (mut frames, mut hash, mut blocks) = (0u64, 0xcbf2_9ce4_8422_2325u64, 0u64);
+    let account = |t: &Track, out: &Out, b: crate::sound::Block, blocks: u64| -> Result<(), String> {
+        let got = if t.info.float { out.float.len() } else { out.int.len() };
+        let got = if forget && blocks == 1 { got.saturating_sub(ch) } else { got };
+        if got != b.frames * ch {
+            return Err(format!("LEAK: a block of {} frames came with {got} samples ({ch} channels)", b.frames));
+        }
+        if b.frames > 1 << 20 {
+            return Err(format!("LEAK-like failure: a block of {} frames", b.frames));
+        }
+        Ok(())
+    };
+    loop {
+        if start.elapsed() > Duration::from_secs(2) || blocks > 200_000 {
+            return Err("on and on: the track does not end".into());
+        }
+        out.clear();
+        let Some(b) = t.next(&mut out)? else { break };
+        account(&t, &out, b, blocks)?;
+        blocks += 1;
+        // the part of the block at or after the start
+        let lo = ((-b.pos).max(0) as usize).min(b.frames);
+        frames += (b.frames - lo) as u64;
+        if t.info.float {
+            for v in &out.float[lo * ch..] {
+                hash = (hash ^ v.to_bits() as u64).wrapping_mul(0x100_0000_01b3);
+            }
+        } else {
+            for v in &out.int[lo * ch..] {
+                hash = (hash ^ *v as u32 as u64).wrapping_mul(0x100_0000_01b3);
+            }
+        }
+    }
+    // from the middle again
+    t.seek(t.info.duration / 2.0)?;
+    for n in 0..64 {
+        out.clear();
+        let Some(b) = t.next(&mut out)? else { break };
+        account(&t, &out, b, n + 2)?;
+    }
+    // the pipeline, as the player drives it
+    let t = Track::open(Box::new(Cursor::new(file.to_vec())))?;
+    let mut p = Pipeline::new(Some(t), 48000, 2, 3);
+    p.seek(0.0);
+    let mut buf = Vec::new();
+    for _ in 0..8 {
+        buf.clear();
+        p.take(960, &mut buf);
+        if buf.len() != 1920 || buf.iter().any(|v| !v.is_finite()) {
+            return Err(format!("LEAK-like failure: the pipeline gave {} samples for 1920 (or a non-finite one)", buf.len()));
+        }
+    }
+    p.seek(0.1);
+    buf.clear();
+    p.take(960, &mut buf);
+    if buf.len() != 1920 {
+        return Err("LEAK-like failure: the pipeline after a seek".into());
+    }
+    Ok(SoundRun { frames, hash })
+}
+
+#[test]
+fn sound_fixtures_decode_to_their_checksums() {
+    let got: Vec<(u64, u64)> = S64.iter().map(|f| run_sound(f, false).map(|r| (r.frames, r.hash)).unwrap()).collect();
+    println!("sound fixtures: {got:x?}");
+    assert_eq!(got, S64_WHOLE);
+}
+
+#[test]
+fn sound_mutation_loop_never_panics() {
+    let cases = 20_000;
+    let start = Instant::now();
+    // the control: a lost frame is caught
+    let lost = run_sound(S64[1], true);
+    assert!(lost.as_ref().is_err_and(|e| e.contains("LEAK")), "{lost:?}");
+    let mut rng = Rng(0x5050_0000_0000_0001);
+    let (mut ok, mut err, mut panics, mut leaks, mut hangs) = (0, 0, Vec::new(), Vec::new(), Vec::new());
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    for case in 0..cases {
+        let src = S64[case % S64.len()];
+        // half the cases damage the headers' end of the file, half only past its first third (the packets)
+        let f = if case % 2 == 0 {
+            mutate(src, &mut rng)
+        } else {
+            let keep = src.len() / 3;
+            let mut f = src[..keep].to_vec();
+            f.extend(mutate(&src[keep..], &mut rng));
+            f
+        };
+        let t0 = Instant::now();
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_sound(&f, false))) {
+            Ok(Ok(_)) => ok += 1,
+            Ok(Err(e)) if e.contains("LEAK") || e.contains("on and on") => leaks.push((case, e)),
+            Ok(Err(_)) => err += 1,
+            Err(_) => panics.push(case),
+        }
+        if t0.elapsed() > Duration::from_secs(2) {
+            hangs.push(case);
+        }
+    }
+    std::panic::set_hook(hook);
+    println!(
+        "sound mutation loop: {cases} cases in {:.2} s: {ok} played through, {err} errors, {} panics, {} leaks, {} slow",
+        start.elapsed().as_secs_f64(),
+        panics.len(),
+        leaks.len(),
+        hangs.len()
+    );
+    assert!(panics.is_empty(), "panics in cases {:?}", &panics[..panics.len().min(20)]);
+    assert!(leaks.is_empty(), "leaks: {:?}", &leaks[..leaks.len().min(10)]);
+    assert!(hangs.is_empty(), "slow cases: {hangs:?}");
+    assert!(err > cases / 20, "the mutations should break many files ({err} errors)");
+    assert!(ok > cases / 20, "some damaged files should still play ({ok})");
+}

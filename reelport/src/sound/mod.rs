@@ -83,6 +83,8 @@ pub struct Track {
     unplaced: VecDeque<(Vec<f32>, usize)>,
     ready: VecDeque<(i64, Vec<f32>, usize)>,
     known_end: Option<i64>,
+    /// Vorbis in Ogg: reading from the first audio page (a first page that is also the last one is end-trimmed).
+    from_start: bool,
     buf: Vec<u8>,
 }
 
@@ -173,7 +175,7 @@ impl Track {
     }
 
     fn new(file: Option<Box<dyn Source>>, reader: Reader, dec: Dec, info: Info) -> Track {
-        Track { file, reader, dec, info, unplaced: VecDeque::new(), ready: VecDeque::new(), known_end: None, buf: Vec::new() }
+        Track { file, reader, dec, info, unplaced: VecDeque::new(), ready: VecDeque::new(), known_end: None, from_start: true, buf: Vec::new() }
     }
 
     fn open_wav(mut file: Box<dyn Source>) -> Result<Track> {
@@ -428,7 +430,7 @@ impl Track {
                             *buf_at += used as u64;
                             return Ok(Step::Block(Block { pos: h.first_sample(&d.info) as i64, frames: h.block as usize }));
                         }
-                        Err(flac::FrameError::Short) if *buf_at + (buf.len() as u64) < *len && buf.len() < (64 << 20) => {
+                        Err(flac::FrameError::Short) if *buf_at + (buf.len() as u64) < *len && buf.len() < (4 << 20) => {
                             // more of the file
                             let want = (max_frame.max(buf.len() * 2)).max(1 << 16);
                             let from = *buf_at + buf.len() as u64;
@@ -445,8 +447,7 @@ impl Track {
                         }
                         Err(_) => {
                             // damage: on to the next frame header
-                            let at = buf.iter().skip(1).position(|&b| b == 0xFF).map_or(buf.len(), |i| i + 1);
-                            let at = (1..buf.len()).skip(at.saturating_sub(1)).find(|&i| flac::frame_header(&buf[i..], &d.info).is_some()).unwrap_or(buf.len());
+                            let at = (1..buf.len()).find(|&i| buf[i] == 0xFF && flac::frame_header(&buf[i..], &d.info).is_some()).unwrap_or(buf.len());
                             buf.drain(..at);
                             *buf_at += at as u64;
                             if buf.is_empty() && *buf_at >= *len {
@@ -472,6 +473,7 @@ impl Track {
                         if p.after_gap {
                             d.reset();
                             self.known_end = None;
+                            self.from_start = false;
                             self.unplaced.clear();
                         }
                         let mut tmp = Vec::new();
@@ -490,13 +492,18 @@ impl Track {
                                 self.unplaced.push_back((tmp, n));
                                 if let Some(g) = p.granule {
                                     let total: i64 = self.unplaced.iter().map(|u| u.1 as i64).sum();
-                                    let mut pos = g - total;
+                                    // a first page that is also the last: the stream starts at 0 and the granule
+                                    // is its end (Vorbis I, A.2: end trimming); otherwise blocks end at the granule
+                                    let trim_end = self.from_start && p.eos && g < total;
+                                    let mut pos = if trim_end { 0 } else { g - total };
                                     while let Some((d, n)) = self.unplaced.pop_front() {
+                                        let n = if trim_end { n.min((g - pos).max(0) as usize) } else { n };
                                         if n > 0 {
                                             self.ready.push_back((pos, d, n));
                                         }
                                         pos += n as i64;
                                     }
+                                    self.from_start = false;
                                     self.known_end = Some(g);
                                 }
                             }
@@ -584,6 +591,7 @@ impl Track {
                 };
                 s.seek(target - margin)?;
                 self.known_end = None;
+                self.from_start = target - margin <= 0;
                 if target - margin <= 0 {
                     // from the start: positions come from the first granule again
                     s.seek(-1)?;
@@ -762,7 +770,8 @@ impl Pipeline {
         }
         let from = (self.next - b.pos).max(0) as usize;
         if tr.info.float {
-            self.f32s.extend_from_slice(&self.scratch.float[from * ch..b.frames * ch]);
+            // a damaged stream can decode to infinities: they never reach the device
+            self.f32s.extend(self.scratch.float[from * ch..b.frames * ch].iter().map(|&v| if v.is_finite() { v } else { 0.0 }));
         } else {
             const SCALE: f32 = 1.0 / 2_147_483_648.0;
             self.f32s.extend(self.scratch.int[from * ch..b.frames * ch].iter().map(|&v| v as f32 * SCALE));

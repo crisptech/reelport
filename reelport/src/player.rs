@@ -731,8 +731,20 @@ pub fn run(shared: &Shared) -> Result<(), String> {
     if let Ok(mut s) = shared.stats.lock() {
         s.shown += 1;
     }
+    // a sound device already open: the clock is the sound's from the first picture on (sound and picture start
+    // together); else the counter's until the device is ready
+    let ready = shared.state.lock().ok().and_then(|s| s.sound.clone());
+    let sound_pending = ready.is_none();
+    if let Some(found) = ready {
+        if let Some(snd) = found {
+            p.clock.use_sound(snd);
+        }
+        if let Ok(mut s) = shared.stats.lock() {
+            s.clock = p.clock.source();
+        }
+    }
     p.clock.play_from(start.max(first.pts));
-    p.run(shared, &mut r)
+    p.run(shared, &mut r, sound_pending)
 }
 
 struct Playback {
@@ -766,8 +778,7 @@ impl Playback {
         Ok(())
     }
 
-    fn run(&mut self, shared: &Shared, r: &mut render::Renderer) -> Result<(), String> {
-        let mut sound_pending = true;
+    fn run(&mut self, shared: &Shared, r: &mut render::Renderer, mut sound_pending: bool) -> Result<(), String> {
         loop {
             let (commands, resize, closing, sound) = {
                 let mut s = shared.state.lock().unwrap_or_else(|e| e.into_inner());
