@@ -333,7 +333,7 @@ pub struct Decoder {
 }
 
 /// Channel order of the stream (4.3.9) to WAVE order, for 1 to 8 channels.
-fn wave_order(channels: usize) -> Vec<usize> {
+pub(crate) fn wave_order(channels: usize) -> Vec<usize> {
     match channels {
         3 => vec![0, 2, 1],
         5 => vec![0, 2, 1, 3, 4],
