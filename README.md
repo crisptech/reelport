@@ -383,6 +383,10 @@ chunks, the `dmlh` frame count), so files over 1 GB and over 4 GB play and seek.
 - **Video**: H.264 (`H264`, `X264`, `AVC1` and the other common codes), Annex B byte streams or length-prefixed,
   decoded on the graphics card. AVI keeps only decoding times, so the presentation times are worked out from
   each picture's order count from the last IDR picture (B-frames and packed streams play in the right order).
+  The picture rate is the stream's time scale times the commonest step between chunks that hold a picture, so
+  a file whose time scale is finer than its pictures (FFmpeg writes 1/600 s when it copies video out of an MP4,
+  with empty chunks in between) plays at 30 pictures a second, not 600: 229 to 233 shown and 0 dropped in 8 s
+  on four such files, 3 runs each (before: 85 to 114 shown, 104 to 127 dropped).
   MPEG-4 Part 2 (DivX, Xvid and the like) is recognised and named, and refused with a message: its decoder comes
   with milestone M12. Other video codecs are named in the message.
 - **Sound**: PCM (8 to 32 bits, floats, WAVEFORMATEXTENSIBLE with its channel mask), MP3 (CBR and VBR, the
