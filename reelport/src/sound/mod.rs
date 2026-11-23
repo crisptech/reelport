@@ -1396,6 +1396,37 @@ mod tests {
         }
     }
 
+    /// Every two-octet AudioSpecificConfig either is refused before Windows' decoder sees it or makes a decoder
+    /// that takes garbage frames without bringing the process down (configuration 12 did, before the check).
+    #[test]
+    fn windows_aac_decoder_sees_only_configurations_it_survives() {
+        let (mut refused, mut made) = (0, 0);
+        let mut seed = 0x1234_5678u32;
+        for v in 0..=u16::MAX {
+            match aac_dec(&v.to_be_bytes()) {
+                Err(_) => refused += 1,
+                Ok(Dec::Mf(mut d)) => {
+                    made += 1;
+                    let mut out = Vec::new();
+                    for len in [1usize, 7, 200, 700] {
+                        let junk: Vec<u8> = (0..len)
+                            .map(|_| {
+                                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                                (seed >> 24) as u8
+                            })
+                            .collect();
+                        let _ = d.decode(&junk, &mut out);
+                    }
+                    let _ = d.drain(&mut out);
+                    assert!(out.iter().all(|x| x.is_finite()));
+                }
+                Ok(_) => unreachable!(),
+            }
+        }
+        println!("AAC configurations: {made} made a decoder, {refused} refused");
+        assert!(made >= 9 * 6 && refused > 60_000);
+    }
+
     #[test]
     fn aac_and_mp3_files_play_as_sound_files() {
         let fx = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures");

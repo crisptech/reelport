@@ -125,6 +125,15 @@ impl Config {
         if self.channel_config == 0 {
             return Some("AAC with its channels in a program config element is not supported".into());
         }
+        if self.channels == 0 {
+            return Some(format!("AAC channel configuration {} is not supported (1 to 6 are)", self.channel_config));
+        }
+        // Windows' decoder is given only what its page lists (it does not survive every other value): the
+        // standard core rates, and after SBR 8 to 48 kHz
+        const OUT: [u32; 9] = [8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000];
+        if (!AAC_RATES.contains(&self.rate) || (self.sbr && !OUT.contains(&self.sbr_rate))) && self.sbr_rate.max(self.rate) <= 48000 {
+            return Some(format!("AAC at {} Hz is not supported", if self.sbr { self.sbr_rate } else { self.rate }));
+        }
         if self.channels > 6 {
             return Some(format!("AAC with {} channels is not supported (Windows' decoder takes 1 to 6)", self.channels));
         }
@@ -246,6 +255,12 @@ mod tests {
         assert!(parse_config(&[0x13, 0x38]).unwrap().unsupported().unwrap().contains("8 channels"));
         assert!(parse_config(&[0x11, 0x10]).unwrap().unsupported().unwrap().contains("64000"));
         assert!(parse_config(&[0x12]).is_err());
+        // FFmpeg's 7.1 (channel configuration 12) and explicit odd rates: refused before the decoder sees them
+        // (Windows' decoder crashed the process on configuration 12)
+        assert!(parse_config(&[0x11, 0xE0]).unwrap().unsupported().unwrap().contains("configuration 12"));
+        let odd = parse_config(&[0x17, 0x80, 0x00, 0x1F, 0x50]).unwrap();
+        assert_eq!(odd.rate_index, 15);
+        assert!(odd.unsupported().is_some());
     }
 
     #[test]

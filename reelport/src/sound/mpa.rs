@@ -200,12 +200,13 @@ pub fn tag(f: &[u8], h: &Mp3Header) -> Option<Tag> {
         }
         // the LAME-style extension: an encoder string of 9, then (at +21) the delay and padding, 12 bits each;
         // the tag's CRC at +34, over the frame's first 190 octets with the CRC itself taken as 0 (it lies inside
-        // them in MPEG-2 frames; found so in FFmpeg's files)
+        // them in MPEG-2 frames) and zeros past the end of a frame shorter than that (found so in FFmpeg's files)
         if let Some(l) = f.get(p..p + 36) {
             if l[..9].iter().all(|&c| c == 0 || (0x20..0x7F).contains(&c)) && l[0].is_ascii_alphabetic() {
                 t.encoder = l[..9].iter().take_while(|&&c| c != 0).map(|&c| c as char).collect();
                 let crc = u16::from_be_bytes([l[34], l[35]]);
                 let mut head = f[..f.len().min(190)].to_vec();
+                head.resize(190, 0);
                 for b in head.iter_mut().skip(p + 34).take(2) {
                     *b = 0;
                 }
