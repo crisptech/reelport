@@ -140,6 +140,32 @@ impl Stream {
     pub fn header_seconds(&self) -> f64 {
         self.unit().map_or(0.0, |u| self.length as f64 * u)
     }
+
+    /// Time scale units between pictures: the commonest step between the first chunks that hold data. A file
+    /// whose time scale is finer than its pictures (one written with a 1/600 s scale, say) fills the steps
+    /// between with empty chunks; 1 when there are fewer than two pictures.
+    pub fn picture_units(&self) -> u64 {
+        let mut steps: Vec<u64> = Vec::new();
+        let mut last = None;
+        for (k, _) in self.chunks.iter().enumerate().filter(|(_, c)| c.size > 0).take(301) {
+            if let Some(l) = last {
+                steps.push((k - l) as u64);
+            }
+            last = Some(k);
+        }
+        steps.sort_unstable();
+        // the commonest step, the smaller one on a tie
+        let mut best = (0usize, 1u64);
+        let mut i = 0;
+        while i < steps.len() {
+            let n = steps[i..].iter().take_while(|&&s| s == steps[i]).count();
+            if n > best.0 {
+                best = (n, steps[i]);
+            }
+            i += n;
+        }
+        best.1
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1150,6 +1176,28 @@ pub(crate) mod tests {
             j.read_exact(&mut b).unwrap();
             assert_eq!(&b, &a.concat()[7..17]);
         }
+    }
+
+    #[test]
+    fn pictures_are_timed_by_the_chunks_that_hold_data() {
+        let c = |size| Chunk { offset: 8, size, key: false };
+        let mut s = empty(0);
+        // a 1/600 s scale at 30 pictures a second: 19 empty chunks after each picture, one gap longer (a picture
+        // left out)
+        for k in 0..40 {
+            s.chunks.push(c(100));
+            let gap = if k == 7 { 39 } else { 19 };
+            s.chunks.extend(std::iter::repeat_n(c(0), gap));
+        }
+        assert_eq!(s.picture_units(), 20);
+        // control: one picture a unit
+        s.chunks = vec![c(100); 30];
+        assert_eq!(s.picture_units(), 1);
+        // leading empty chunks (initial frames) do not count, nor does a single picture
+        s.chunks = [vec![c(0); 5], vec![c(100)]].concat();
+        assert_eq!(s.picture_units(), 1);
+        s.chunks = [vec![c(0); 3], vec![c(100), c(0), c(100), c(0), c(100)]].concat();
+        assert_eq!(s.picture_units(), 2);
     }
 
     #[test]

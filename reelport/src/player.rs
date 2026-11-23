@@ -629,7 +629,10 @@ fn hevc_shape(sps: &hevc::Sps) -> (u32, u32, u32) {
 }
 
 /// Makes the decoder and the stream for an opened source on a device.
-pub fn stream_for(dev: &render::Device, src: Source, f: u32) -> Result<Stream, String> {
+pub fn stream_for(dev: &render::Device, mut src: Source, f: u32) -> Result<Stream, String> {
+    if f & flags::TEST_AVI_CHUNK_PERIOD != 0 && src.video.derive_pts {
+        src.video.frame = src.video.chunk;
+    }
     let mut why = String::new();
     let sps = match &src.book {
         Book::H264 { sps, .. } => (**sps).clone(),

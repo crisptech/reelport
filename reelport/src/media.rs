@@ -167,9 +167,11 @@ fn probe_avi<R: Read + Seek>(path: &Path, r: &mut R) -> Result<Media> {
         if kind == Kind::Video {
             let code = s.compression();
             (t.width, t.height) = s.picture_size();
-            let frame = s.unit().filter(|u| (1e-4..=10.0).contains(u)).unwrap_or(0.0);
+            // the time scale may be finer than the pictures (empty chunks fill the steps between them)
+            let unit = s.unit().filter(|u| (1e-5..=10.0).contains(u)).unwrap_or(0.0);
+            let frame = unit * s.picture_units() as f64;
             t.fps = if frame > 0.0 { 1.0 / frame } else { 0.0 };
-            out.duration = out.duration.max((s.start as f64 + s.chunks.len() as f64) * frame);
+            out.duration = out.duration.max((s.start as f64 + s.chunks.len() as f64) * unit);
             if avi::is_h264(&code) {
                 t.codec = demux::Codec::H264.name().into();
                 t.playable = !s.chunks.is_empty();

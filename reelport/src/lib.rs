@@ -103,6 +103,9 @@ pub mod flags {
     /// (the overrun that, with the stage 8b rule, dropped a picture now and then), so the check does not hang on
     /// how busy the machine is.
     pub const TEST_LATE_WAKE: u32 = 1 << 23;
+    /// Test switch for the AVI picture-period check: pictures are a chunk apart (the first stage 9a way: in a
+    /// file with a 1/600 s time scale the pictures of a group crowded together and half of them were dropped).
+    pub const TEST_AVI_CHUNK_PERIOD: u32 = 1 << 22;
 }
 
 pub enum Command {

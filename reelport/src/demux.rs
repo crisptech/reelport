@@ -47,6 +47,9 @@ pub struct Video {
     pub container: &'static str,
     /// The file gives decoding times only (AVI): presentation times come from the pictures' order (H.264 POC).
     pub derive_pts: bool,
+    /// Seconds per chunk: in AVI the time scale, finer than `frame` when empty chunks fill the steps between
+    /// pictures; `frame` in the other containers.
+    pub chunk: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,6 +130,7 @@ impl Demuxer {
             full_range: None,
             container: "MP4",
             derive_pts: false,
+            chunk: track.frame_seconds(),
         };
         Ok((Demuxer::Mp4 { track: Box::new(track), next: 0 }, video))
     }
@@ -182,6 +186,7 @@ impl Demuxer {
             },
             container: if m.doc_type == "webm" { "WebM" } else { "Matroska" },
             derive_pts: false,
+            chunk: frame,
         };
         walker.keys.clear();
         Ok((Demuxer::Mkv { m: Box::new(m), walker: Box::new(walker) }, video))
@@ -206,12 +211,14 @@ impl Demuxer {
             }
             return Err(format!("no video track in a codec reelport plays ({} found)", avi::fourcc(&code)));
         }
-        // seconds per frame: the stream's time scale, else the main header's, else 25 a second
-        let frame = s
+        // seconds per chunk: the stream's time scale, else the main header's, else 25 a second; seconds per
+        // picture: that times the step between the chunks holding pictures (empty chunks fill a finer scale)
+        let unit = s
             .unit()
-            .filter(|u| (1e-4..=10.0).contains(u))
-            .or_else(|| Some(a.main.usec_per_frame as f64 / 1e6).filter(|u| (1e-4..=10.0).contains(u)))
+            .filter(|u| (1e-5..=10.0).contains(u))
+            .or_else(|| Some(a.main.usec_per_frame as f64 / 1e6).filter(|u| (1e-5..=10.0).contains(u)))
             .unwrap_or(0.04);
+        let frame = (unit * s.picture_units() as f64).min(10.0);
         let extra = s.video_extra();
         let (config, lengths) = match mp4::parse_avcc(extra) {
             Ok(_) if extra.first() == Some(&1) => (extra.to_vec(), true),
@@ -250,13 +257,14 @@ impl Demuxer {
             width,
             height,
             frame,
-            duration: (s.start as f64 + s.chunks.len() as f64) * frame,
+            duration: (s.start as f64 + s.chunks.len() as f64) * unit,
             matrix: None,
             full_range: None,
             container: "AVI",
             derive_pts: true,
+            chunk: unit,
         };
-        Ok((Demuxer::Avi { avi: Box::new(a), stream, next: 0, lengths, frame_ns: frame * 1e9 }, video))
+        Ok((Demuxer::Avi { avi: Box::new(a), stream, next: 0, lengths, frame_ns: unit * 1e9 }, video))
     }
 
     /// Appends the next frame's data (in decoding order) to `buf`; None at the end of the track.
