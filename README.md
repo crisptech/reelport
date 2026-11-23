@@ -25,8 +25,9 @@ reelport reads and decodes sound itself:
   their CRC, packets across pages, damaged pages skipped, seeking by bisection on the granule position) with
   Vorbis, FLAC or Opus (RFC 7845: pre-skip, end trimming by the last granule position, output gain, seeking
   80 ms early), MP3, ADTS AAC, AC-3, E-AC-3 and DTS files, and the sound tracks of Matroska/WebM (FLAC, Vorbis,
-  Opus, PCM, AAC, MP3, AC-3, E-AC-3, DTS; CodecDelay, SeekPreRoll and DiscardPadding are honoured) and MP4
-  (FLAC, Opus, AAC, MP3, AC-3, E-AC-3, DTS; the edit list's start and end are honoured).
+  Opus, PCM, AAC, MP3, ALAC, AC-3, E-AC-3, DTS; CodecDelay, SeekPreRoll and DiscardPadding are honoured) and MP4
+  or QuickTime (FLAC, Opus, AAC, MP3, ALAC, AC-3, E-AC-3, DTS; the edit list's start and end are honoured). CAF
+  files are refused by name.
 - **Decoders**: PCM; FLAC from RFC 9639 (every subframe type, fixed orders 0 to 4, linear prediction of orders
   1 to 32, wasted bits, the three stereo decorrelations, 4 to 32 bits, 1 to 8 channels, CRC-8 and CRC-16
   checked); Vorbis I from the Xiph.Org specification (floor 1, residues 0 to 2, coupling, inverse MDCT through
@@ -34,8 +35,8 @@ reelport reads and decodes sound itself:
   CELT and hybrid frames, mono and stereo, every frame size from 2.5 to 60 ms, all four packet codes (up to
   120 ms a packet), the mode transitions with their redundant frames, and up to 8 channels in channel mapping
   families 0 and 1 (Vorbis order, given out in WAVE order). Floor 0 Vorbis streams and Opus mapping families
-  other than 0 and 1 (ambisonics, unnamed channels) are refused. AAC and MP3 are decoded by Windows Media
-  Foundation (see below). AC-3, E-AC-3 and the DTS core are decoded by reelport's own decoders, written from the
+  other than 0 and 1 (ambisonics, unnamed channels) are refused. AAC, MP3 and ALAC are decoded by Windows
+  Media Foundation (see below). AC-3, E-AC-3 and the DTS core are decoded by reelport's own decoders, written from the
   ETSI standards (see below).
 - **Accuracy**: PCM and FLAC are bit-exact with FFmpeg's decoders and Vorbis is within 3.6e-7 of full scale
   (SNR 135.7 dB or better) over 118 test files, whole and after a seek. Opus against FFmpeg's libopus decoder
@@ -62,10 +63,10 @@ reelport reads and decodes sound itself:
   PreSkip field, which is informative there) decides where the sound starts and ends, a track with no edit list
   ends where its last sample's duration says, and a seek starts as far back as the `roll` sample group asks
   (or 80 ms, whichever is earlier).
-- **Damaged files**: 20000 damaged copies of 29 small sound files (WAV, FLAC, Ogg, Matroska, WebM, MP4, MP3,
-  ADTS, AC-3, E-AC-3, DTS; six of them Opus, seven AAC or MP3, eight AC-3, E-AC-3 or DTS) decode, seek and play
-  through the mixer and resampler with no crash, no lost samples, no leak and none slower than 2 s (13539 played
-  to the end, 6461 refused with a message).
+- **Damaged files**: 20000 damaged copies of 34 small sound files (WAV, FLAC, Ogg, Matroska, WebM, MP4,
+  QuickTime, MP3, ADTS, AC-3, E-AC-3, DTS; six of them Opus, seven AAC or MP3, eight AC-3, E-AC-3 or DTS, five
+  ALAC) decode, seek and play through the mixer and resampler with no crash, no lost samples, no leak and none
+  slower than 2 s (12794 played to the end, 7206 refused with a message).
 - **Playback**: the sound is mixed to the device's channels (centre and surrounds folded in at -3 dB, LFE
   dropped when the device has none) and resampled to the device's rate by a polyphase windowed-sinc filter
   (flat to 0.01 dB up to 20 kHz between 44.1 and 48 kHz, aliases below -90 dB), then written into the WASAPI
@@ -106,9 +107,9 @@ played.
   AAC object types other than LC (with or without SBR and PS), and MP3 layers I and II and free-format MP3.
 - **Without Media Foundation** (the N and KN editions of Windows without the Media Feature Pack), AAC and MP3
   files are refused with "Windows Media Foundation is not available on this PC (Windows N editions need the
-  Media Feature Pack), so AAC and MP3 sound cannot be played", which `rp_stats` gives as the reason there is no
+  Media Feature Pack), so AAC, MP3 and ALAC sound cannot be played", which `rp_stats` gives as the reason there is no
   sound; the file still opens and a video with such a sound track plays without sound, with no crash.
-  Nothing else needs Media Foundation, and it is loaded only when an AAC or MP3 track is opened. The
+  Nothing else needs Media Foundation, and it is loaded only when an AAC, MP3 or ALAC track is opened. The
   test-only switch `REELPORT_TEST_NO_MEDIA_FOUNDATION=1` makes reelport act as if it were missing.
 - **How the layouts were worked out**: the standards were not at hand, so the layouts were inferred black-box
   from files FFmpeg writes (libmp3lame, libshine, its AAC encoder, its MP3, MP4 and Matroska muxers) and from
@@ -155,6 +156,59 @@ played.
   estimated duration (0.05 % off in the one measured), and seeking near its end is clamped to that estimate.
 - **Wanted downloads** to test more: the ISO/IEC 14496-26 AAC conformance bitstreams (HE-AAC v1 and v2 among
   them), an HE-AAC encoder (FFmpeg built with libfdk_aac), and ISO/IEC 11172-3, 13818-3, 14496-3 and 14496-1.
+
+### ALAC (Apple Lossless) through Windows Media Foundation
+
+reelport reads ALAC itself (the magic cookie, the MP4, QuickTime and Matroska tracks, the edit list, seeking) and
+hands each packet to the ALAC decoder that comes with Windows 10 and 11 ("Microsoft ALAC Audio Decoder MFT",
+`MSAlacDecoder.dll`, called through IMFTransform like the AAC decoder). Its output is integer PCM and stays
+integer all the way to the mixer, so the samples are the ones that were encoded.
+
+| Format | Containers | Read by reelport | Decoded by |
+|---|---|---|---|
+| ALAC 16, 24 and 32 bits (20 bits passed on, not tested), 1 to 8 channels, 8 to 384 kHz | MP4/M4A (`alac` sample entry and box), QuickTime .mov (the box inside `wave`), Matroska (`A_ALAC`) | the magic cookie, the edit list and the last sample's length, packet times, seeking | Windows' ALAC decoder |
+
+- **Gapless and lossless**: test files made by FFmpeg from known PCM (sines, noise, silence, sweeps, full
+  scale; 16 and 24 bits; 8 to 384 kHz; mono to 7.1; 1 sample to 5 minutes long, lengths around the 4096-sample
+  packet) decode to exactly the source samples, the count included, in M4A, MOV and Matroska: 83 of 86 files,
+  the other 3 being the one file (in three containers) with the packet Windows' decoder drops (below); 92,809,566
+  sample values compared in all. 16, 24 and 32-bit stereo files made with Windows' own ALAC encoder (FFmpeg
+  writes only 16 and 24 bits) are bit-exact too (6 of 6); its 5.1 files decode the same as FFmpeg decodes them
+  (3 of 3), as that encoder takes its input in ALAC's channel order. Controls that must fail do (272 of 272):
+  one sample changed, the output one sample late, and the first two channels swapped (a shift or a swap cannot
+  show on silence, so those are not counted there).
+- **Channel order**: Windows' decoder gives the channels in ALAC's own order (centre first); reelport puts them in
+  WAVE order (measured with a different tone on every channel: 3.0, 4.0, 5.0, 5.1, 6.1 and 7.1 as FFmpeg lays
+  them out) with the matching channel mask.
+- **Seeking** lands on the packet that holds the target (ALAC packets stand alone, so no pre-roll) and the samples
+  from the target on are exact: 176 of 176 seeks (11 targets in each of 16 files, M4A, MOV and Matroska, among
+  them packet edges, one sample either side, and past the end) start at the packet holding sample
+  round(target x rate) and give 0.2 s exactly equal to the source from that sample (a one-sample shift fails
+  each one). FFmpeg's own `-ss` gives that same slice in 130 of the 176. In Matroska, whose block times are
+  rounded to the millisecond, the packets are put back on their 4096-sample grid (the seek test's control,
+  without it, lands in the wrong place).
+- **Refused with a message**: CAF files (Apple's Core Audio Format: "CAF (Core Audio Format) files are not
+  supported", by name, as its specification is not at hand), a magic cookie that is short or has impossible
+  fields (version, depth, channels, packet length, rate), an `alac` box of a version other than 0, and, without
+  Media Foundation (Windows N editions without the Media Feature Pack), every ALAC track, with the same message
+  as AAC and MP3. Windows' decoder takes every depth, 1 to 8 channels and 8 to 384 kHz (160 of 160 combinations
+  tried), so nothing else is refused.
+- **Found in Windows' decoder**: it gives no samples for some valid packets. The one found: a packet where a long
+  run of the most negative value (-32768, or -2^23 in 24 bits) turns to 0 (FFmpeg decodes it). reelport keeps
+  the packets after it in their places and plays silence for that packet (93 ms at 44.1 kHz), and counts it
+  (`sound.exe` `bad_frames`). Before this was found, the packets after such a gap were placed one packet early.
+- **Damaged files**: 20000 damaged copies of the five ALAC test files (M4A, MOV, Matroska; 16 and 24 bits;
+  stereo and 5.1) open, decode, seek and play through Windows' decoder with no crash, no leak and none slower
+  than 2 s (8752 played to the end, 11248 refused with a message); Media Foundation's private memory grows
+  0.0 MB over 150 AAC, MP3 and ALAC decodes.
+- **How the layout was worked out**: Apple's "Magic Cookie" description (which the Matroska codec specification
+  cites for `A_ALAC`) was not at hand; the 24-octet layout was read black-box from FFmpeg's files of known depth,
+  rate and channels, and the decoder told what it takes (the cookie alone, or after `frma` and `alac` boxes;
+  not after the `alac` box's version and flags). Nothing was taken from any decoder's source.
+- **Gaps**: 20-bit ALAC is passed to the decoder (which takes it) but not tested, for want of an encoder; a
+  channel layout box (`chan`) other than ALAC's default layout for the channel count is passed to the decoder
+  but its order is not applied; CAF is refused. Wanted download: Apple's ALACMagicCookieDescription.txt (from
+  the macosforge/alac repository, about 10 KB, the description only) and the CAF specification.
 
 ### AC-3, E-AC-3 and DTS
 
@@ -259,6 +313,9 @@ runs each; what reaches the speakers is read by WASAPI loopback capture (medians
 | AC-3 5.1 48 kHz, 448 kbit/s in Matroska | 157 ms (VLC 337) | 0.7 % (VLC 2.0) | 20.1 MB (VLC 20.0) | 23 ms (VLC 22) |
 | E-AC-3 5.1 48 kHz, 448 kbit/s in MP4 | 150 ms (VLC 335) | 0.7 % (VLC 1.4) | 20.2 MB (VLC 19.8) | 18 ms (VLC 64) |
 | DTS 5.1 48 kHz, 1536 kbit/s (.dts) | 196 ms (VLC 343) | 0.9 % (VLC 2.3) | 20.5 MB (VLC 21.3) | 28 ms (VLC 30) |
+| ALAC 16-bit 44.1 kHz stereo in M4A | 138 ms (VLC 408) | 0.8 % (VLC 0.9) | 20.7 MB (VLC 19.1) | 16 ms (VLC 82) |
+| ALAC 24-bit 96 kHz stereo in M4A | 136 ms (VLC 312) | 1.2 % (VLC 1.4) | 20.9 MB (VLC 21.2) | 18 ms (VLC 64) |
+| ALAC 16-bit 48 kHz 5.1 in M4A | 136 ms (VLC 314) | 0.7 % (VLC 1.1) | 21.0 MB (VLC 19.5) | 18 ms (VLC 58) |
 
 Memory is a tie within 1.4 MB (reelport's figure is the whole host process, Python and Qt included). The Opus rows
 were measured the same way later (M6 stage 5, same controls, all passing); a seek in Opus decodes from 80 ms
@@ -280,6 +337,12 @@ The AC-3, E-AC-3 and DTS rows (M6 stage 7, same method and controls, all 6 passi
 decoders; reelport uses a third to a half of VLC's CPU on each, memory is within 0.8 MB of VLC's, and the
 Matroska and DTS seeks are a tie (within 2 ms). The DTS file starts 40 to 45 ms later than the AC-3 files (not
 looked into yet).
+
+The ALAC rows (M6 stage 10, same method, 6 of 6 controls passing, on an idle PC: the busy-loop control read
+99.5 % of a core just before the run) are decoded by Windows Media Foundation's ALAC decoder. reelport wins the
+start (by 176 to 270 ms) and the seek (by 39 to 66 ms) on all three files; CPU is a win on the 5.1 file and a
+tie on the stereo ones (0.1 and 0.2 points lower); memory is a tie, 1.5 to 1.6 MB above VLC's on two files and
+0.3 MB below on the third.
 
 ## Speed and equalizer
 
@@ -829,7 +892,7 @@ interlaced video), in MP4 files that are not fragmented or in Matroska and WebM 
 (classic and OpenDML); H.264 and HEVC in MPEG transport streams and program streams. For decoding on the
 graphics card: H.264 and HEVC decoding through Direct3D 11 with the short slice format, AV1 profile 0 decoding,
 VP9 profile 0 and 10-bit profile 2 decoding (NVIDIA and Intel tested). The software decoder needs a 64-bit x86 processor for its vector code (it has scalar
-code for anything else). Without a sound device the clock falls back to the system timer. AAC and MP3 need
+code for anything else). Without a sound device the clock falls back to the system timer. AAC, MP3 and ALAC need
 Windows Media Foundation (part of Windows; the N editions need the Media Feature Pack); nothing else does.
 The Python package needs Python 3.10 or later (64-bit) and nothing else.
 
