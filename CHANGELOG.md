@@ -24,12 +24,14 @@
 - Opus in MP4 follows the Opus in ISOBMFF encapsulation: a `dOps` box of another version is refused with a message, a track without an edit list ends where its last sample says, and a seek starts as early as the `roll` sample group asks.
 - AAC (AAC-LC, 8 to 48 kHz, mono to 5.1; HE-AAC v1 and v2 are passed to the decoder but not tested) and MP3 (MPEG-1, 2 and 2.5 layer III, CBR and VBR) are played, decoded by the decoders that come with Windows (Media Foundation).
 - New files: MP3 (.mp3, with ID3v2, ID3v1 and APE tags, junk before the first frame, and Xing, Info, LAME and VBRI headers) and ADTS AAC (.aac); AAC in MP4/M4A and Matroska/WebM; MP3 in MP4 and Matroska.
+- The duration of an ADTS AAC file, or of an MP3 file without a Xing, Info or VBRI header, comes from counting its frames at open, so it is within one frame of what plays on every test file and a seek is never cut short by a wrong estimate.
 - AAC and MP3 play gapless: the encoder delay and padding are taken off as FFmpeg does, so the length played matches FFmpeg's on every test file, and seeks land on the exact sample (10 of 10 checked).
 - AAC and MP3 accuracy against FFmpeg's decoders over 67 test files: AAC-LC within 1.7e-7 of full scale (SNR 135.8 dB or better), MP3 within 3.1e-5 (SNR 74.3 dB or better, the 16-bit resolution of Windows' MP3 decoder).
+- AAC and MP3 files start playing 148 to 183 ms after launch from host A (VLC 3.0.24: 344 to 385 ms) with 0.9 % of one CPU core (VLC: 1.3 to 1.9 %); a seek is heard after 17 to 18 ms in M4A and MP3 (VLC: 37 to 241 ms) and 41 ms in ADTS, 23 ms of it the encoder's priming at the start of the file (VLC: 857 ms); memory is 1.2 to 2.1 MB above VLC's.
 - On Windows N editions without the Media Feature Pack, AAC and MP3 are refused with a message saying so, and the rest of the file still plays; nothing else needs Media Foundation.
 - AAC above 48 kHz, with more than 6 channels or with a channel configuration Windows' decoder cannot take is refused with a message instead of reaching the decoder (FFmpeg's 7.1 AAC crashed it).
 - Damaged sound files: 20000 damaged copies of 21 test files (7 of them AAC or MP3) decoded, seeked and played with no crash and no leak.
-- `tools/opus_vectors.py` runs the RFC 8251 test vectors; `sound.exe opusbit` decodes one and checks its range values.
+- `tools/opus_vectors.py` runs the RFC 8251 test vectors; `sound.exe opusbit` decodes one and checks its range values; `sound.exe seeks` seeks one after another as a player does and prints where each lands.
 - `tools/opus_compare.py`: RFC 6716's quality check for Opus decoders in Python; `sound.exe decode` writes Opus as 32-bit floats.
 - New library: reelport.dll with a plain C interface, usable from C, Rust and Python's ctypes.
 - Plays H.264 video in MP4: its own MP4 reader (sample tables, edit lists), H.264 parameter sets, slice headers, picture order count, reference marking and output order, and decoding on the graphics card through Direct3D 11 video.

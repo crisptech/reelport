@@ -11,6 +11,9 @@
 //!                                                      little-endian PCM, each final range checked
 //!                                                      (phase inversion as RFC 8251 section 10 allows: on
 //!                                                      for 2 channels, off for 1, unless --inv/--no-inv)
+//!   sound seeks INPUT S1 S2 ...                        seeks one after another as a player does: per target
+//!                                                      the first block that reaches it (its position against
+//!                                                      the target in samples) and the time taken
 //!   sound resample FROM TO [--linear]                  pass band ripple and stop band (alias) figures
 //!                                                      (--linear: the control, linear interpolation)
 //!
@@ -35,8 +38,9 @@ fn main() {
             Ok(format!("{{\"sound_file\":{s},\"probe_ms\":{:.3}}}", t0.elapsed().as_secs_f64() * 1000.0))
         }
         Some("opusbit") if args.len() >= 4 => opusbit(&args[2], &args[3], opt("--channels").unwrap_or(2.0) as usize, if args.iter().any(|a| a == "--inv") { Some(true) } else if args.iter().any(|a| a == "--no-inv") { Some(false) } else { None }),
+        Some("seeks") if args.len() >= 4 => seeks(&args[2], &args[3..]),
         Some("resample") if args.len() >= 4 => resample(args[2].parse().unwrap_or(44100), args[3].parse().unwrap_or(48000), args.iter().any(|a| a == "--linear")),
-        _ => Err("usage: sound decode INPUT OUT [--start S] [--seconds T] | sound bench INPUT | sound probe INPUT | sound opusbit INPUT.bit OUT --channels N [--inv|--no-inv] | sound resample FROM TO [--linear]".into()),
+        _ => Err("usage: sound decode INPUT OUT [--start S] [--seconds T] | sound bench INPUT | sound probe INPUT | sound opusbit INPUT.bit OUT --channels N [--inv|--no-inv] | sound seeks INPUT S1 S2 ... | sound resample FROM TO [--linear]".into()),
     };
     match r {
         Ok(line) => println!("{line}"),
@@ -45,6 +49,38 @@ fn main() {
             std::process::exit(1);
         }
     }
+}
+
+/// Seeks one after another, as a player does: per target the first block that reaches it (the player skips
+/// the ones before), its position against the target in samples, and how long the seek and that block took.
+fn seeks(path: &str, targets: &[String]) -> Result<String, String> {
+    let f = File::open(path).map_err(|e| format!("can't open {path}: {e}"))?;
+    let mut t = Track::open(Box::new(BufReader::with_capacity(1 << 16, f)))?;
+    let rate = t.info.rate as f64;
+    let mut out = Out::default();
+    let mut rows = Vec::new();
+    for s in targets {
+        let s: f64 = s.parse().map_err(|_| format!("not a time: {s}"))?;
+        let t0 = Instant::now();
+        t.seek(s)?;
+        let want = (s * rate).round() as i64;
+        let (mut first, mut skipped) = (None, 0u32);
+        while let Some(b) = t.next(&mut out)? {
+            out.clear();
+            if b.pos + (b.frames as i64) <= want {
+                skipped += 1;
+                continue;
+            }
+            first = Some(b);
+            break;
+        }
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        rows.push(match first {
+            Some(b) => format!("{{\"target\":{s},\"first_pos_minus_target\":{},\"frames\":{},\"skipped\":{skipped},\"ms\":{ms:.3}}}", b.pos - want, b.frames),
+            None => format!("{{\"target\":{s},\"first_pos_minus_target\":null,\"skipped\":{skipped},\"ms\":{ms:.3}}}"),
+        });
+    }
+    Ok(format!("[{}]", rows.join(",")))
 }
 
 fn decode(path: &str, out_path: Option<&str>, start: Option<f64>, seconds: Option<f64>) -> Result<String, String> {

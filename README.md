@@ -91,6 +91,13 @@ played.
   after the tag's encoder delay and ends at its padding, as FFmpeg does; MP3 without a tag is played whole.
   Where FFmpeg differs from what a file says (it misses the Info tag of an MP3 with junk before its first
   frame), the file's own fields decide.
+- **Duration**: from the frame count of the Xing, Info or VBRI header, the MP4 or Matroska headers, or, for
+  files that have none (every ADTS file, MP3 without such a header), from counting the frames at open (the
+  first 8 MB, about 7 minutes of AAC at 160 kbit/s; a longer file is estimated from the average frame size
+  there: 3604.5 s for a 3602.8 s file). Counting adds no measurable time to opening a 30 s file (5.4 to 6.0 ms
+  with the decoder, as before) and about 2 ms for 8 MB. The duration reported is within one frame of what
+  plays on all 63 files that play (the build before this counting was 0.3 to 1.3 s off on all 4 ADTS files,
+  the control).
 - **Refused with a message**: AAC above 48 kHz, more than 6 channels or channel configurations other than 1 to
   6 (Windows' decoder does not take them, and channel configuration 12 crashed it, so reelport checks every
   configuration before it reaches the decoder: all 65536 two-octet configurations were tried, 120 reach it),
@@ -142,7 +149,8 @@ played.
   more than 64 MB in an MP3 file without a frame index lands by the Xing table of contents, so it is close but
   not sample-exact; the VBRI header's delay field is not used (FFmpeg does not use it either); Windows' MP3
   decoder does not give out the first 528 samples of a stream, so an MP3 file without a LAME tag starts with
-  that much silence.
+  that much silence; an ADTS file, or an MP3 file without a Xing, Info or VBRI header, longer than 8 MB has an
+  estimated duration (0.05 % off in the one measured), and seeking near its end is clamped to that estimate.
 - **Wanted downloads** to test more: the ISO/IEC 14496-26 AAC conformance bitstreams (HE-AAC v1 and v2 among
   them), an HE-AAC encoder (FFmpeg built with libfdk_aac), and ISO/IEC 11172-3, 13818-3, 14496-3 and 14496-1.
 
@@ -158,6 +166,10 @@ runs each; what reaches the speakers is read by WASAPI loopback capture (medians
 | WAV 16-bit 44.1 kHz | 154 ms (VLC 337) | 0.8 % (VLC 1.6) | 20.2 MB (VLC 20.8) | 18 ms (VLC 20) |
 | Opus in Ogg 48 kHz, 128 kbit/s | 159 ms (VLC 331) | 0.9 % (VLC 1.5) | 20.3 MB (VLC 19.3) | 21 ms (VLC 611) |
 | Opus in WebM 48 kHz, 128 kbit/s | 163 ms (VLC 335) | 1.0 % (VLC 2.5) | 20.2 MB (VLC 19.2) | 28 ms (VLC 30) |
+| AAC-LC in M4A 44.1 kHz, 160 kbit/s | 148 ms (VLC 351) | 0.9 % (VLC 1.4) | 21.1 MB (VLC 19.0) | 18 ms (VLC 37) |
+| MP3 CBR 44.1 kHz, 192 kbit/s | 151 ms (VLC 371) | 0.9 % (VLC 1.9) | 20.4 MB (VLC 19.2) | 18 ms (VLC 57) |
+| MP3 VBR 44.1 kHz (LAME -q:a 2) | 162 ms (VLC 385) | 0.9 % (VLC 1.3) | 20.2 MB (VLC 19.0) | 17 ms (VLC 241) |
+| AAC-LC in ADTS 44.1 kHz, 160 kbit/s | 183 ms (VLC 344) | 0.9 % (VLC 1.4) | 21.0 MB (VLC 19.0) | 41 ms (VLC 857) |
 
 Memory is a tie within 1.4 MB (reelport's figure is the whole host process, Python and Qt included). The Opus rows
 were measured the same way later (M6 stage 5, same controls, all passing); a seek in Opus decodes from 80 ms
@@ -166,6 +178,14 @@ time on one core. VLC 3.0.24
 stops playing after a seek in these Ogg Vorbis files. A/V sync (a white frame and a click every second, the screen
 read at 168 times a second): sound 6 to 9 ms ahead of the picture with a spread of 3 to 6 ms (VLC: 12 to 14 ms
 behind, spread 3 to 15 ms).
+
+The AAC and MP3 rows (M6 stage 6, same method and controls, all 6 passing) are decoded by Windows Media
+Foundation's decoders; reelport's memory there is 1.2 to 2.1 MB above VLC's. The ADTS file starts with the
+encoder's 1024 samples of priming (23 ms), which ADTS has no field to take off (FFmpeg plays them too), so its
+tone is heard 23 ms later after the start and after every seek; beyond that its seek time is the
+same as the M4A file's and its start 12 ms longer. A first run of this scorecard found ADTS seeks taking 634 ms: the duration had been
+estimated from the first frame's size (8.4 s for a 30 s file) and the player held seeks to it; frames are now
+counted at open (see Duration above).
 
 ## Matroska and WebM
 
@@ -467,7 +487,8 @@ are under `work\conformance\h264\`. `av1headers.exe INPUT [--frames N]` prints t
 Matroska or WebM file as reelport reads them, one line each; `tools\av1trace.py FILE...` compares them with
 FFmpeg's reading (`--shift 1` is the control that must fail). `vp9headers.exe INPUT [--frames N]` and
 `tools\vp9trace.py FILE...` do the same for VP9's uncompressed headers. `sound.exe decode INPUT OUT` writes a sound
-track as reelport decodes it (raw, interleaved), and `tools\opus_compare.py [-s] REF.sw OUT.sw` is RFC 6716's
+track as reelport decodes it (raw, interleaved), `sound.exe seeks INPUT S1 S2 ...` seeks one after another as a
+player does and prints where each lands, and `tools\opus_compare.py [-s] REF.sw OUT.sw` is RFC 6716's
 quality check for Opus decoders, written in Python (NumPy). `sound.exe opusbit INPUT.bit OUT --channels N
 [--inv|--no-inv]` decodes an RFC 8251 test vector and checks its final range values, and
 `tools\opus_vectors.py [VECTOR_DIR]` runs all 12 vectors with their controls (default directory

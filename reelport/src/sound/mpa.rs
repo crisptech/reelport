@@ -18,13 +18,18 @@
 //!
 //! Seeking is exact: the frame offsets are indexed as the file is read (or scanned on a forward seek, up to
 //! `SCAN_LIMIT` octets past the indexed part; further jumps use the Xing/VBRI table or the average frame size,
-//! and positions then count from where they land).
+//! and positions then count from where they land). A file with no frame count (every ADTS file, MP3 without a
+//! Xing, Info or VBRI header) is indexed at open, up to `OPEN_SCAN` octets, which gives its duration (the
+//! frames' sizes differ, so the first frame's size says little); a longer one is estimated from the average
+//! frame size of that part.
 
 use super::{Result, Source};
 use std::io::SeekFrom;
 
 /// A forward seek scans at most this far past the indexed frames (beyond it: the table of contents).
 pub const SCAN_LIMIT: u64 = 64 << 20;
+/// A file with no frame count is indexed this far at open (about 7 minutes of AAC at 160 kbit/s).
+pub const OPEN_SCAN: u64 = 8 << 20;
 /// The MP3 decoder's delay (the hybrid filter bank), in samples: what FFmpeg takes off besides the LAME delay.
 pub const MP3_DECODER_DELAY: u64 = 529;
 
@@ -272,6 +277,8 @@ pub struct Frames {
     /// Samples taken off the start and the end (MP3 with a LAME delay; else 0 and None).
     pub skip_start: u64,
     pub total: Option<u64>,
+    /// Frames counted to the end at open (files with no frame count that fit in `OPEN_SCAN`).
+    pub counted: Option<u64>,
     /// Offsets of the frames found so far: index[i] is frame i.
     pub index: Vec<u64>,
     /// The frame number of index[0] (0 unless a long jump left the index behind).
@@ -368,7 +375,7 @@ impl Frames {
                 end -= total;
             }
         }
-        let mut f = Frames { kind, start: at, end, rate: 0, channels: 0, spf: 0, config: Vec::new(), tag: None, skip_start: 0, total: None, index: Vec::new(), base: 0, next: 0, first: Header::Mp3(mp3_header(&[0xFF, 0xFB, 0x90, 0]).unwrap()), buf: Vec::new() };
+        let mut f = Frames { kind, start: at, end, rate: 0, channels: 0, spf: 0, config: Vec::new(), tag: None, skip_start: 0, total: None, counted: None, index: Vec::new(), base: 0, next: 0, first: Header::Mp3(mp3_header(&[0xFF, 0xFB, 0x90, 0]).unwrap()), buf: Vec::new() };
         let Some((first_at, first)) = f.sync(file, at, SYNC_WINDOW)? else {
             return Err(match kind {
                 Kind::Mp3 => "not an MP3 file reelport reads (no MPEG audio layer 3 frames found)".into(),
@@ -415,7 +422,46 @@ impl Frames {
             }
         }
         f.index.push(f.start);
+        if f.total.is_none() && f.extend_index(file, u64::MAX, OPEN_SCAN)? {
+            f.counted = Some(f.index.len() as u64);
+        }
         Ok(f)
+    }
+
+    /// Extends the index frame by frame (the headers read 64 KiB at a time) until it holds frame `want`, the
+    /// frames end, or `limit` octets past its last entry have been scanned. True when it reached the end.
+    fn extend_index(&mut self, file: &mut dyn Source, want: u64, limit: u64) -> Result<bool> {
+        let mut at = *self.index.last().unwrap();
+        let stop = at.saturating_add(limit);
+        let mut buf = vec![0u8; 1 << 16];
+        let (mut buf_at, mut n) = (0u64, 0usize);
+        while self.base + (self.index.len() as u64) - 1 < want && at < stop {
+            if at >= self.end {
+                return Ok(true);
+            }
+            if at < buf_at || at + 9 > buf_at + n as u64 {
+                n = read_at(file, at, &mut buf)?;
+                buf_at = at;
+            }
+            let o = (at - buf_at) as usize;
+            let next = match header(self.kind, &buf[o..n.min(o + 9)]).filter(|h| same(h, &self.first)) {
+                Some(hd) => at + size(&hd) as u64,
+                None => match self.sync(file, at + 1, SYNC_WINDOW)? {
+                    Some((p, _)) => {
+                        *self.index.last_mut().unwrap() = p;
+                        at = p;
+                        continue;
+                    }
+                    None => return Ok(true),
+                },
+            };
+            if next >= self.end {
+                return Ok(true);
+            }
+            self.index.push(next);
+            at = next;
+        }
+        Ok(false)
     }
 
     /// The first frame at or after `at` (within `window` octets) that the frame after it agrees with (or that
@@ -525,27 +571,7 @@ impl Frames {
         let from = *self.index.last().unwrap();
         let est = self.estimate(want);
         if est.saturating_sub(from) <= SCAN_LIMIT {
-            let mut at = from;
-            let mut h = [0u8; 9];
-            while self.base + (self.index.len() as u64) - 1 < want && at < self.end {
-                let k = read_at(file, at, &mut h)?;
-                let next = match header(self.kind, &h[..k]).filter(|h| same(h, &self.first)) {
-                    Some(hd) => at + size(&hd) as u64,
-                    None => match self.sync(file, at + 1, SYNC_WINDOW)? {
-                        Some((p, _)) => {
-                            *self.index.last_mut().unwrap() = p;
-                            at = p;
-                            continue;
-                        }
-                        None => break,
-                    },
-                };
-                if next >= self.end {
-                    break;
-                }
-                self.index.push(next);
-                at = next;
-            }
+            self.extend_index(file, want, u64::MAX)?;
             self.next = self.index.len().min((want - self.base + 1) as usize) - 1;
             return Ok(());
         }
@@ -586,14 +612,16 @@ impl Frames {
         self.index[0] + ((n - self.base) as f64 * avg) as u64
     }
 
-    /// Seconds of sound (0 when unknown without reading every frame).
+    /// Seconds of sound: from the frame count (the tag's, or counted at open), else estimated from the average
+    /// size of the frames indexed at open.
     pub fn duration(&self) -> f64 {
-        let samples = match self.total {
-            Some(t) => t,
-            None => {
-                // constant bit rate: the frames that fit
-                let fs = size(&self.first) as u64;
-                (self.end - self.start) / fs.max(1) * self.spf as u64
+        let samples = match (self.total, self.counted) {
+            (Some(t), _) => t,
+            (None, Some(n)) => (n * self.spf as u64).saturating_sub(self.skip_start),
+            (None, None) => {
+                let (first, last, k) = (self.index[0], *self.index.last().unwrap(), self.index.len() as u64 - 1);
+                let avg = if k > 0 { (last - first) as f64 / k as f64 } else { size(&self.first) as f64 };
+                ((self.end - self.start) as f64 / avg.max(1.0)) as u64 * self.spf as u64
             }
         };
         samples as f64 / self.rate.max(1) as f64
@@ -631,6 +659,38 @@ pub mod tests {
         assert_eq!(h.config(), vec![0x12, 0x10]);
         assert!(adts_header(&[0xFF, 0xF1, 0x7C, 0x80, 0x2F, 0x3F, 0xFC]).is_none(), "rate index 15");
         assert!(adts_header(&[0xFF, 0xF1, 0x50, 0x80, 0x00, 0x1F, 0xFC]).is_none(), "a frame shorter than its header");
+    }
+
+    /// An ADTS file (AAC-LC 44.1 kHz stereo, no CRC) of frames of the given sizes; frame i's first payload
+    /// octet is i.
+    pub fn adts_file(sizes: &[usize]) -> Vec<u8> {
+        let mut f = Vec::new();
+        for (i, &n) in sizes.iter().enumerate() {
+            let mut fr = vec![0u8; n];
+            fr[..7].copy_from_slice(&[0xFF, 0xF1, 0x50, 0x80 | (n >> 11) as u8, (n >> 3) as u8, ((n & 7) << 5) as u8 | 0x1F, 0xFC]);
+            fr[7] = i as u8;
+            f.extend(fr);
+        }
+        f
+    }
+
+    #[test]
+    fn adts_duration_counts_the_frames_not_the_first_frames_size() {
+        // 20 large frames, then 300 small ones: the first frame's size would give 20 + 300 * 40 / 600 = 40
+        let sizes: Vec<usize> = (0..320).map(|i| if i < 20 { 600 } else { 40 }).collect();
+        let d = adts_file(&sizes);
+        let mut c = Cursor::new(d);
+        let mut f = Frames::open(&mut c, Kind::Adts).unwrap();
+        assert_eq!(f.counted, Some(320));
+        assert!((f.duration() - 320.0 * 1024.0 / 44100.0).abs() < 1e-9, "duration {}", f.duration());
+        // every frame plays, and a seek after the large frames lands exactly
+        f.seek(&mut c, 250 * 1024 + 3, 0).unwrap();
+        let mut buf = Vec::new();
+        assert_eq!((f.read(&mut c, &mut buf).unwrap(), buf[0]), (Some(250 * 1024), 250));
+        // past OPEN_SCAN the rest is estimated from the average of the indexed part (here: all of it again)
+        let mut g = Frames::open(&mut Cursor::new(adts_file(&sizes)), Kind::Adts).unwrap();
+        g.counted = None;
+        assert!((g.duration() - 320.0 * 1024.0 / 44100.0).abs() < 0.05, "estimate {}", g.duration());
     }
 
     /// An MP3 file of CBR frames (silence-sized, contents zero) with a Xing/Info tag frame first.
