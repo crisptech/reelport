@@ -326,6 +326,9 @@ pub struct Stream {
     pub frame: f64,
     /// The size of the picture in each surface, when it is not the decoder's visible size (VP9).
     sizes: Vec<(u32, u32)>,
+    /// Files with decoding times only (AVI): the last IDR picture's decoding time and picture order count, which
+    /// the later pictures' presentation times count from (two counts a frame).
+    anchor: Option<(i64, i32)>,
 }
 
 impl Stream {
@@ -345,6 +348,7 @@ impl Stream {
             skipped: 0,
             frame,
             sizes: Vec::new(),
+            anchor: None,
         }
     }
 
@@ -368,6 +372,7 @@ impl Stream {
         }
         self.eos = false;
         self.last_out = f64::NEG_INFINITY;
+        self.anchor = None;
         // the first frame read at open is the first keyframe: keep it when starting from there
         if !self.started {
             if let Some((_, pts)) = &self.src.first {
@@ -435,6 +440,7 @@ impl Stream {
     }
 
     fn decode_sample(&mut self, data: &[u8], tag: i64) -> Result<Option<Pic>, String> {
+        let mut tag = tag;
         let pts = seconds(tag);
         let surface;
         match &mut self.src.book {
@@ -453,6 +459,16 @@ impl Stream {
                 let cur = dpb.begin(&pic.sps, pic.nal, &pic.header, &mut done)?;
                 let (out, rel) = (done.output.iter().map(|f| (f.id, f.tag)).collect(), done.released);
                 self.take(out, rel);
+                if self.src.video.derive_pts {
+                    // the decoding time of the IDR picture is its presentation time; the others are placed by their
+                    // picture order count from it
+                    let poc = cur.top_poc.min(cur.bottom_poc);
+                    if cur.idr || self.anchor.is_none() {
+                        self.anchor = Some((tag, poc));
+                    }
+                    let (t0, p0) = self.anchor.unwrap_or((tag, poc));
+                    tag = t0 + ((poc - p0) as f64 * 0.5 * self.frame * 1e9).round() as i64;
+                }
                 let id = self.dec.acquire().ok_or("no free decode surface")?;
                 if let Err(e) = self.dec.decode(&pic, &cur, id) {
                     self.dec.release(id);
@@ -501,7 +517,7 @@ impl Stream {
             Book::Av1 { .. } => return self.decode_av1(data, tag),
             Book::Vp9 { .. } => return self.decode_vp9(data, tag),
         }
-        Ok(Some(Pic { surface, pts, size: self.size_of(surface) }))
+        Ok(Some(Pic { surface, pts: seconds(tag), size: self.size_of(surface) }))
     }
 
     /// One AV1 temporal unit: its frames decoded in order, each refreshing the slots it names; the frame it shows

@@ -17,6 +17,7 @@
 //! frame is up and again on every later moment.
 
 pub mod av1;
+pub mod avi;
 pub mod clock;
 pub mod demux;
 pub mod dxva;

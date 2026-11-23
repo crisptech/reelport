@@ -137,6 +137,13 @@ pub fn is_sound_file(path: &std::path::Path) -> bool {
     if f.read_exact(&mut head).is_err() {
         return false;
     }
+    if &head[..4] == b"RIFF" {
+        // AVI: a sound file when it has no video stream with data
+        let mut h = [0u8; 4];
+        if f.read_exact(&mut h).is_ok() && &h == b"AVI " {
+            return crate::avi::read(&mut f).is_ok_and(|a| a.video().all(|s| s.chunks.is_empty()) && a.audio().any(|s| !s.chunks.is_empty()));
+        }
+    }
     if matches!(&head[..4], b"RIFF" | b"RF64" | b"BW64" | b"fLaC" | b"OggS") || head[..3] == *b"ID3" || mpa::Frames::sniff(&head).is_some() || raw::Raw::sniff(&head).is_some() {
         return true;
     }
@@ -306,6 +313,73 @@ fn dts_dec(first: &[u8]) -> Result<(Dec, Info)> {
     Ok((Dec::Dts(Box::new(d)), info))
 }
 
+/// What an AVI sound stream holds, as far as opening it needs.
+enum AviSound {
+    Pcm(wav::Pcm, u32, u32, u32),
+    Mp3,
+    Ac3,
+    Dts,
+    /// AAC in ADTS frames (they may cross chunks).
+    Adts,
+    /// Raw AAC, one access unit a chunk: the AudioSpecificConfig (the format's extra data, else made from the rate
+    /// and channels for AAC LC) and the rate.
+    Aac { asc: Vec<u8>, rate: u32 },
+}
+
+/// The kind of an AVI sound stream from its WAVEFORMATEX (or WAVEFORMATEXTENSIBLE) tag, checked against its first
+/// chunk; why not when reelport does not decode it.
+fn avi_sound(file: &mut Box<dyn Source>, s: &crate::avi::Stream) -> Result<AviSound> {
+    let f = &s.format;
+    let which = |what: &str| format!("stream {}{}: {what}", s.number, if s.name.is_empty() { String::new() } else { format!(" ({})", s.name) });
+    if f.len() < 16 {
+        return Err(which("the sound format is short"));
+    }
+    let Some(first) = s.chunks.iter().find(|c| c.size > 0).copied() else { return Err(which("no sound data")) };
+    let mut head = vec![0u8; (first.size as usize).min(4096)];
+    io(file.seek(SeekFrom::Start(first.offset)))?;
+    io(file.read_exact(&mut head))?;
+    let channels = u16::from_le_bytes([f[2], f[3]]) as u32;
+    let rate = u32::from_le_bytes(f[4..8].try_into().unwrap());
+    if channels == 0 || channels > 32 || rate == 0 || rate > 768_000 {
+        return Err(which(&format!("damaged sound format ({channels} channels at {rate} Hz)")));
+    }
+    let tag = s.format_tag();
+    let sub = if tag == 0xFFFE && f.len() >= 26 { u16::from_le_bytes([f[24], f[25]]) } else { tag };
+    Ok(match sub {
+        1 | 3 => {
+            let (pcm, rate, channels, mask) = wav::parse_fmt(f).map_err(|e| which(&e.replace("WAV", "PCM")))?;
+            AviSound::Pcm(pcm, rate, channels, mask)
+        }
+        // MPEG audio: layer 3 frames decode (a stream tagged MPEG-1 audio whose frames are layer 3 too)
+        0x55 | 0x50 => {
+            if sub == 0x55 || mpa::mp3_header(&head).is_some() {
+                AviSound::Mp3
+            } else {
+                return Err(which("MPEG audio layer I or II (layer III is decoded)"));
+            }
+        }
+        0x2000 => AviSound::Ac3,
+        0x2001 => AviSound::Dts,
+        0xFF | 0x706D | 0x4143 | 0xA106 | 0x1600 | 0x1601 | 0x1602 | 0x1610 => {
+            if mpa::adts_header(&head).is_some() {
+                AviSound::Adts
+            } else {
+                let extra = s.audio_extra();
+                // HEAACWAVEINFO (0x1610) puts 12 octets before the config
+                let extra = if sub == 0x1610 && extra.len() > 12 { &extra[12..] } else { extra };
+                let asc = if extra.len() >= 2 {
+                    extra.to_vec()
+                } else {
+                    let ri = mpa::AAC_RATES.iter().position(|&r| r == rate).ok_or_else(|| which(&format!("AAC at {rate} Hz without a configuration")))? as u16;
+                    ((2u16 << 11) | (ri << 7) | ((channels.min(7) as u16) << 3)).to_be_bytes().to_vec()
+                };
+                AviSound::Aac { asc, rate }
+            }
+        }
+        t => return Err(which(&format!("sound format 0x{t:04x} is not one reelport decodes"))),
+    })
+}
+
 /// AC-3 or DTS in a WAV file's PCM (the S/PDIF form of IEC 61937, or DTS frames in place of PCM): refused.
 fn spdif_in_wav(file: &mut Box<dyn Source>, w: &wav::Wav) -> bool {
     let mut d = vec![0u8; (w.len.min(1 << 14)) as usize];
@@ -348,6 +422,7 @@ impl Track {
             return Self::open_frames(file, kind);
         }
         match head.get(0..4) {
+            Some(b"RIFF") if head.get(8..12) == Some(b"AVI ") => Self::open_avi(file, choice),
             Some(b"RIFF") | Some(b"RF64") | Some(b"BW64") => Self::open_wav(file),
             Some(b"fLaC") => Self::open_flac(file, 4),
             Some(b"OggS") => Self::open_ogg(file),
@@ -799,6 +874,67 @@ impl Track {
             tr.limit = Some((end as i128 * tr.info.rate as i128 / scale) as i64);
         }
         Ok(tr)
+    }
+
+    /// The first decodable sound stream of an AVI file (`choice`: its stream number), streams marked disabled
+    /// last.
+    fn open_avi(mut file: Box<dyn Source>, choice: Option<u64>) -> Result<Track> {
+        let a = crate::avi::read(&mut file)?;
+        let mut picks: Vec<&crate::avi::Stream> = a.audio().filter(|s| choice.is_none_or(|c| c == s.number as u64)).collect();
+        picks.sort_by_key(|s| s.disabled());
+        let mut names = Vec::new();
+        for s in picks {
+            match avi_sound(&mut file, s) {
+                Ok(kind) => {
+                    let s = s.clone();
+                    return Self::open_avi_stream(file, &s, kind);
+                }
+                Err(why) => names.push(why),
+            }
+        }
+        Err(if names.is_empty() { "no sound track".into() } else { format!("no sound track in a codec reelport decodes ({})", names.join("; ")) })
+    }
+
+    fn open_avi_stream(file: Box<dyn Source>, s: &crate::avi::Stream, kind: AviSound) -> Result<Track> {
+        let header = s.header_seconds();
+        let mut t = match kind {
+            AviSound::Pcm(pcm, rate, channels, mask) => {
+                let chunks = crate::avi::Chunks::new(file, &s.chunks);
+                let fb = pcm.bytes() as u64 * channels as u64;
+                let len = chunks.len() - chunks.len() % fb.max(1);
+                let w = wav::Wav { pcm, rate, channels, mask, data: 0, len, rf64: false };
+                let mask = if mask != 0 { mask } else if channels <= 8 { flac::default_mask(channels) } else { 0 };
+                let duration = len as f64 / fb.max(1) as f64 / rate as f64;
+                let info = Info { codec: if pcm.float { "PCM float" } else { "PCM" }, rate, channels, mask, bits: pcm.bits, float: pcm.float, duration, ..Default::default() };
+                Track::new(Some(Box::new(chunks)), Reader::Wav { w, at: 0 }, Dec::Pcm(pcm), info)
+            }
+            AviSound::Mp3 => Self::open_frames(Box::new(crate::avi::Chunks::new(file, &s.chunks)), mpa::Kind::Mp3)?,
+            AviSound::Adts => Self::open_frames(Box::new(crate::avi::Chunks::new(file, &s.chunks)), mpa::Kind::Adts)?,
+            AviSound::Ac3 => Self::open_raw(Box::new(crate::avi::Chunks::new(file, &s.chunks)), raw::Kind::Ac3)?,
+            AviSound::Dts => Self::open_raw(Box::new(crate::avi::Chunks::new(file, &s.chunks)), raw::Kind::Dts)?,
+            AviSound::Aac { asc, rate } => {
+                // raw AAC: one access unit a chunk, 1024 samples each
+                let mut tr = mp4::Track { handler: *b"soun", timescale: rate, sample_rate: rate, ..Default::default() };
+                for (k, c) in s.chunks.iter().filter(|c| c.size > 0).enumerate() {
+                    let at = k as i64 * 1024;
+                    tr.samples.push(mp4::Sample { offset: c.offset, size: c.size, dts: at, pts: at, key: true });
+                }
+                tr.media_end = tr.samples.len() as i64 * 1024;
+                let end = tr.media_end;
+                let mut t = Track::new(Some(file), Reader::Mp4 { track: Box::new(tr), next: 0 }, aac_dec(&asc)?, mf_info("AAC"));
+                t.mf_back = AAC_BACK;
+                t.mf_start(1024)?;
+                t.limit = Some((end as i128 * t.info.rate as i128 / rate.max(1) as i128) as i64);
+                t.info.duration = end as f64 / rate.max(1) as f64;
+                t
+            }
+        };
+        t.info.container = "AVI";
+        // compressed sound: the stream header's length when it gives one (the readers estimate past 8 MB)
+        if header > 0.0 && t.info.codec != "PCM" && t.info.codec != "PCM float" && t.info.codec != "AAC" {
+            t.info.duration = header;
+        }
+        Ok(t)
     }
 
     /// Test-only: a control for the accuracy checks that must make a comparison fail (Opus: 1 a SILK step

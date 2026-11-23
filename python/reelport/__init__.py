@@ -488,6 +488,8 @@ class Player:
 
     # ---- tracks, chapters, info ----
     def media_info(self) -> dict[str, Any]:
+        """Container, duration, title, tags, chapters, tracks and a note on how the file was read (an AVI whose
+        index was rebuilt says so)."""
         t = _text(lambda b, n: lib().rp_media_json(self.handle, b, n))
         if not t:
             raise ReelportError(Code.IO, _last_error())

@@ -83,7 +83,7 @@ fn u32le(d: &[u8], p: usize) -> u32 {
 /// KSDATAFORMAT_SUBTYPE_PCM and _IEEE_FLOAT end in these 14 octets after the format code.
 const SUBTYPE_TAIL: [u8; 14] = [0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71];
 
-fn parse_fmt(f: &[u8]) -> Result<(Pcm, u32, u32, u32)> {
+pub(crate) fn parse_fmt(f: &[u8]) -> Result<(Pcm, u32, u32, u32)> {
     if f.len() < 16 {
         return Err("damaged WAV file: the fmt chunk is short".into());
     }

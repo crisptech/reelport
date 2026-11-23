@@ -164,7 +164,8 @@ size_t  rp_device(void* h, char* buf, size_t cap); /* the output asked for ("" f
 /* ---- tracks, chapters, media info ---- */
 #define RP_TRACK_VIDEO 1
 #define RP_TRACK_SOUND 2
-size_t  rp_media_json(void* h, char* buf, size_t cap);  /* container, duration, title, tags, chapters, tracks */
+size_t  rp_media_json(void* h, char* buf, size_t cap);  /* container, duration, title, tags, chapters, tracks,
+                                                             note (how the file was read: an AVI index rebuilt...) */
 size_t  rp_tracks_json(void* h, char* buf, size_t cap); /* [{"kind","id","codec","language","name","default",
                                                             "playable","why","rate","channels","width","height",
                                                             "fps","selected"}] */

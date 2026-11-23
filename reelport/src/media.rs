@@ -3,7 +3,7 @@
 //! are opened to find out, so the rate and channels are the decoder's). The session API's track, chapter and
 //! media-info calls read this. Portable: no Windows types.
 
-use crate::{demux, mkv, mp4, sound};
+use crate::{avi, demux, mkv, mp4, sound};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
@@ -88,6 +88,9 @@ pub struct Media {
     pub tags: Vec<(String, String)>,
     pub chapters: Vec<Chapter>,
     pub tracks: Vec<TrackInfo>,
+    /// Anything about how the file was read that a user should know (an AVI without a usable index, rebuilt by
+    /// scanning); empty otherwise.
+    pub note: String,
 }
 
 fn io<T>(r: std::io::Result<T>) -> Result<T> {
@@ -127,6 +130,14 @@ pub fn probe(path: &Path) -> Result<Media> {
     if n == 8 && &head[4..8] == b"ftyp" {
         return probe_mp4(path, &mut f);
     }
+    if n == 8 && &head[0..4] == b"RIFF" {
+        let mut form = [0u8; 4];
+        io(f.seek(SeekFrom::Start(8)))?;
+        if f.read_exact(&mut form).is_ok() && &form == b"AVI " {
+            return probe_avi(path, &mut f);
+        }
+        io(f.seek(SeekFrom::Start(0)))?;
+    }
     if !sound::is_sound_file(path) {
         // an MP4 file without an ftyp box
         if let Ok(m) = probe_mp4(path, &mut f) {
@@ -138,7 +149,60 @@ pub fn probe(path: &Path) -> Result<Media> {
     (t.codec, t.rate, t.channels, t.playable, t.default) = (s.info.codec.to_string(), s.info.rate, s.info.channels, true, true);
     let tags = s.info.tags.clone();
     let title = tags.iter().find(|(k, _)| k == "TITLE").map(|(_, v)| v.clone()).unwrap_or_default();
-    Ok(Media { container: s.info.container.to_string(), duration: s.info.duration, title, tags, chapters: Vec::new(), tracks: vec![t] })
+    Ok(Media { container: s.info.container.to_string(), duration: s.info.duration, title, tags, chapters: Vec::new(), tracks: vec![t], note: String::new() })
+}
+
+fn probe_avi<R: Read + Seek>(path: &Path, r: &mut R) -> Result<Media> {
+    let a = avi::read(r)?;
+    let mut out = Media { container: if a.opendml { "AVI (OpenDML)" } else { "AVI" }.into(), note: a.note.clone(), ..Default::default() };
+    let (mut video_seen, mut sound_seen) = (false, false);
+    for s in &a.streams {
+        let kind = match s.kind {
+            avi::Kind::Video => Kind::Video,
+            avi::Kind::Audio => Kind::Sound,
+            avi::Kind::Other => continue,
+        };
+        let mut t = TrackInfo::new(kind, s.number as u64);
+        t.name = s.name.clone();
+        if kind == Kind::Video {
+            let code = s.compression();
+            (t.width, t.height) = s.picture_size();
+            let frame = s.unit().filter(|u| (1e-4..=10.0).contains(u)).unwrap_or(0.0);
+            t.fps = if frame > 0.0 { 1.0 / frame } else { 0.0 };
+            out.duration = out.duration.max((s.start as f64 + s.chunks.len() as f64) * frame);
+            if avi::is_h264(&code) {
+                t.codec = demux::Codec::H264.name().into();
+                t.playable = !s.chunks.is_empty();
+                if !t.playable {
+                    t.why = "the stream has no frames".into();
+                }
+            } else if let Some(name) = avi::mpeg4_part2(&code) {
+                t.codec = format!("{name} (MPEG-4 Part 2)");
+                t.why = "recognised but not decoded yet: its software decoder comes with milestone M12".into();
+            } else {
+                t.codec = avi::fourcc(&code);
+                t.why = format!("reelport does not decode {}", t.codec);
+            }
+            t.default = !video_seen && !s.disabled();
+            video_seen |= t.default;
+        } else {
+            let f = &s.format;
+            if f.len() >= 8 {
+                t.channels = u16::from_le_bytes([f[2], f[3]]) as u32;
+                t.rate = u32::from_le_bytes(f[4..8].try_into().unwrap());
+            }
+            t.codec = format!("format 0x{:04x}", s.format_tag());
+            sound_track(path, Some(s.number as u64), &mut t);
+            if s.disabled() {
+                t.why = if t.why.is_empty() { "the track is marked disabled".into() } else { t.why };
+            }
+            t.default = !sound_seen && !s.disabled() && t.playable;
+            sound_seen |= t.default;
+            out.duration = out.duration.max(s.header_seconds());
+        }
+        out.tracks.push(t);
+    }
+    Ok(out)
 }
 
 fn probe_mkv<R: Read + Seek>(path: &Path, r: &mut R) -> Result<Media> {
@@ -150,6 +214,7 @@ fn probe_mkv<R: Read + Seek>(path: &Path, r: &mut R) -> Result<Media> {
         tags: m.tags.clone(),
         chapters: m.chapters.clone(),
         tracks: Vec::new(),
+        note: String::new(),
     };
     if out.title.is_empty() {
         out.title = m.tags.iter().find(|(k, _)| k == "TITLE").map(|(_, v)| v.clone()).unwrap_or_default();
@@ -272,13 +337,14 @@ impl Media {
         let chapters: Vec<String> = self.chapters.iter().map(|c| format!("{{\"start\":{},\"end\":{},\"title\":{}}}", json_num(c.start), json_num(c.end), json_str(&c.title))).collect();
         let tracks: Vec<String> = self.tracks.iter().map(|t| t.to_json(false)).collect();
         format!(
-            "{{\"container\":{},\"duration\":{},\"title\":{},\"tags\":[{}],\"chapters\":[{}],\"tracks\":[{}]}}",
+            "{{\"container\":{},\"duration\":{},\"title\":{},\"tags\":[{}],\"chapters\":[{}],\"tracks\":[{}],\"note\":{}}}",
             json_str(&self.container),
             json_num(self.duration),
             json_str(&self.title),
             tags.join(","),
             chapters.join(","),
-            tracks.join(",")
+            tracks.join(","),
+            json_str(&self.note)
         )
     }
 }

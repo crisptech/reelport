@@ -1,11 +1,14 @@
-//! One video track of an MP4 or a Matroska/WebM file, read in decoding order: the codec and its decoder
+//! One video track of an MP4, Matroska/WebM or AVI file, read in decoding order: the codec and its decoder
 //! configuration, then each frame's data with its presentation time (nanoseconds) and keyframe flag, and
 //! seeking to the keyframe at or before a time. Portable: no Windows types.
 
-use crate::{mkv, mp4};
+use crate::{avi, mkv, mp4};
 use std::io::{Read, Seek, SeekFrom};
 
 pub type Result<T> = std::result::Result<T, String>;
+
+/// An AVI video chunk larger than this is taken for damage and skipped.
+const MAX_FRAME: usize = 64 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Codec {
@@ -42,6 +45,8 @@ pub struct Video {
     pub matrix: Option<u8>,
     pub full_range: Option<bool>,
     pub container: &'static str,
+    /// The file gives decoding times only (AVI): presentation times come from the pictures' order (H.264 POC).
+    pub derive_pts: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +59,9 @@ pub struct Packet {
 pub enum Demuxer {
     Mp4 { track: Box<mp4::Track>, next: usize },
     Mkv { m: Box<mkv::Matroska>, walker: Box<mkv::Walker> },
+    /// `stream`: index into `avi.streams`; `next`: the next chunk; `lengths`: the chunks are already length-prefixed
+    /// (avc1 with an avcC), else Annex B (start codes, turned into 4-octet lengths); `frame_ns`: one frame.
+    Avi { avi: Box<avi::Avi>, stream: usize, next: usize, lengths: bool, frame_ns: f64 },
 }
 
 /// Matroska codec IDs of the video codecs played, as the files carry them.
@@ -94,6 +102,9 @@ impl Demuxer {
         if n == 4 && u32::from_be_bytes(magic) == mkv::id::EBML {
             return Self::open_mkv(r, choice);
         }
+        if n == 4 && &magic == b"RIFF" {
+            return Self::open_avi(r, choice);
+        }
         let movie = mp4::read(r)?;
         let pick = match choice {
             Some(c) => movie.tracks.iter().find(|t| &t.handler == b"vide" && t.config.is_some() && !t.samples.is_empty() && t.id as u64 == c),
@@ -115,6 +126,7 @@ impl Demuxer {
             matrix: None,
             full_range: None,
             container: "MP4",
+            derive_pts: false,
         };
         Ok((Demuxer::Mp4 { track: Box::new(track), next: 0 }, video))
     }
@@ -169,9 +181,82 @@ impl Demuxer {
                 _ => None,
             },
             container: if m.doc_type == "webm" { "WebM" } else { "Matroska" },
+            derive_pts: false,
         };
         walker.keys.clear();
         Ok((Demuxer::Mkv { m: Box::new(m), walker: Box::new(walker) }, video))
+    }
+
+    fn open_avi<R: Read + Seek>(r: &mut R, choice: Option<u64>) -> Result<(Demuxer, Video)> {
+        let a = avi::read(r)?;
+        let pick = match choice {
+            Some(c) => a.video().position(|s| s.number as u64 == c),
+            None => a.video().position(|s| !s.disabled()).or_else(|| a.video().position(|_| true)),
+        };
+        let Some(vi) = pick else { return Err("no video track".into()) };
+        let s = a.video().nth(vi).unwrap();
+        let stream = a.streams.iter().position(|x| x.number == s.number).unwrap();
+        let code = s.compression();
+        if !avi::is_h264(&code) {
+            if let Some(name) = avi::mpeg4_part2(&code) {
+                return Err(format!(
+                    "{name} video (MPEG-4 Part 2, {}) is recognised but not decoded yet: its software decoder comes with milestone M12",
+                    avi::fourcc(&code)
+                ));
+            }
+            return Err(format!("no video track in a codec reelport plays ({} found)", avi::fourcc(&code)));
+        }
+        // seconds per frame: the stream's time scale, else the main header's, else 25 a second
+        let frame = s
+            .unit()
+            .filter(|u| (1e-4..=10.0).contains(u))
+            .or_else(|| Some(a.main.usec_per_frame as f64 / 1e6).filter(|u| (1e-4..=10.0).contains(u)))
+            .unwrap_or(0.04);
+        let extra = s.video_extra();
+        let (config, lengths) = match mp4::parse_avcc(extra) {
+            Ok(_) if extra.first() == Some(&1) => (extra.to_vec(), true),
+            _ => {
+                // Annex B: the parameter sets from the extra data, else from the first chunks
+                let (mut sps, mut pps): (Vec<Vec<u8>>, Vec<Vec<u8>>) = (Vec::new(), Vec::new());
+                let take = |d: &[u8], sps: &mut Vec<Vec<u8>>, pps: &mut Vec<Vec<u8>>| {
+                    for u in avi::annexb_units(d) {
+                        match u.first().map(|b| b & 0x1F) {
+                            Some(7) if !sps.iter().any(|x| x == u) => sps.push(u.to_vec()),
+                            Some(8) if !pps.iter().any(|x| x == u) => pps.push(u.to_vec()),
+                            _ => {}
+                        }
+                    }
+                };
+                take(extra, &mut sps, &mut pps);
+                for c in s.chunks.iter().filter(|c| c.size > 0).take(8) {
+                    if !sps.is_empty() && !pps.is_empty() {
+                        break;
+                    }
+                    let mut d = vec![0u8; (c.size as usize).min(MAX_FRAME)];
+                    r.seek(SeekFrom::Start(c.offset)).map_err(|e| format!("can't read the file: {e}"))?;
+                    r.read_exact(&mut d).map_err(|e| format!("can't read the file: {e}"))?;
+                    take(&d, &mut sps, &mut pps);
+                }
+                let sr: Vec<&[u8]> = sps.iter().map(|x| x.as_slice()).collect();
+                let pr: Vec<&[u8]> = pps.iter().map(|x| x.as_slice()).collect();
+                (avi::make_avcc(&sr, &pr).ok_or("the H.264 stream has no sequence and picture parameter sets at its start")?, false)
+            }
+        };
+        let (width, height) = s.picture_size();
+        let video = Video {
+            codec: Codec::H264,
+            tag: avi::fourcc(&code),
+            config,
+            width,
+            height,
+            frame,
+            duration: (s.start as f64 + s.chunks.len() as f64) * frame,
+            matrix: None,
+            full_range: None,
+            container: "AVI",
+            derive_pts: true,
+        };
+        Ok((Demuxer::Avi { avi: Box::new(a), stream, next: 0, lengths, frame_ns: frame * 1e9 }, video))
     }
 
     /// Appends the next frame's data (in decoding order) to `buf`; None at the end of the track.
@@ -190,6 +275,34 @@ impl Demuxer {
                 Ok(Some(Packet { pts: (s.pts as i128 * 1_000_000_000 / track.timescale.max(1) as i128) as i64, key: s.key }))
             }
             Demuxer::Mkv { m, walker } => Ok(walker.read(r, m, buf)?.map(|f| Packet { pts: f.time, key: f.key })),
+            Demuxer::Avi { avi, stream, next, lengths, frame_ns } => {
+                let s = &avi.streams[*stream];
+                let mut tmp = Vec::new();
+                loop {
+                    let Some(c) = s.chunks.get(*next).copied() else { return Ok(None) };
+                    let at = *next;
+                    *next += 1;
+                    // an empty chunk is a frame left out (its time passes); a chunk too large, or whose header names
+                    // another stream or size (an index entry pointing at the wrong chunk), is skipped
+                    if c.size == 0 || c.size as usize > MAX_FRAME || c.offset < 8 {
+                        continue;
+                    }
+                    tmp.resize(c.size as usize + 8, 0);
+                    r.seek(SeekFrom::Start(c.offset - 8)).map_err(|e| format!("can't read the file: {e}"))?;
+                    r.read_exact(&mut tmp).map_err(|e| format!("can't read the file: {e}"))?;
+                    let id = [tmp[0], tmp[1], tmp[2], tmp[3]];
+                    if avi::stream_of(&id) != Some(s.number) || u32::from_le_bytes(tmp[4..8].try_into().unwrap()) != c.size {
+                        continue;
+                    }
+                    if *lengths {
+                        buf.extend_from_slice(&tmp[8..]);
+                    } else {
+                        avi::annexb_to_lengths(&tmp[8..], buf);
+                    }
+                    let pts = ((s.start as f64 + at as f64) * *frame_ns).round() as i64;
+                    return Ok(Some(Packet { pts, key: c.key }));
+                }
+            }
         }
     }
 
@@ -209,6 +322,17 @@ impl Demuxer {
                     None => Err("the video track has no keyframe".into()),
                 }
             }
+            Demuxer::Avi { avi, stream, next, frame_ns, .. } => {
+                let s = &avi.streams[*stream];
+                let time = |k: usize| (s.start as f64 + k as f64) * *frame_ns / 1e9;
+                let key = |c: &avi::Chunk| c.key && c.size > 0;
+                // the last keyframe at or before the time (a closed group's keyframe shows at its own decoding time),
+                // else the first one
+                let at = (0..s.chunks.len()).rev().find(|&k| key(&s.chunks[k]) && time(k) <= seconds + 1e-9).or_else(|| s.chunks.iter().position(key));
+                let Some(k) = at else { return Err("the video track has no keyframe".into()) };
+                *next = k;
+                Ok(time(k))
+            }
         }
     }
 
@@ -223,6 +347,10 @@ impl Demuxer {
                 } else {
                     format!("{} without cues: seeking scans the clusters from the nearest keyframe seen", if m.doc_type == "webm" { "WebM" } else { "Matroska" })
                 }
+            }
+            Demuxer::Avi { avi, stream, .. } => {
+                let s = &avi.streams[*stream];
+                format!("{}, {} frames, {} keyframes", avi.describe(), s.chunks.len(), s.chunks.iter().filter(|c| c.key && c.size > 0).count())
             }
         }
     }
