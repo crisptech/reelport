@@ -1,7 +1,9 @@
 //! Speed and equalizer measuring tool: runs a sound file through the player's own sound pipeline (decoding,
 //! mixing, resampling, time stretch, equalizer, volume and limiter: sound::Pipeline, the code the sound thread
 //! runs) in 10 ms pieces, as the device writer takes them, and writes what the device would get as a 32-bit
-//! float WAV. Prints one line of JSON (frames, seconds of CPU and of wall time, x real time by the wall clock
+//! float WAV (what the track plays: the silence the device would get past the end is left out). Prints one
+//! line of JSON (frames written, the silent frames left out (`padded_frames`), seconds of CPU and of wall
+//! time, x real time by the wall clock
 //! (one thread; Windows' CPU times count in 15.6 ms ticks, too coarse for a short file), the stretcher's and
 //! limiter's counts).
 //!
@@ -177,14 +179,20 @@ fn run() -> Result<String, String> {
     }
     let cpu = cpu_seconds() - cpu0;
     let wall = wall0.elapsed().as_secs_f64();
+    // the silence the device would get past the end (the rest of the last piece, and the piece in which the end
+    // was found) is not written: the file holds what the track plays
+    let padded = (pipe.padded as usize).min(frames);
+    let frames = frames - padded;
+    out.truncate(frames * ch as usize);
     write_wav(&args[2], &out, rate, ch as u16).map_err(|e| e.to_string())?;
     let st = pipe.stretch.stats;
     let out_s = frames as f64 / rate as f64;
     Ok(format!(
-        "{{\"frames\":{frames},\"seconds\":{out_s:.4},\"media_end\":{last_media:.5},\"cpu_s\":{cpu:.4},\"wall_s\":{wall:.4},\"x_real_time\":{:.1},\"hops\":{},\"contiguous\":{},\"onsets\":{},\"kept\":{},\"given_up\":{},\"limited\":{},\"eq_miss_db\":{:.6}}}",
+        "{{\"frames\":{frames},\"padded_frames\":{padded},\"seconds\":{out_s:.4},\"media_end\":{last_media:.5},\"cpu_s\":{cpu:.4},\"wall_s\":{wall:.4},\"x_real_time\":{:.1},\"hops\":{},\"contiguous\":{},\"vocoder\":{},\"onsets\":{},\"kept\":{},\"given_up\":{},\"limited\":{},\"eq_miss_db\":{:.6}}}",
         if wall > 0.0 { out_s / wall } else { 0.0 },
         st.hops,
         st.contiguous,
+        st.vocoder,
         st.onsets,
         st.kept,
         st.given_up,
