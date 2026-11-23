@@ -1,15 +1,17 @@
 //! The session interface under a storm: N threads make M random calls each on a few sessions playing small
 //! files (hidden and muted), with sessions closed and opened under them, made-up handles and loads in between.
 //!
-//!   storm [--threads N] [--calls M] [--sessions S] [--rounds R] [--seed X] [--fault split|leak] FILE...
+//!   storm [--threads N] [--calls M] [--sessions S] [--rounds R] [--seed X] [--fault split|leak|texture] FILE...
 //!
 //! Checks, as one line of JSON: no call stuck for 20 s (a deadlock: exit code 2), every command accounted for
 //! (queued = taken + waiting once the storm is over: exit code 3 when not), no live session, playback, thread
-//! or window left after each round, and the process's private memory and handle count after the last round
-//! within 4 MB and 64 handles of their level after the first (exit code 4 when not). A crash shows in the exit
-//! code (0xc0000409 for a panic in a release build). Controls: --fault split queues commands with a split
-//! read-modify-write (lost commands must be found); --fault leak keeps one session alive past rp_close (the
-//! leak must be found).
+//! or window left after each round, the process's private memory after the last round within 12 MB of the highest
+//! level of the rounds before it (the plateau: from one round to the next it swings by up to 30 MB with no leak, so
+//! the first round alone is no level to hold it to; over ten runs with no leak the last round came at most 7 MB
+//! over it), and its handle count within 64 of the first round's (exit code 4 when not). A crash shows in the exit code (0xc0000409 for a panic in a release build). Controls: --fault
+//! split queues commands with a split read-modify-write (lost commands must be found); --fault leak keeps one
+//! session alive past rp_close (the leak must be found); --fault texture leaves a 1 MB texture behind each session
+//! (the memory growth must be found).
 
 use reelport::session::*;
 use std::ffi::c_void;
@@ -244,6 +246,9 @@ fn main() {
         std::process::exit(1);
     }
     let mut flags = 4096 | 16384; // hidden, muted
+    if fault == "texture" {
+        flags |= 1 << 28;
+    }
     if fault == "split" {
         flags |= 1 << 30;
     }
@@ -359,11 +364,12 @@ fn main() {
         lost_total += lost_all.max(lost);
         per_round.push((private_mb(), handles(), lost_all.max(lost)));
     }
-    let (m0, h0, _) = per_round[0];
+    let (_, h0, _) = per_round[0];
     let (m1, h1, _) = *per_round.last().unwrap();
-    let grew = (m1 - m0, h1 as i64 - h0 as i64);
-    if rounds > 1 && (grew.0 > 4.0 || grew.1 > 64) {
-        leaks.push(format!("private memory {:+.1} MB, handles {:+} from the first round to the last", grew.0, grew.1));
+    let plateau = per_round[..per_round.len() - 1].iter().map(|r| r.0).fold(f64::MIN, f64::max);
+    let grew = (m1 - plateau, h1 as i64 - h0 as i64);
+    if rounds > 1 && (grew.0 > 12.0 || grew.1 > 64) {
+        leaks.push(format!("private memory {:+.1} MB over the highest round before the last, handles {:+} from the first round to the last", grew.0, grew.1));
     }
     let rounds_json: Vec<String> = per_round.iter().map(|(m, h, l)| format!("{{\"private_mb\":{m:.1},\"handles\":{h},\"lost_commands\":{l}}}")).collect();
     println!(
