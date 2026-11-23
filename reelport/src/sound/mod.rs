@@ -17,6 +17,7 @@ pub mod ogg;
 pub mod opus;
 pub mod raw;
 pub mod resample;
+pub mod fft;
 pub mod stretch;
 pub mod eq;
 pub mod vorbis;
@@ -1387,6 +1388,8 @@ pub struct Pipeline {
     pub gain: eq::Gain,
     /// Test switch (a control): a speed change restarts the stretcher instead of carrying on.
     pub restart_on_change: bool,
+    /// Frames of silence handed out past the end since the last seek.
+    pub padded: u64,
 }
 
 /// Silence inserted for a gap is capped (a damaged time stamp must not stall the sound).
@@ -1424,6 +1427,7 @@ impl Pipeline {
             eq: eq::Eq::new(rate, channels as usize),
             gain: eq::Gain::new(rate, channels as usize),
             restart_on_change: false,
+            padded: 0,
         }
     }
 
@@ -1463,6 +1467,8 @@ impl Pipeline {
         self.t0 = t.max(0.0);
         self.in_pos = 0;
         self.silent_at = None;
+        self.padded = 0;
+        self.stretch.forget();
         self.stretching = self.controls.speed != 1.0;
         if self.stretching {
             self.stretch.start(0, self.controls.speed);
@@ -1482,6 +1488,7 @@ impl Pipeline {
             self.stretch.push(&self.resampled);
         } else {
             let frames = self.resampled.len() / self.out_channels;
+            self.stretch.remember(&self.resampled);
             self.queue.extend(self.resampled.iter());
             self.push_seg(Seg { frames, media: self.in_pos as f64, speed: 1.0 });
             self.in_pos += frames as i64;
@@ -1582,6 +1589,7 @@ impl Pipeline {
                 let at = self.stretch.hand_back(&mut self.hopped);
                 self.stretching = false;
                 let frames = self.hopped.len() / ch;
+                self.stretch.remember(&self.hopped);
                 self.queue.extend(self.hopped.iter());
                 self.push_seg(Seg { frames, media: at as f64, speed: 1.0 });
                 self.in_pos = at + frames as i64;
@@ -1636,6 +1644,7 @@ impl Pipeline {
         }
         // silence past the end goes on at the speed
         let pad = want - n;
+        self.padded += (pad / ch) as u64;
         if pad > 0 {
             // silence past the end goes on at the speed
             let speed = self.controls.speed;
