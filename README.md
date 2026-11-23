@@ -2,8 +2,8 @@
 
 A media library for playing sound and video on Windows without FFmpeg, for Latheport 2.0.
 
-**Status: M6 stage 9b, four video codecs in six containers, nine sound codecs, speed with the pitch kept, an equalizer, a session interface for hosts and a Python package.** reelport plays **H.264, HEVC, AV1 and VP9 video
-in MP4, Matroska (.mkv) and WebM, H.264 in AVI, and H.264 and HEVC in MPEG transport streams (.ts, .m2ts) and program streams (.mpg, .vob)**: its own MP4, Matroska, AVI and MPEG readers, its own H.264, HEVC, AV1 and VP9 bookkeeping,
+**Status: M6 stage 11, four video codecs in seven containers, nine sound codecs, speed with the pitch kept, an equalizer, a session interface for hosts and a Python package.** reelport plays **H.264, HEVC, AV1 and VP9 video
+in MP4, Matroska (.mkv) and WebM, H.264 in AVI, H.264 and HEVC in MPEG transport streams (.ts, .m2ts) and program streams (.mpg, .vob), and all four in FLV**: its own MP4, Matroska, AVI, MPEG and FLV readers, its own H.264, HEVC, AV1 and VP9 bookkeeping,
 and
 
 - decoding on the graphics card through Direct3D 11 video (D3D11VA), the decoded pictures staying on the card
@@ -547,6 +547,98 @@ sound codec, two programs, time stamps that wrap, and damaged copies):
   octet (its zero_byte) is in the packet before; H.222.0 counts an access unit from its first octet, so reelport
   gives it to the next unit, as the standard says (1 picture of 13360, which reelport shows on its own time).
 
+## FLV
+
+The FLV reader is written from the FLV specification 10.1 (Annex E, the FLV file format) and Enhanced RTMP v1
+(its FourCC video tags). It reads:
+
+- **The file**: the header (its DataOffset checked against where the first tag really is), the tags with their
+  back-pointers, the 24-bit time with its extended octet, and the script data (AMF0: numbers, booleans, strings,
+  objects, ECMA and strict arrays, dates, long strings, nested at most 32 deep). `onMetaData` gives the duration,
+  the picture size and rate and the strings that become the media info's tags. Times are counted from the first
+  sound or video tag, so a live recording that starts at 2 minutes plays from 0.
+- **Video**: H.264 (CodecID 7: the AVCDecoderConfigurationRecord, then NAL units with their composition time, so
+  B-frames show in the right order), and by Enhanced RTMP FourCC HEVC (`hvc1`), AV1 (`av01`) and VP9 (`vp09`),
+  all decoded on the graphics card. A colorInfo metadata tag is skipped.
+- **Sound**: AAC (its AudioSpecificConfig, then raw frames) and MP3 (SoundFormat 2 and 14), decoded through
+  Windows Media Foundation as in MP4, and linear PCM (SoundFormat 0 and 3, 8 and 16 bits, mono and stereo). A
+  file with sound and no video plays as a sound file.
+- **Seeking** lands on the last keyframe at or before the target. The `keyframes` object some writers put in
+  `onMetaData` (its `times` and `filepositions`; not part of the specification) is used only when it holds up:
+  arrays of the same length, times not going back, positions inside the file, and its first, middle and last
+  entries pointing at keyframes of their times (FFmpeg points an HEVC or VP9 entry at the colorInfo tag just before
+  the keyframe, which counts). Without one, or when it does not match, the file is bisected on the tag times and
+  read on to the keyframe. The duration comes from the last tags' times (a cut or live file plays what is there).
+- **F4V** files are MP4 files (`ftyp` brand `f4v `) and play through the MP4 reader.
+- **Refused with a message**: Sorenson H.263, Screen Video and Screen Video 2, On2 VP6 and VP6 with alpha, an
+  Enhanced RTMP FourCC reelport does not decode (`avc3` included), ADPCM, Nellymoser (8 and 16 kHz), G.711 A-law
+  and mu-law, Speex, device-specific sound, SoundFormat 9 (reserved in 10.1; FourCC sound came after Enhanced
+  RTMP v1), encrypted files (Annex F). When one track is refused the other still plays.
+- **Damaged files**: a tag whose header does not hold up is skipped and the chain of tags found again (the next
+  place where a tag header, its back-pointer and the tag after it agree); a wrong back-pointer is passed over when
+  a valid tag follows; a wrong DataSize is put right from the next tag's back-pointer; a file that ends inside a
+  tag plays up to it. A whole tag taken out leaves a valid file, so for H.264 the frame numbers are followed
+  (7.4.3): a missing reference picture is found by the gap. After any of these the video waits for the next
+  keyframe, and `rp_media_json`'s `note` says what was found ("2 wrong back-pointers (the tags kept), the file
+  ends 590 octets into a tag (cut short)"). Every size read from the file is checked before anything is
+  allocated by it (script data over 4 MB is left out, a resynchronisation looks at most 32 MB ahead).
+- **Not done yet**: a sequence header that changes inside the file is counted, not applied (the first one stays);
+  time stamps written without the extended octet that wrap at 2^24 ms (4.7 hours) are not followed across the
+  wrap; Enhanced RTMP's later versions (FourCC sound, several tracks) are not read; the time shown as 0 is the
+  first tag's time, where ffprobe's start time is the first presentation time (44 ms later in FFmpeg's files with
+  B-frames; picture and sound keep their places against each other either way).
+
+### Checked against FFmpeg
+
+On 41 files made with FFmpeg (H.264 with and without B-frames at 24000/1001, 25, 30000/1001, 30 and 60 pictures a
+second, HEVC, AV1 and VP9 by FourCC, AAC, MP3 and PCM sound, files with and without the keyframes index, a live
+recording that starts at 123.456 s with no metadata and is cut short, sound-only files, 11 refused codecs, an F4V
+and 12 damaged copies):
+
+- Video: 4289 of 4289 frames of the 14 undamaged files are FFmpeg's, octet for octet, with the same sizes,
+  keyframe flags and times (FFmpeg also hands out the part of the last frame of the cut file that is there,
+  which reelport leaves out). In each file a packet left out and an octet changed are both caught. 5149 of 5149
+  pictures decoded from the start and from 3.4 and 6.6 s are bit-exact; 277 of 277 seeks land on FFmpeg's
+  keyframe at or before the target (the next keyframe, the control, is wrong in every file); every duration is
+  within one picture of ffprobe's (33 ms for a sound-only file).
+- Sound: 17 streams. The sound data is FFmpeg's `-c copy` octet for octet with the same times, and reelport's
+  decoding of the FLV file is identical to its decoding of that copy. PCM (8 and 16 bits) is bit-exact; AAC
+  136.1 dB SNR against FFmpeg's decoder (within 1.7e-7), MP3 81.6 dB (within 3.1e-5). FFmpeg's MP3 decoder leaves
+  its 528-sample decoder delay in an FLV file (there is no LAME header to say otherwise); reelport takes it off
+  as in every other container, so its MP3 sound starts 528 samples later and ends with FFmpeg's.
+- Damaged copies (12: cut short, junk inserted, wrong back-pointers, wrong DataSizes, broken metadata, 30 whole
+  tags taken out; each with and without the index): all 3078 pictures and 5305 sound frames played are the
+  undamaged file's own, the 3078 pictures decoded are bit-exact with FFmpeg's decoding of the undamaged file,
+  228 of 228 seeks land on a keyframe, and the note says what was found. Before the frame numbers were followed,
+  86 of the 286 pictures played from the file with tags taken out differed (their reference pictures were gone);
+  now the 8 gaps are found and those pictures are left out up to the next keyframe.
+- The F4V file plays through the MP4 reader: 300 of 300 pictures bit-exact, its AAC decoded as MP4.
+- The 11 refused files are refused with the codec's name.
+- 20000 damaged copies of 12 test files went through the reader, the video frames and the sound decoders (`flv.exe
+  fuzz`, batches of 500): 0 crashes, at most 2.8 MB held by any one case (the cap is 256 MB a case; the control, an
+  allocation sized by the file, is caught), 12549 messages in 23 kinds. The tests run 6000 more through the codec
+  bookkeeping.
+
+### Playback and against VLC 3.0.24
+
+- 14 test files and three one-minute 1080p30 clips played for 8 s, 3 times each: 51 of 51 runs dropped no
+  picture (the control, decoding times shown as presentation times, drops 97 to 115). Start-up of other files is
+  unchanged (host B, 20 turns each against the stage 10 DLL): first picture +0.4 and -0.3 ms, first sound -1.3 to
+  +1.7 ms.
+- Against VLC 3.0.24 (one-minute 1080p30 clips, host A, idle PC, medians of 3 runs, players taking turns):
+
+| File | First picture | First sound | CPU (one core) | Private memory | Seek: first picture | Seek: exact second |
+|---|---|---|---|---|---|---|
+| H.264 + AAC | 338 ms (VLC 530) | 370 ms (566) | 1.9 % (5.1) | 57.1 MB (85.3) | 12.1 ms (96.6) | 128 ms (96.6) |
+| H.264 + MP3, index | 335 ms (527) | 355 ms (617) | 1.9 % (4.8) | 53.4 MB (85.4) | 11.3 ms (98.4) | 118 ms (98.4) |
+| HEVC + AAC | 336 ms (536) | 364 ms (575) | 1.8 % (5.0) | 39.4 MB (90.6) | 13.7 ms (93.4) | 111 ms (93.4) |
+
+  reelport wins every line but the exact second. FFmpeg's FLV muxer moves the whole file 67 ms later (the
+  B-frame delay: ffprobe gives the video a start of 0.067 s), so the picture with a second's time code is 67 ms
+  past that second. reelport seeks by presentation time: the keyframe at or before the target is the one two
+  seconds earlier, and it decodes on to the target (the time code then shows about 115 ms after the seek). VLC
+  picks the keyframe by its tag time (decoding time) and shows the picture 67 ms past the target.
+
 ## Matroska and WebM
 
 The Matroska reader is written from IETF RFC 9559. It reads the EBML header, the Segment with its SeekHead, Info
@@ -938,7 +1030,8 @@ and runs the AVI fuzz (`fuzz FILE CASES [--seed X] [--cap-mb M] [--fault alloc]`
 memory than the cap). `ts.exe probe|packets|frames|es|seeks|fuzz FILE ...` does the same for MPEG transport
 and program streams (`frames` and `es` give a sound track's frames, or its elementary stream as FFmpeg's `-c copy`
 writes it, LPCM as plain big-endian samples; `--track N` takes a number as `SOUND_TRACK` does, in decimal or
-0x hex). `dsp.exe --old-clock` and `--start-onset` are the stage 8b stretcher's clock accounting
+0x hex). `flv.exe probe|packets|frames|es|seeks|sseeks|fuzz FILE ...` does the same for FLV (`frames` and `es`
+give the sound tags' data; `fuzz` also counts the messages met by kind). `dsp.exe --old-clock` and `--start-onset` are the stage 8b stretcher's clock accounting
 and start, the controls of the sync and dropped-picture checks. See
 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
 
