@@ -70,6 +70,13 @@ pub struct Track {
     /// Where the first real edit of the edit list ends (presentation time, track timescale): sound after it is
     /// not played (the encoder's padding at the end of an Opus or FLAC track).
     pub edit_end: Option<i64>,
+    /// The end of the last sample (its decoding time plus its duration) on the presentation time line: the
+    /// implicit end of a track whose edit has no duration (14496-12 8.6.6; Opus in ISOBMFF 4.4: the last
+    /// sample's duration counts only the valid samples).
+    pub media_end: i64,
+    /// The roll distance of the track's 'roll' sample group (AudioRollRecoveryEntry, as a positive number of
+    /// samples): how many samples before a seek target decoding starts. 0 without one.
+    pub roll: u32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -358,6 +365,8 @@ fn parse_trak(trak: &[u8], movie_scale: u32, file_len: u64) -> Result<Track> {
     };
     build_samples(stbl, &mut t, edit, file_len)?;
     t.edit_end = edit.len.map(|l| edit.delay.saturating_add(l));
+    // an optional box: a damaged one does not refuse the track
+    t.roll = roll_distance(stbl).unwrap_or(0);
     Ok(t)
 }
 
@@ -496,6 +505,36 @@ fn parse_elst(elst: &[u8], movie_scale: u32, track_scale: u32) -> Result<Edit> {
     Ok(e)
 }
 
+/// The largest pre-roll of a 'roll' sample group description (sgpd, 14496-12 8.9.3; AudioRollRecoveryEntry
+/// 10.1: a signed 16-bit roll_distance, negative for pre-roll), as a positive sample count.
+fn roll_distance(stbl: &[u8]) -> Result<u32> {
+    let mut best = 0u32;
+    for sgpd in children(stbl, b"sgpd")? {
+        let mut c = Cur::new(sgpd);
+        let (v, _) = c.full()?;
+        if c.take(4)? != b"roll" {
+            continue;
+        }
+        let fixed = if v >= 1 { c.u32()? } else { 2 };
+        if v >= 2 {
+            c.skip(4)?;
+        }
+        let n = c.u32()?;
+        for _ in 0..n.min(1024) {
+            let len = if v >= 1 && fixed == 0 { c.u32()? } else { fixed };
+            if len < 2 {
+                return Err("damaged file: a roll sample group entry is short".into());
+            }
+            let d = c.u16()? as i16;
+            c.skip(len as usize - 2)?;
+            if d < 0 {
+                best = best.max(d.unsigned_abs() as u32);
+            }
+        }
+    }
+    Ok(best)
+}
+
 fn table<'a>(stbl: &'a [u8], kind: &[u8; 4], entry: usize) -> Result<Option<(u8, usize, Cur<'a>)>> {
     let Some(b) = first(stbl, kind)? else { return Ok(None) };
     let mut c = Cur::new(b);
@@ -630,6 +669,7 @@ fn build_samples(stbl: &[u8], t: &mut Track, edit: Edit, file_len: u64) -> Resul
     if i < count {
         return Err(format!("damaged file: the time-to-sample table covers {i} of {count} samples"));
     }
+    t.media_end = dts.saturating_sub(edit.start).saturating_add(edit.delay);
     // composition offsets
     let mut cts: Vec<i64> = samples.iter().map(|s| s.dts).collect();
     if let Some((_version, n, mut c)) = table(stbl, b"ctts", 8)? {

@@ -270,10 +270,16 @@ impl Stream {
 
     /// OPUS_RESET_STATE.
     pub fn reset(&mut self) {
-        let (sb, cb) = (self.silk.broken, self.celt.broken);
+        let (sb, cb, ni) = (self.silk.broken, self.celt.broken, self.celt.no_phase_inversion);
         *self = Stream::new(self.channels);
         self.silk.broken = sb;
         self.celt.broken = cb;
+        self.celt.no_phase_inversion = ni;
+    }
+
+    /// The samples per channel of one frame of the last packet (what a lost packet conceals).
+    pub fn last_frame_size(&self) -> usize {
+        self.frame_size
     }
 
     /// Test-only: one SILK step (1) or one CELT step (2) deliberately wrong.
@@ -607,6 +613,10 @@ impl Decoder {
         for s in 0..head.streams {
             streams.push(Stream::new(if s < head.coupled { 2 } else { 1 }));
         }
+        // a stereo-coded stream decoded to one channel is a mono downmix: no phase inversion (RFC 8251 10)
+        for st in streams.iter_mut().filter(|st| st.channels == 1) {
+            st.celt.no_phase_inversion = true;
+        }
         let gain = 10f64.powf(head.gain as f64 / (20.0 * 256.0)) as f32;
         let wave = if head.family == 1 { super::vorbis::wave_order(head.channels) } else { (0..head.channels).collect() };
         Ok(Decoder { head: head.clone(), bufs: vec![Vec::new(); streams.len()], streams, gain, wave, swap_channels: false })
@@ -619,6 +629,23 @@ impl Decoder {
     pub fn reset(&mut self) {
         for s in self.streams.iter_mut() {
             s.reset();
+        }
+    }
+
+    /// The final range coder state of the last packet (OPUS_GET_FINAL_RANGE): each stream's, combined by XOR.
+    pub fn final_range(&self) -> u32 {
+        self.streams.iter().fold(0, |a, s| a ^ s.final_range)
+    }
+
+    /// The samples per channel of one frame of the last packet (what concealing one lost packet makes).
+    pub fn last_frame_size(&self) -> usize {
+        self.streams.first().map_or(F20, |s| s.last_frame_size())
+    }
+
+    /// RFC 8251 section 10: leaves intensity stereo's 180-degree phase shift out (for a mono downmix).
+    pub fn set_phase_inversion(&mut self, on: bool) {
+        for s in self.streams.iter_mut() {
+            s.celt.no_phase_inversion = !on;
         }
     }
 
@@ -774,6 +801,21 @@ mod tests {
         fam2[18] = 2;
         assert!(Head::parse(&fam2).is_err());
         assert!(Head::parse(b"OpusTags").is_err());
+    }
+
+    #[test]
+    fn phase_inversion_is_left_out_of_a_mono_downmix_only() {
+        // RFC 8251 10: a decoder may leave it out; reelport does when a stream is decoded to one channel
+        let inv = |d: &Decoder| d.streams.iter().map(|s| !s.celt.no_phase_inversion).collect::<Vec<_>>();
+        let mut mono = Decoder::new(&Head::simple(1)).unwrap();
+        assert_eq!(inv(&mono), vec![false]);
+        mono.reset();
+        assert_eq!(inv(&mono), vec![false]);
+        let mut stereo = Decoder::new(&Head::simple(2)).unwrap();
+        assert_eq!(inv(&stereo), vec![true]);
+        stereo.set_phase_inversion(false);
+        stereo.reset();
+        assert_eq!(inv(&stereo), vec![false]);
     }
 
     #[test]

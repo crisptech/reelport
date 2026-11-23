@@ -182,11 +182,16 @@ fn dfla_metadata(config: &[u8]) -> Result<&[u8]> {
     }
 }
 
-/// An MP4 dOps box as an OpusHead (inferred from files FFmpeg writes: big-endian fields in OpusHead's order
-/// after a version octet, no magic).
+/// An MP4 dOps box (Opus in ISOBMFF 4.3.2: a plain box; Version 0, then OpusHead's fields from the channel
+/// count on, big-endian) as an OpusHead. Other versions are refused without reading further, as 4.3.2 says.
 fn dops_head(d: &[u8]) -> Result<opus::Head> {
-    if d.len() < 11 || d[0] != 0 {
-        return Err("damaged file: the dOps box is short or not version 0".into());
+    match d.first() {
+        Some(0) => {}
+        Some(v) => return Err(format!("Opus in MP4: dOps version {v} is not supported (0 is)")),
+        None => return Err("damaged file: the dOps box is empty".into()),
+    }
+    if d.len() < 11 {
+        return Err("damaged file: the dOps box is short".into());
     }
     let mut h = b"OpusHead".to_vec();
     h.push(1);
@@ -428,7 +433,7 @@ impl Track {
             (Dec::Flac(Box::new(flac::Decoder::new(meta.info))), flac_info(&meta)?)
         };
         info.container = "MP4";
-        info.duration = t.edit_end.map_or(t.duration_seconds(), |e| t.seconds(e));
+        info.duration = t.seconds(t.edit_end.unwrap_or(t.media_end));
         Ok(Track::new(Some(file), Reader::Mp4 { track: Box::new(t), next: 0 }, dec, info))
     }
 
@@ -659,8 +664,10 @@ impl Track {
                 let pos = self.known_end.unwrap_or((s.pts as i128 * rate as i128 / track.timescale.max(1) as i128) as i64);
                 match Self::decode_packet(&mut self.dec, &self.buf, out, ch) {
                     Ok((mut frames, _)) => {
-                        // the edit list's end: the padding after it is dropped
-                        if let Some(end) = track.edit_end {
+                        // the edit list's end (or, for an edit without a duration, the end of the last sample, whose
+                        // duration counts only valid samples): the padding after it is dropped
+                        {
+                            let end = track.edit_end.unwrap_or(track.media_end);
                             let end = (end as i128 * rate as i128 / track.timescale.max(1) as i128) as i64;
                             if pos + frames as i64 > end {
                                 let keep = (end - pos).clamp(0, frames as i64) as usize;
@@ -755,11 +762,14 @@ impl Track {
             Reader::Mp4 { track, next } => {
                 let ts = track.timescale.max(1) as i64;
                 let mut t = (seconds.max(0.0) * ts as f64) as i64;
+                let at = track.samples.partition_point(|s| s.pts <= t).saturating_sub(1);
                 if let Dec::Opus(d) = &mut self.dec {
+                    // pre-roll: at least 80 ms (RFC 7845 4.6), or the track's roll distance when that is more
                     d.reset();
                     t -= OPUS_PREROLL * ts / 48_000;
                 }
-                *next = track.samples.partition_point(|s| s.pts <= t).saturating_sub(1);
+                let by_time = track.samples.partition_point(|s| s.pts <= t).saturating_sub(1);
+                *next = by_time.min(at.saturating_sub(track.roll as usize));
             }
         }
         self.known_end = None;
@@ -1027,7 +1037,44 @@ mod tests {
         assert_eq!((h.channels, h.pre_skip, h.input_rate, h.gain, h.family), (2, 312, 48000, -256, 0));
         let h = dops_head(&[0, 6, 0, 0x78, 0, 0, 0xBB, 0x80, 0, 0, 1, 4, 2, 0, 4, 1, 2, 3, 5]).unwrap();
         assert_eq!((h.streams, h.coupled, h.mapping.clone()), (4, 2, vec![0, 4, 1, 2, 3, 5]));
-        assert!(dops_head(&[1, 2, 0, 0, 0, 0, 0xBB, 0x80, 0, 0, 0]).is_err());
+        assert!(dops_head(&[1, 2, 0, 0, 0, 0, 0xBB, 0x80, 0, 0, 0]).unwrap_err().contains("version 1"));
+        // a later version is refused without reading its fields (Opus in ISOBMFF 4.3.2), even a short one
+        assert!(dops_head(&[2]).unwrap_err().contains("version 2"));
+        assert!(dops_head(&[]).is_err() && dops_head(&[0, 2, 0]).is_err());
+    }
+
+    /// Opus in ISOBMFF 4.4 and 4.3.6.2, on FFmpeg's file: the edit list trims the priming samples (media_time)
+    /// and the end (segment_duration); an edit without a duration ends at the last sample's end, whose
+    /// duration counts only the valid samples; the roll group gives the pre-roll in samples.
+    #[test]
+    fn opus_in_mp4_follows_the_edit_list_and_roll_group() {
+        use crate::mutate::S64;
+        let f = S64[13];
+        let m = mp4::read(&mut Cursor::new(f.to_vec())).unwrap();
+        let t = m.sound_track().unwrap();
+        assert_eq!((t.edit_end, t.media_end, t.roll, t.channels), (Some(12000), 12000, 4, 2));
+        let find = |k: &[u8]| f.windows(4).position(|w| w == k).unwrap();
+        // segment_duration 0: the implicit duration, the same 12000 samples
+        let mut z = f.to_vec();
+        let e = find(b"elst") + 4 + 8;
+        z[e..e + 4].copy_from_slice(&0u32.to_be_bytes());
+        let (t0, a, _) = decode_all(&z);
+        let (_, b, _) = decode_all(f);
+        assert_eq!((a.len() / 2, a == b), (12000, true));
+        assert!((t0.info.duration - 0.25).abs() < 1e-9);
+        // and a last sample of 100 valid samples (stts: 12 x 960, then 1 x 600 -> 100) ends 500 earlier
+        let s = find(b"stts") + 4 + 8 + 8 + 4;
+        assert_eq!(u32::from_be_bytes(z[s..s + 4].try_into().unwrap()), 600);
+        z[s..s + 4].copy_from_slice(&100u32.to_be_bytes());
+        let (_, c, _) = decode_all(&z);
+        assert_eq!(c.len() / 2, 11500);
+        assert_eq!(&c[..], &b[..c.len()]);
+        // media_time decides the start, not PreSkip (informative only): a dOps PreSkip of 0 changes nothing
+        let mut p = f.to_vec();
+        let d = find(b"dOps") + 4 + 2;
+        p[d..d + 2].copy_from_slice(&0u16.to_be_bytes());
+        let (_, q, first) = decode_all(&p);
+        assert_eq!((first, q == b), (-120, true));
     }
 
     #[test]

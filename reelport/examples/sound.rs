@@ -5,6 +5,12 @@
 //!                                                      32-bit floats for Vorbis, Opus and float PCM
 //!   sound bench INPUT                                  decodes the whole track, prints the time it took
 //!   sound probe INPUT                                  whether the player takes INPUT as a sound file
+//!   sound opusbit INPUT.bit OUT --channels N [--inv|--no-inv] Opus test vector (the opus_demo -d format: per packet
+//!                                                      a big-endian length, the encoder's final range, the
+//!                                                      packet) decoded at 48 kHz to N channels as 16-bit
+//!                                                      little-endian PCM, each final range checked
+//!                                                      (phase inversion as RFC 8251 section 10 allows: on
+//!                                                      for 2 channels, off for 1, unless --inv/--no-inv)
 //!   sound resample FROM TO [--linear]                  pass band ripple and stop band (alias) figures
 //!                                                      (--linear: the control, linear interpolation)
 //!
@@ -28,8 +34,9 @@ fn main() {
             let s = reelport::sound::is_sound_file(std::path::Path::new(&args[2]));
             Ok(format!("{{\"sound_file\":{s},\"probe_ms\":{:.3}}}", t0.elapsed().as_secs_f64() * 1000.0))
         }
+        Some("opusbit") if args.len() >= 4 => opusbit(&args[2], &args[3], opt("--channels").unwrap_or(2.0) as usize, if args.iter().any(|a| a == "--inv") { Some(true) } else if args.iter().any(|a| a == "--no-inv") { Some(false) } else { None }),
         Some("resample") if args.len() >= 4 => resample(args[2].parse().unwrap_or(44100), args[3].parse().unwrap_or(48000), args.iter().any(|a| a == "--linear")),
-        _ => Err("usage: sound decode INPUT OUT [--start S] [--seconds T] | sound bench INPUT | sound probe INPUT | sound resample FROM TO [--linear]".into()),
+        _ => Err("usage: sound decode INPUT OUT [--start S] [--seconds T] | sound bench INPUT | sound probe INPUT | sound opusbit INPUT.bit OUT --channels N [--inv|--no-inv] | sound resample FROM TO [--linear]".into()),
     };
     match r {
         Ok(line) => println!("{line}"),
@@ -120,6 +127,66 @@ fn decode(path: &str, out_path: Option<&str>, start: Option<f64>, seconds: Optio
         first_pos.unwrap_or(0),
         i.duration,
         frames as f64 / rate / (ms / 1000.0).max(1e-9)
+    ))
+}
+
+/// An Opus test vector in opus_demo's format, decoded as `opus_demo -d 48000 N` does: a packet of length 0 is
+/// lost (one frame of the last packet's size concealed); the final range coder state is checked against the
+/// encoder's after every packet that is not lost and does not follow a lost one, when the file carries one.
+fn opusbit(path: &str, out_path: &str, channels: usize, inv: Option<bool>) -> Result<String, String> {
+    use reelport::sound::opus::{Decoder, Head};
+    if !(1..=2).contains(&channels) {
+        return Err("--channels must be 1 or 2".into());
+    }
+    let data = std::fs::read(path).map_err(|e| format!("can't read {path}: {e}"))?;
+    let mut d = Decoder::new(&Head::simple(channels))?;
+    match std::env::var("SOUND_FAULT").as_deref() {
+        Ok("silk") => d.set_fault(1),
+        Ok("celt") => d.set_fault(2),
+        _ => {}
+    }
+    if let Some(on) = inv {
+        d.set_phase_inversion(on);
+    }
+    let (mut packets, mut lost_n, mut checked, mut mismatched, mut errors) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    let mut first_mismatch: i64 = -1;
+    let mut lost_prev = true;
+    let mut pcm = Vec::new();
+    let mut at = 0usize;
+    let t0 = Instant::now();
+    while at + 8 <= data.len() {
+        let len = u32::from_be_bytes(data[at..at + 4].try_into().unwrap()) as usize;
+        let range = u32::from_be_bytes(data[at + 4..at + 8].try_into().unwrap());
+        at += 8;
+        if len > 1500 || at + len > data.len() {
+            return Err(format!("packet {packets}: bad length {len}"));
+        }
+        let packet = &data[at..at + len];
+        at += len;
+        let lost = len == 0;
+        let r = if lost { d.decode(None, d.last_frame_size(), &mut pcm) } else { d.decode(Some(packet), 0, &mut pcm) };
+        if r.is_err() {
+            errors += 1;
+        }
+        if range != 0 && !lost && !lost_prev {
+            checked += 1;
+            if d.final_range() != range {
+                mismatched += 1;
+                if first_mismatch < 0 {
+                    first_mismatch = packets as i64;
+                }
+            }
+        }
+        lost_n += lost as u64;
+        lost_prev = lost;
+        packets += 1;
+    }
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let bytes: Vec<u8> = pcm.iter().flat_map(|&v| ((v * 32768.0).clamp(-32768.0, 32767.0).round_ties_even() as i16).to_le_bytes()).collect();
+    std::fs::write(out_path, &bytes).map_err(|e| format!("can't write {out_path}: {e}"))?;
+    Ok(format!(
+        "{{\"packets\":{packets},\"lost\":{lost_n},\"errors\":{errors},\"ranges_checked\":{checked},\"ranges_wrong\":{mismatched},\"first_wrong\":{first_mismatch},\"samples\":{},\"channels\":{channels},\"decode_ms\":{ms:.1}}}",
+        pcm.len() / channels
     ))
 }
 

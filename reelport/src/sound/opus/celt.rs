@@ -817,6 +817,8 @@ struct Bands<'a, 'b> {
     intensity: usize,
     tf_change: i32,
     band: usize,
+    /// RFC 8251 section 10: the 180-degree phase shift of intensity stereo left out.
+    no_inv: bool,
 }
 
 impl Bands<'_, '_> {
@@ -1040,7 +1042,7 @@ impl Bands<'_, '_> {
                 if n != 2 {
                     stereo_merge(xa, ya, mid, n);
                 }
-                if inv {
+                if inv && !self.no_inv {
                     for v in ya[..n].iter_mut() {
                         *v = -*v;
                     }
@@ -1145,6 +1147,9 @@ pub struct Celt {
     /// Test-only: 1 leaves the inter-frame prediction out of the coarse energy (a control that must fail the
     /// comparison).
     pub broken: u8,
+    /// RFC 8251 section 10: intensity stereo's 180-degree phase shift is not applied (it cancels in a mono
+    /// downmix). Kept across resets.
+    pub no_phase_inversion: bool,
 }
 
 impl Celt {
@@ -1170,6 +1175,7 @@ impl Celt {
             old_log_e2: [0.0; 2 * NB_EBANDS],
             background_log_e: [0.0; 2 * NB_EBANDS],
             broken: 0,
+            no_phase_inversion: false,
         };
         c.reset();
         c
@@ -1462,7 +1468,7 @@ impl Celt {
         let mut x = vec![0f32; c * n];
         let mut collapse = [0u8; 2 * NB_EBANDS];
         let mut seed = self.rng;
-        quant_all_bands(start, end, &mut x, c, n, &mut collapse, &alloc, short_blocks, spread, &tf_res, ((len * 8) << BITRES) as i32 - anti_collapse_rsv, ec, lm, &mut seed);
+        quant_all_bands(start, end, &mut x, c, n, &mut collapse, &alloc, short_blocks, spread, &tf_res, ((len * 8) << BITRES) as i32 - anti_collapse_rsv, ec, lm, &mut seed, self.no_phase_inversion);
         self.rng = seed;
         let anti_collapse_on = anti_collapse_rsv > 0 && ec.bits(1) != 0;
         let left = (len * 8) as i32 - ec.tell();
@@ -1723,7 +1729,7 @@ fn tf_decode(start: usize, end: usize, is_transient: bool, lm: usize, ec: &mut E
 }
 
 #[allow(clippy::too_many_arguments)]
-fn quant_all_bands(start: usize, end: usize, xy: &mut [f32], c: usize, n_all: usize, collapse: &mut [u8], alloc: &Alloc, short_blocks: usize, spread: i32, tf_res: &[i32; NB_EBANDS], total_bits: i32, ec: &mut Ec, lm: usize, seed: &mut u32) {
+fn quant_all_bands(start: usize, end: usize, xy: &mut [f32], c: usize, n_all: usize, collapse: &mut [u8], alloc: &Alloc, short_blocks: usize, spread: i32, tf_res: &[i32; NB_EBANDS], total_bits: i32, ec: &mut Ec, lm: usize, seed: &mut u32, no_inv: bool) {
     let eb = &EBANDS;
     let m = 1usize << lm;
     let bb = if short_blocks > 0 { m } else { 1 };
@@ -1733,7 +1739,7 @@ fn quant_all_bands(start: usize, end: usize, xy: &mut [f32], c: usize, n_all: us
     let mut update_lowband = true;
     let mut balance = alloc.balance;
     let mut dual_stereo = alloc.dual_stereo;
-    let mut bands = Bands { ec, remaining_bits: 0, seed: *seed, spread, intensity: alloc.intensity, tf_change: 0, band: 0 };
+    let mut bands = Bands { ec, remaining_bits: 0, seed: *seed, spread, intensity: alloc.intensity, tf_change: 0, band: 0, no_inv };
     let (xs, ys) = xy.split_at_mut(n_all);
     let mut lowband = vec![0f32; 176];
     let mut lowband2 = vec![0f32; 176];
