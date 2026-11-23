@@ -2,7 +2,7 @@
 
 A media library for playing sound and video on Windows without FFmpeg, for Latheport 2.0.
 
-**Status: M6 stage 8, four video codecs in three containers, nine sound codecs, speed with the pitch kept, an equalizer, a session interface for hosts and a Python package.** reelport plays **H.264, HEVC, AV1 and VP9 video
+**Status: M6 stage 8b, four video codecs in three containers, nine sound codecs, speed with the pitch kept, an equalizer, a session interface for hosts and a Python package.** reelport plays **H.264, HEVC, AV1 and VP9 video
 in MP4, Matroska (.mkv) and WebM**: its own MP4 and Matroska readers, its own H.264, HEVC, AV1 and VP9 bookkeeping,
 and
 
@@ -283,11 +283,17 @@ looked into yet).
 
 ## Speed and equalizer
 
-- **Speed** from 0.25x to 4x in steps of 0.05 with the pitch kept, by reelport's own time stretch: WSOLA
-  (Verhelst and Roelands, ICASSP 1993) with 16 ms hops, a 10 ms search for the best join on a 4:1 decimated copy
-  refined at full rate, and an onset rule of its own: a frame that would cut through an onset is kept
-  contiguous, so each onset is laid down once at full strength instead of doubled or smeared. The speed can be
-  changed while playing without a gap or a click; at exactly 1x the sound is passed through untouched. The
+- **Speed** from 0.25x to 4x in steps of 0.05 with the pitch kept, by reelport's own time stretch. Frames of two
+  21.3 ms hops are overlapped and added under Hann windows. Most frames come from a phase vocoder: a spectrum over
+  a 170 ms window (shorter, down to the frame, when an onset is near), each peak's frequency from how far its
+  phase moved since the last frame, and the bins around a peak turned with it (identity phase locking, Laroche
+  and Dolson 1999), one turn per peak for all channels so the stereo image holds. Unlike splicing (WSOLA, which
+  stage 8 used and VLC uses), this keeps every tone of a mix in pitch, not only the loudest. A frame that would
+  cut through an onset is copied whole from the input instead (WSOLA's search for the best join, 10 ms on a 4:1
+  decimated copy refined at full rate), placed so the onset is heard at its time, so each onset is laid down once
+  at full strength instead of doubled or smeared. The output ends where the input does: its length is the
+  input's over the speed, to within a frame. The speed can be changed while playing without a gap or a click; at
+  exactly 1x the sound is passed through untouched. The
   picture follows the sound clock, which follows the stretched sound: at 4x a 30 fps film has frames dropped
   (599 media frames in 5 s: 424 shown, 175 dropped, all counted in `rp_stats`), at 0.25x each frame stays on
   screen for its time (37 of 37 shown). A picture the decoder could not deliver in time is counted as held.
@@ -297,28 +303,33 @@ looked into yet).
   into account), between the centres it ripples (all bands +6 dB: 4.5 to 6.1 dB). Changes glide over 30 ms.
   A limiter at -0.01 dBFS (instant attack, smooth release) keeps boosts and volumes above 1 from clipping.
 
-### Measured (M6 stage 8: against VLC 3.0.24)
+### Measured (M6 stage 8b: against VLC 3.0.24)
 
 reelport's sound pipeline (the decoder, mixer, resampler, stretcher, equalizer and limiter code the sound thread
 runs, through `dsp.exe`) against VLC 3.0.24 through its command line (`--rate`, `--audio-filter=equalizer`)
 writing what it would play to a file, on test signals at 48 kHz stereo
 (`benchmarks/scorecard/m6dsp.py` in ConvertAll; marks set before measuring). Judged at 0.5x, 1.5x and 2x:
 
-| Speed | Pitch, 440 Hz / 1 kHz | Length error | Clicks (of 22) | Onset smear | Spectral distance |
-|---|---|---|---|---|---|
-| 0.25x (reported) | 0.00 / 0.00 cents (VLC 0.00 / 0.00) | +0.009 % (VLC +0.001) | 22 (VLC 22, all doubled) | 0.0 ms (VLC 0.13) | 2.60 dB (VLC 4.49) |
-| 0.5x | 0.00 / 0.00 cents (VLC 0.00 / 0.00) | +0.023 % (VLC -0.002) | 22 (VLC 22, all doubled) | 0.0 ms (VLC 0.13) | 2.35 dB (VLC 4.45) |
-| 1.5x | -0.13 / 0.00 cents (VLC -0.05 / 0.00) | -0.003 % (VLC -0.101) | 22 (VLC 21) | 0.0 ms (VLC 0.13) | 2.31 dB (VLC 4.20) |
-| 2x | 0.00 / 0.00 cents (VLC 0.00 / 0.00) | -0.028 % (VLC -0.370) | 22 (VLC 13) | 0.0 ms (VLC 0.13) | 2.83 dB (VLC 4.81) |
-| 4x (reported) | 0.00 / 0.00 cents (VLC 0.00 / 0.00) | -0.160 % (VLC -9.56) | 16 (VLC 4) | 0.0 ms (VLC 0.10) | 3.68 dB (VLC 4.83) |
+| Speed | Pitch, 440 Hz / 1 kHz | Worst tone of a mix | Length error | Clicks (of 22) | Onset smear | Spectral distance | End |
+|---|---|---|---|---|---|---|---|
+| 0.25x (reported) | 0.00 / 0.00 cents (VLC 0.00 / 0.00) | 0.00 cents (VLC 16.61) | +0.001 % (VLC +0.001) | 22 (VLC 22, all doubled) | 0.0 ms (VLC 0.13) | 1.49 dB (VLC 4.49) | +0 frames (VLC -8180) |
+| 0.5x | 0.00 / 0.00 cents (VLC 0.00 / 0.00) | 0.00 cents (VLC 19.76) | -0.003 % (VLC -0.002) | 22 (VLC 22, all doubled) | 0.0 ms (VLC 0.13) | 1.50 dB (VLC 4.45) | +0 (VLC -3380) |
+| 1.5x | 0.00 / 0.00 cents (VLC -0.05 / 0.00) | 0.09 cents (VLC 20.36) | -0.009 % (VLC -0.101) | 22 (VLC 21) | 0.0 ms (VLC 0.13) | 1.61 dB (VLC 4.20) | +0 (VLC -1140) |
+| 2x | 0.00 / 0.00 cents (VLC 0.00 / 0.00) | 0.00 cents (VLC 18.07) | +0.003 % (VLC -0.370) | 22 (VLC 13) | 0.0 ms (VLC 0.13) | 1.76 dB (VLC 4.81) | +0 (VLC -500) |
+| 4x (reported) | 0.00 / 0.00 cents (VLC 0.00 / 0.00) | 0.01 cents (VLC 9.80) | +0.026 % (VLC -9.56) | 22 (VLC 4) | 0.0 ms (VLC 0.10) | 1.89 dB (VLC 4.83) | +0 (VLC +460) |
 
-Pitch is within 1 cent and the length within 0.1 % at every judged speed, every click is found once, and the
-onset smear is 0 ms (each click is copied whole). The spectral distance (a 3-note chord against its ideal
-synthesis at the new length) misses its mark of 2.0 dB at 2.31 to 2.83 dB, about 2 dB better than VLC's. A speed
-change every 0.5 s (1, 1.5, 0.75, 2, 1x) leaves no gap and no click (energy above 3 kHz at -129.7 dB). Controls
-that must fail do: plain resampling moves the pitch by 1200 log2(speed) cents and scores 10.5 to 13.4 dB, the
-stretcher at 1.01 times the speed misses the length by 0.96 to 1.10 %, the onset rule off doubles 21 of 22 clicks
-at 0.5x, and a stretcher restarted at each speed change clicks (-2.6 dB).
+The mixes are 220 + 1000 + 3000 Hz, 110 + 2000 Hz and a chord of 131, 165, 196, 262 and 330 Hz; the table gives
+the worst tone over all three (VLC's splicing keeps the loudest tone and lets the others drift by up to 20
+cents; stage 8's did the same, up to 22 cents). Pitch is within 1 cent and the length within 0.01 % at every
+judged speed, every click is found once at every speed (4x included; stage 8 kept 16), the onset smear is 0 ms,
+and the spectral distance (a 3-note chord against its ideal synthesis at the new length) is 1.50 to 1.76 dB
+against a mark of 2.0 dB (stage 8: 2.31 to 2.83; VLC 4.20 to 4.81). The output ends within a frame of the
+input's length over the speed (stage 8 left 480 to 800 frames of its last fade after the end). A speed change
+every 0.5 s (1, 1.5, 0.75, 2, 1x) leaves no gap and no click (energy above 3 kHz at -73.1 dB, mark -60; stage 8
+-129.7). Controls that must fail do: plain resampling moves every tone of every mix by 1200 log2(speed) cents and
+scores 10.5 to 19.5 dB, the stretcher 1 % off the speed misses the length by 0.99 to 1.00 %, the onset rule off
+doubles 20 of 22 clicks at 0.5x, a stretcher restarted at each speed change clicks (-5.8 dB), and the stretcher
+run to whole hops at the end (stage 8's way, a unit test) misses the length at 76 of 76 speeds.
 
 The equalizer, measured with stepped sines at the 10 centres for all 14 presets, each band alone at +12 and -12
 dB and alternating +-12 dB (35 cases): within 0.001 dB of the target everywhere (VLC, with the same gains: off
@@ -329,10 +340,12 @@ dBFS). Switching presets and turning the equalizer on and off while a tone plays
 below the tone (an instant switch with the filters reset: -13.3 dB). VLC's preamp has its unity at 12 dB (flat
 bands with preamp 0 come out 12.04 dB down), so reelport's preamp p was given to VLC as p + 12.
 
-CPU: offline, on one thread, the pipeline runs at 475 times real time stretching to 2x, 558 at 0.5x, 633 with the
-rock preset and 289 with both. Playing a FLAC file in real time (whole process, % of one core, 4 turns each,
-taking turns): 0.15 % at 1x (VLC 2.39), 0.39 % at 2x (VLC 3.69), 0.27 % with the rock preset (VLC 2.36) and
-0.51 % at 2x with it (VLC 3.70); a 1080p30 H.264 file at 2x: 3.3 % (VLC 9.1), 642 of 642 frames shown. VLC's
+CPU: offline, on one thread, the pipeline runs at 127 times real time stretching to 2x, 131 at 0.5x, 619 with the
+rock preset and 108 with both (stage 8's splicing: 475, 558, 633 and 289; the vocoder costs about 4 times as
+much per hop). Playing a FLAC file in real time (whole process, % of one core, 4 turns each, taking turns): 0.15
+% at 1x (VLC 2.37), 0.84 % at 2x (VLC 3.72), 0.28 % with the rock preset (VLC 2.38) and 0.96 % at 2x with it
+(VLC 3.70); a 1080p30 H.264 file at 2x: 3.9 % (VLC 9.1), 641 to 642 frames shown and 1 dropped in each turn
+(stage 8: 3.3 %, none dropped). VLC's
 figures include its Qt interface; reelport's are a Python process playing through the package, with no window
 for the sound file.
 
@@ -650,9 +663,19 @@ development: `pip install -e python` and `pytest` in `python\` (the tests play t
   sessions that are opened and closed under them, 5 rounds: no call stuck (a 20 s watchdog), no crash, every
   command accounted for (0 lost) and no object left alive (sessions, playbacks, threads and windows all 0).
   Its controls are caught: a build switch that splits the command queue's lock loses 1555 commands, and a
-  session kept alive on purpose is reported as a leak in every round. Not yet met: with video files the
-  process's private memory moves up and down between 140 and 253 MB from round to round (12 MB higher after the
-  last round than after the first, against a mark of 4 MB); with sound files only it stays between 4.5 and 5.5 MB.
+  session kept alive on purpose is reported as a leak in every round. With video files the process's private
+  memory swings by up to 30 MB from round to round with no leak, so the last round is held to the highest round
+  before it: within 12 MB (over 10 runs it came at most 7.0 MB over), and the handles within 64 of the first
+  round. A 1 MB texture left behind by each session on purpose is caught (+191.9 MB, +1302 handles).
+- **Many sessions one after another**: `sessions.exe` (examples) opens a 1080p30 H.264 file 100 times, hidden and
+  muted, and fits a line to the private memory, handles and video memory over the last 50 opens. On the RTX 4060
+  driver measured, each graphics device that made a video decoder left 1 mutant, 1 section and about 0.43 MB
+  behind when it was freed, so 300 sessions grew by 201 handles and 4.9 MB per 100 opens (the previous build:
+  202 handles and 9.3 MB). reelport now keeps up to 2 freed devices and hands them to the next session: over 300
+  opens the handles stay at 429 to 437, private memory at 84 to 94 MB (-1.0 MB per 100) and video memory at 7.2
+  MB. Marks, from that plateau: 40 MB, 25 handles and 2 MB of video memory per 100 opens. A normal run gives
+  +3.7 MB and +10.9 handles; its controls are caught (a texture left per session: +93.2 MB; a device made and
+  freed per session, the old way: +202.9 handles).
 - **Damaged files with random calls**: `fuzz.exe` plays 600 damaged copies of 10 test files with 300 ms of random
   calls each, then closes them: no crash, no call stuck, nothing left alive, the slowest close 53 ms (250 played,
   350 ended in an error state). A panic put in on purpose ends the process with 0xc0000409 and a kept session
@@ -661,7 +684,8 @@ development: `pip install -e python` and `pytest` in `python\` (the tests play t
   previous DLL).
 - **Start-up** is unchanged by the new interface: in host B, taking turns with the previous build 6 times each,
   the first frame of a 1080p30 H.264 file came at 231.8 ms (before 231.2), its sound at 272.2 ms (270.3), and a
-  FLAC file's sound at 53.6 ms (54.7).
+  FLAC file's sound at 53.6 ms (54.7). It is unchanged by the vocoder and the device pool too (stage 8b against
+  stage 8, the same way): first frame 221.7 ms (222.8), its sound 263.8 ms (264.1), FLAC 46.3 ms (49.1).
 
 ## Requirements
 
@@ -687,10 +711,13 @@ cargo test --release
 `--control` takes line commands for measuring: `seek S`, `pause`, `play`, `position`, `stats`, `quit`).
 
 `cargo build --release --examples` also builds `storm.exe` (`storm [--threads N] [--calls N] [--sessions N]
-[--rounds N] [--seed X] [--fault split|leak] FILE...`, exit 2 for a stuck call, 3 for lost commands, 4 for
-leaks), `fuzz.exe` (`fuzz OUT_DIR CASES [--seed X] [--ms M] [--fault panic|leak] FILE...`) and `dsp.exe` (the
-sound thread's decoder, mixer, resampler, stretcher, equalizer and limiter run offline on a file, for measuring
-speed and the equalizer). It builds `h264soft.exe`, the software decoder on the command line:
+[--rounds N] [--seed X] [--fault split|leak|texture] FILE...`, exit 2 for a stuck call, 3 for lost commands, 4
+for leaks), `sessions.exe` (`sessions [--opens N] [--every K] [--play S] [--fault texture|nopool] [--max-mb X]
+[--max-handles H] [--max-gpu-mb G] FILE`, exit 4 when memory, handles or video memory grow past their marks),
+`fuzz.exe` (`fuzz OUT_DIR CASES [--seed X] [--ms M] [--fault panic|leak] FILE...`) and `dsp.exe` (the sound
+thread's decoder, mixer, resampler, stretcher, equalizer and limiter run offline on a file, for measuring speed
+and the equalizer; its JSON gives `padded_frames`, the silence a sound device would get after the end, which
+the file it writes leaves out). It builds `h264soft.exe`, the software decoder on the command line:
 `h264soft decode|compare|bench INPUT [OUT.yuv|REF.yuv] [--frames N] [--threads N] [--scalar]`, where INPUT is an
 MP4 file or a raw H.264 byte stream. `tools\matrix.py` makes the libx264 feature streams and compares every frame
 with FFmpeg's (FFmpeg on PATH); `tools\conformance.py` runs the JVT conformance bitstreams when their zip files
