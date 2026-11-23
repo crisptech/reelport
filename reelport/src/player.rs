@@ -290,6 +290,23 @@ fn seconds(ns: i64) -> f64 {
     ns as f64 / 1e9
 }
 
+/// How many pictures at the front of `queue` the render loop takes now (the last one taken is shown, those
+/// before it are dropped): the ones due by `due`, except that a picture is still shown, and the next one left for
+/// the next refresh, when that next one would then be less than a frame past its time (a wait for the vertical
+/// blank that overran by a refresh leaves two due at once; the next refresh is `refresh` media seconds on). When
+/// the screen cannot keep up (or after a stall), pictures give way to the next. All times in media seconds;
+/// `newest`: every due picture but the newest is dropped (the stage 8b way, a test switch).
+fn due_count(queue: &VecDeque<Pic>, now: f64, due: f64, frame: f64, refresh: f64, newest: bool) -> usize {
+    let mut n = 0;
+    while queue.get(n).is_some_and(|p| p.pts <= due) {
+        if n > 0 && !newest && queue[n].pts > now + refresh - frame {
+            break;
+        }
+        n += 1;
+    }
+    n
+}
+
 /// Decoding state: the reader's position, the codec's bookkeeping, the decoder and the display queue.
 pub struct Stream {
     pub src: Source,
@@ -902,6 +919,7 @@ impl Playback {
     }
 
     fn run(&mut self, shared: &Shared, r: &mut render::Renderer, mut sound_pending: bool) -> Result<(), String> {
+        let mut vblanks = 0u32;
         loop {
             let (commands, resize, closing, sound) = {
                 let mut s = shared.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -980,12 +998,18 @@ impl Playback {
                 self.st.decode_next()?;
             }
             let now = self.clock.now();
+            // media seconds a second: the waits below are in wall time (a picture due 33 ms of media ahead is due
+            // in 8 ms at 4x)
+            let speed = shared.get_controls().speed.max(0.01);
+            let pace = if shared.flags & flags::TEST_MEDIA_PACING != 0 { 1.0 } else { speed };
             let mut presented = false;
             if self.clock.running() {
-                let due = now + self.vsync * 0.5;
+                let due = now + self.vsync * 0.5 * pace;
                 let mut pick: Option<Pic> = None;
                 let mut dropped = 0;
-                while self.st.queue.front().is_some_and(|p| p.pts <= due) {
+                let newest = shared.flags & flags::TEST_SHOW_NEWEST != 0;
+                let take = due_count(&self.st.queue, now, due, self.st.frame, self.vsync * pace, newest);
+                for _ in 0..take {
                     let next = self.st.queue.pop_front().unwrap();
                     if let Some(old) = pick.replace(next) {
                         self.st.dec.release(old.surface);
@@ -1005,7 +1029,6 @@ impl Playback {
             }
             let ended = self.st.eos && self.st.queue.is_empty();
             // the next picture was due and the decoder has not got it out: the one on screen is held
-            let speed = shared.get_controls().speed;
             let overdue = now - self.shown.pts > 1.5 * self.st.frame + self.vsync * speed;
             let held = self.clock.running() && !presented && !self.held_counted && self.st.queue.is_empty() && !self.st.eos && overdue;
             self.held_counted |= held;
@@ -1020,8 +1043,8 @@ impl Playback {
                 s.shown_pts = self.shown.pts;
             }
             crate::session::publish(shared);
-            // seconds until the next picture is due
-            let until_due = self.st.queue.front().map(|p| p.pts - (now + self.vsync * 0.5));
+            // seconds (wall time) until the next picture is due
+            let until_due = self.st.queue.front().map(|p| (p.pts - (now + self.vsync * 0.5 * pace)) / pace);
             if presented {
                 self.last_wait = None;
             } else if !self.clock.running() || ended {
@@ -1032,6 +1055,11 @@ impl Playback {
                 self.last_wait = None;
             } else {
                 if r.wait_vblank() {
+                    vblanks += 1;
+                    if shared.flags & flags::TEST_LATE_WAKE != 0 && vblanks.is_multiple_of(40) {
+                        r.wait_vblank();
+                        self.last_wait = None;
+                    }
                     let t = Instant::now();
                     if let Some(prev) = self.last_wait {
                         let d = (t - prev).as_secs_f64();
@@ -1198,6 +1226,7 @@ pub fn sound_thread(shared: Arc<Shared>) {
     let mut f = snd.format;
     shared.mark(&format!("sound device ready ({} Hz, {} channels, {})", f.rate, f.channels, if f.float { "float" } else { "integer" }));
     let mut pipe = crate::sound::Pipeline::new(track, f.rate, f.channels, f.mask);
+    pipe.stretch.start_onset = shared.flags & flags::TEST_START_ONSET != 0;
     let mut gen = shared.controls_gen.load(Ordering::Acquire);
     pipe.start_controls(shared.get_controls());
     if let Ok(mut s) = shared.stats.lock() {
@@ -1410,4 +1439,32 @@ pub fn sound_thread(shared: Arc<Shared>) {
         }
     }
     clock.pause();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn queue(pts: &[f64]) -> VecDeque<Pic> {
+        pts.iter().map(|&pts| Pic { surface: 0, pts, size: (16, 16) }).collect()
+    }
+
+    #[test]
+    fn a_picture_just_past_its_time_is_shown_not_dropped() {
+        let frame = 1.0 / 30.0;
+        let refresh = 4.0 / 169.0; // a 169 Hz screen at 4x, in media seconds
+        let q = queue(&[1.0, 1.0 + frame, 1.0 + 2.0 * frame]);
+        // a wait that overran by a refresh: 1.000 is 27 ms of media late and 1.0333 is due too
+        assert_eq!(due_count(&q, 1.0269, 1.0387, frame, refresh, false), 1);
+        assert_eq!(due_count(&q, 1.0269, 1.0387, frame, refresh, true), 2, "control: the stage 8b rule drops 1.000");
+        // 34 ms late (more than a frame): still shown, 1.0333 is then shown 24 ms late at the next refresh
+        assert_eq!(due_count(&q, 1.0342, 1.046, frame, refresh, false), 1);
+        // after a stall: 1.000 gives way, 1.0333 is shown and 1.0667 waits for the next refresh
+        assert_eq!(due_count(&q, 1.0657, 1.0775, frame, refresh, false), 2);
+        // a 60 Hz screen at 4x cannot show 120 pictures a second: 1.000 gives way
+        assert_eq!(due_count(&q, 1.0269, 1.0602, frame, 4.0 / 60.0, false), 2);
+        // nothing due, one due
+        assert_eq!(due_count(&q, 0.9, 0.95, frame, refresh, false), 0);
+        assert_eq!(due_count(&q, 0.998, 1.0098, frame, refresh, false), 1);
+    }
 }

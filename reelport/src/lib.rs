@@ -89,6 +89,19 @@ pub mod flags {
     /// Test switch for the session memory check: every session makes and frees its own graphics device (the
     /// stage 8 way) instead of taking one kept from a closed session.
     pub const TEST_NO_DEVICE_POOL: u32 = 1 << 27;
+    /// Test switch for the 2x dropped-picture check: the stretcher takes the first block of sound after a start
+    /// for an onset (the stage 8b way: the first hop plays at 1x and the next one at 3x when playing at 2x).
+    pub const TEST_START_ONSET: u32 = 1 << 26;
+    /// Test switch for the 4x dropped-picture check: the render loop waits by media time as if at 1x (the stage
+    /// 8b way: at 4x it slept four times too long and dropped a third of the pictures).
+    pub const TEST_MEDIA_PACING: u32 = 1 << 25;
+    /// Test switch for the dropped-picture check: of the pictures due when the render loop wakes, only the newest
+    /// is shown (the stage 8b way: a wait for the vertical blank that overran by a refresh dropped a picture).
+    pub const TEST_SHOW_NEWEST: u32 = 1 << 24;
+    /// Test switch for the dropped-picture check: every 40th wait for the vertical blank waits for one more
+    /// (the overrun that, with the stage 8b rule, dropped a picture now and then), so the check does not hang on
+    /// how busy the machine is.
+    pub const TEST_LATE_WAKE: u32 = 1 << 23;
 }
 
 pub enum Command {

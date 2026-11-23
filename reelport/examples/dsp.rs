@@ -10,14 +10,16 @@
 //!   dsp IN.wav OUT.wav [--rate 48000] [--channels 2] [--speed S] [--eq PRESET | --bands b1,...,b10]
 //!       [--preamp DB] [--volume V] [--changes T:S,T:S,...] [--eq-changes T:PRESET,...]
 //!       [--no-transients] [--no-limiter] [--no-glide] [--fault-band I:DB] [--restart-control]
-//!       [--resample-control S] [--timeline OUT.csv]
+//!       [--resample-control S] [--timeline OUT.csv] [--old-clock] [--start-onset]
 //!
 //! --timeline writes the media time line the sound clock would follow: one "output frame,media seconds,speed"
 //! line per segment.
 //! --changes / --eq-changes switch the speed / equalizer preset (or "off") at output times in seconds.
 //! Controls: --no-transients (the onset rule off), --restart-control (a speed change restarts the stretcher),
 //! --resample-control S (plain resampling to 1/S of the length: the pitch moves), --fault-band I:DB (band I's
-//! filter gain DB wrong), --no-limiter, --no-glide (equalizer changes at once, filter state reset).
+//! filter gain DB wrong), --no-limiter, --no-glide (equalizer changes at once, filter state reset),
+//! --old-clock (the stage 8b time line: the clock catches up with an onset frame over several hops),
+//! --start-onset (stage 8b: the first block after a start counts as an onset).
 
 use reelport::sound::{eq, Controls, Pipeline, Track};
 use std::io::Write;
@@ -117,6 +119,12 @@ fn run() -> Result<String, String> {
     }
     if args.iter().any(|a| a == "--no-glide") {
         pipe.eq.no_glide = true;
+    }
+    if args.iter().any(|a| a == "--old-clock") {
+        pipe.stretch.smooth_onsets = true;
+    }
+    if args.iter().any(|a| a == "--start-onset") {
+        pipe.stretch.start_onset = true;
     }
     if args.iter().any(|a| a == "--restart-control") {
         pipe.restart_on_change = true;

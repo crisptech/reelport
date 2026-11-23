@@ -258,6 +258,11 @@ pub struct Stretch {
     /// The last hop cut where the input ends (on by default; off, the stage 8 behaviour, is a test control: whole
     /// hops to the end, up to a hop of the last frame's fade after it).
     pub cut_end: bool,
+    /// Test control (the stage 8b time line): the drift smoothed at onset frames too, so the clock catches up
+    /// with an onset frame over several hops.
+    pub smooth_onsets: bool,
+    /// Test control (stage 8b): the first block after a start counts as an onset.
+    pub start_onset: bool,
     pub stats: StretchStats,
     target: Vec<f32>,
     region: Vec<f32>,
@@ -302,6 +307,8 @@ impl Stretch {
             floor: NONE,
             transients: true,
             cut_end: true,
+            smooth_onsets: false,
+            start_onset: false,
             stats: StretchStats::default(),
             target: Vec::new(),
             region: Vec::new(),
@@ -470,7 +477,11 @@ impl Stretch {
             }
             let mean = if self.energy.is_empty() { 0.0 } else { self.energy.iter().sum::<f64>() / self.energy.len() as f64 };
             let last = self.energy.back().copied().unwrap_or(0.0);
-            if e > floor && e > 8.0 * mean + floor && e > 8.0 * last && self.scanned - self.last_onset > (self.hs as i64 * 5) / 2 {
+            // an onset is a jump from the blocks before it: the first block after a start or a seek has none, so it
+            // is not one (stage 8b took it for one: the first frame then played at 1x and the next hop at 3x at
+            // 2x, which dropped a picture at the start of every 2x video; `start_onset` is that control)
+            let before = !self.energy.is_empty() || self.start_onset;
+            if before && e > floor && e > 8.0 * mean + floor && e > 8.0 * last && self.scanned - self.last_onset > (self.hs as i64 * 5) / 2 {
                 let mut loud = self.scanned;
                 for f in self.scanned..self.scanned + b {
                     if self.mono_at(f).abs() > self.mono_at(loud).abs() {
@@ -886,12 +897,18 @@ impl Stretch {
         self.prev_raw = raw;
         // the time line: this hop starts at the previous frame's centre; the media time given for it follows where
         // the frames really are (`drift`, smoothed: it moves by at most 0.9 of a hop's media per hop, so the media
-        // time never runs backwards nor faster than 1.9 x the speed). A vocoder frame within a sample of its
+        // time never runs backwards nor, off onsets, faster than 1.9 x the speed). A vocoder frame within a sample of its
         // nominal place is on it (it takes its phases from its own analysis, not its rounding).
+        // A frame on the nominal line (an onset frame and its continuation) puts the time line back on it at once:
+        // the onset is heard when the nominal line says, and the frames held clear of it before (up to a frame
+        // behind) must not leave the clock catching up through the onset (at 0.25x that took 8 hops: clicks
+        // heard 14 ms before the clock read their time). Only a jump forward is free; the media time still
+        // never runs backwards.
         let off = a as f64 - nominal;
         let off = if on_line || (!raw && off.abs() < 1.0) { 0.0 } else { off };
         let step = 0.9 * self.speed * hs as f64;
-        let drift = self.drift + (off - self.drift).clamp(-step, step);
+        let up = if on_line && !self.smooth_onsets { f64::INFINITY } else { step };
+        let drift = self.drift + (off - self.drift).clamp(-step, up);
         let next = nominal + hs as f64 + drift;
         let speed = (next - at) / hs as f64;
         let mut hop = Hop { frames: self.hs, at, speed };
@@ -936,9 +953,15 @@ mod tests {
     }
 
     pub fn run_with(input: &[f32], ch: usize, speed: f64, transients: bool, cut_end: bool) -> (Vec<f32>, Vec<Hop>, StretchStats) {
+        run_set(input, ch, speed, |s| {
+            s.transients = transients;
+            s.cut_end = cut_end;
+        })
+    }
+
+    pub fn run_set(input: &[f32], ch: usize, speed: f64, set: impl Fn(&mut Stretch)) -> (Vec<f32>, Vec<Hop>, StretchStats) {
         let mut s = Stretch::new(48000, ch);
-        s.transients = transients;
-        s.cut_end = cut_end;
+        set(&mut s);
         s.start(0, speed);
         let mut out = Vec::new();
         let mut hops = Vec::new();
@@ -1120,5 +1143,47 @@ mod tests {
             let bad: Vec<(usize, f32)> = peaks.iter().filter(|&&p| (out[p] - 0.8).abs() >= 1e-6).map(|&p| (p, out[p])).collect();
             assert!(bad.is_empty(), "{speed}: a click came out weighted {bad:?} {st:?}");
         }
+    }
+
+    /// Each click is heard when the time line (what the sound clock follows) reads its input time: within 2 ms at
+    /// every speed. The control (the stage 8b smoothing at onset frames) must miss at 0.25x.
+    #[test]
+    fn clicks_are_heard_when_the_clock_reads_them() {
+        let mut x: Vec<f32> = (0..48000 * 3).map(|i| ((i * 7919 + 13) % 2001) as f32 / 2001.0 * 0.002 - 0.001).collect();
+        let clicks: Vec<usize> = (0..11).map(|k| k * 12000 + 9000).collect();
+        for &c in &clicks {
+            x[c] = 0.8;
+            x[c + 1] = -0.6;
+        }
+        let worst = |speed: f64, smooth: bool| {
+            let (out, hops, _) = run_set(&x, 1, speed, |s| s.smooth_onsets = smooth);
+            let mut worst = 0.0f64;
+            for &c in &clicks {
+                // the output frame at which the time line reaches the click's input frame
+                let (mut o, mut clock) = (0usize, None);
+                for h in &hops {
+                    let end = h.at + h.frames as f64 * h.speed;
+                    if (h.at..end).contains(&(c as f64)) {
+                        clock = Some(o as f64 + (c as f64 - h.at) / h.speed);
+                        break;
+                    }
+                    o += h.frames;
+                }
+                let clock = clock.expect("the time line reaches every click");
+                let heard = (0..out.len()).filter(|&i| out[i] > 0.4).min_by_key(|&i| (i as f64 - clock).abs() as i64).unwrap();
+                let ms = (heard as f64 - clock) / 48.0;
+                if ms.abs() > worst.abs() {
+                    worst = ms;
+                }
+            }
+            worst
+        };
+        for speed in [0.25, 0.5, 1.5, 2.0, 4.0] {
+            let w = worst(speed, false);
+            assert!(w.abs() <= 2.0, "{speed}x: a click {w:.2} ms from the clock");
+        }
+        let control = worst(0.25, true);
+        println!("control (smoothed at onsets) at 0.25x: worst {control:.2} ms");
+        assert!(control.abs() > 5.0, "the control did not miss: {control:.2} ms");
     }
 }
