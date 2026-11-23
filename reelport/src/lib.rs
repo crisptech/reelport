@@ -18,6 +18,7 @@
 
 pub mod av1;
 pub mod avi;
+pub mod mpeg;
 pub mod clock;
 pub mod demux;
 pub mod dxva;
@@ -106,6 +107,9 @@ pub mod flags {
     /// Test switch for the AVI picture-period check: pictures are a chunk apart (the first stage 9a way: in a
     /// file with a 1/600 s time scale the pictures of a group crowded together and half of them were dropped).
     pub const TEST_AVI_CHUNK_PERIOD: u32 = 1 << 22;
+    /// Test switch for the MPEG playback check's control: pictures timed by their decoding times, not their
+    /// presentation times (out of order where there are B-pictures: pictures are dropped).
+    pub const TEST_MPEG_DTS: u32 = 1 << 21;
 }
 
 pub enum Command {

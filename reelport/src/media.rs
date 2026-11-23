@@ -3,7 +3,7 @@
 //! are opened to find out, so the rate and channels are the decoder's). The session API's track, chapter and
 //! media-info calls read this. Portable: no Windows types.
 
-use crate::{avi, demux, mkv, mp4, sound};
+use crate::{avi, demux, mkv, mp4, mpeg, sound};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
@@ -138,6 +138,9 @@ pub fn probe(path: &Path) -> Result<Media> {
         }
         io(f.seek(SeekFrom::Start(0)))?;
     }
+    if !(n == 8 && &head[4..8] == b"ftyp") && demux::is_mpeg(&mut f)? {
+        return probe_mpeg(path, &mut f);
+    }
     if !sound::is_sound_file(path) {
         // an MP4 file without an ftyp box
         if let Ok(m) = probe_mp4(path, &mut f) {
@@ -201,6 +204,71 @@ fn probe_avi<R: Read + Seek>(path: &Path, r: &mut R) -> Result<Media> {
             t.default = !sound_seen && !s.disabled() && t.playable;
             sound_seen |= t.default;
             out.duration = out.duration.max(s.header_seconds());
+        }
+        out.tracks.push(t);
+    }
+    Ok(out)
+}
+
+fn probe_mpeg<R: Read + Seek>(path: &Path, r: &mut R) -> Result<Media> {
+    // a file up to FULL_SCAN is read whole, so the note counts all of its damage
+    let m = mpeg::read_with(r, true)?;
+    let prog = m.programs.first().map(|p| p.number);
+    let mut out = Media { container: m.container().into(), note: m.note(), ..Default::default() };
+    let (mut video_seen, mut sound_seen) = (false, false);
+    for (si, s) in m.streams.iter().enumerate() {
+        let kind = match s.es.kind() {
+            mpeg::Kind::Video => Kind::Video,
+            mpeg::Kind::Audio => Kind::Sound,
+            mpeg::Kind::Other => continue,
+        };
+        let mine = Some(s.program) == prog;
+        if mine {
+            out.duration = out.duration.max(m.seconds(s));
+        }
+        let mut t = TrackInfo::new(kind, s.number());
+        t.language = s.language.clone();
+        if m.programs.len() > 1 {
+            t.name = format!("program {}", s.program);
+        }
+        t.codec = s.es.name().into();
+        if let Some(why) = s.refusal() {
+            t.why = why;
+        } else if kind == Kind::Video {
+            t.fps = if s.period > 0 { mpeg::TICKS as f64 / s.period as f64 } else { 0.0 };
+            // the size from the first keyframe's sequence parameter set
+            let mut v = mpeg::VideoTrack::open(&m, si);
+            match v.next(r)? {
+                Some(a) => {
+                    t.playable = true;
+                    for u in avi::annexb_units(&a.au.data) {
+                        match (s.es, u.first()) {
+                            (mpeg::Es::H264, Some(b)) if b & 0x1F == 7 => {
+                                if let Ok(p) = crate::h264::parse_sps(u) {
+                                    (_, _, t.width, t.height) = p.visible();
+                                }
+                            }
+                            (mpeg::Es::Hevc, Some(b)) if (b >> 1) & 0x3F == 33 => {
+                                if let Ok(p) = crate::hevc::parse_sps(u) {
+                                    let (l, r, tp, bt) = p.crop;
+                                    (t.width, t.height) = (p.width.saturating_sub(l + r), p.height.saturating_sub(tp + bt));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                None => t.why = "the stream has no keyframe".into(),
+            }
+        } else {
+            sound_track(path, Some(s.number()), &mut t);
+        }
+        if kind == Kind::Video {
+            t.default = mine && !video_seen && t.playable;
+            video_seen |= t.default;
+        } else {
+            t.default = mine && !sound_seen && t.playable;
+            sound_seen |= t.default;
         }
         out.tracks.push(t);
     }

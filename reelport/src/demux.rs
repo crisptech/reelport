@@ -1,8 +1,8 @@
-//! One video track of an MP4, Matroska/WebM or AVI file, read in decoding order: the codec and its decoder
-//! configuration, then each frame's data with its presentation time (nanoseconds) and keyframe flag, and
-//! seeking to the keyframe at or before a time. Portable: no Windows types.
+//! One video track of an MP4, Matroska/WebM, AVI or MPEG (transport stream, program stream) file, read in
+//! decoding order: the codec and its decoder configuration, then each frame's data with its presentation time
+//! (nanoseconds) and keyframe flag, and seeking to the keyframe at or before a time. Portable: no Windows types.
 
-use crate::{avi, mkv, mp4};
+use crate::{avi, mkv, mp4, mpeg};
 use std::io::{Read, Seek, SeekFrom};
 
 pub type Result<T> = std::result::Result<T, String>;
@@ -52,11 +52,17 @@ pub struct Video {
     pub chunk: f64,
 }
 
+/// Octets read from the start of a file to tell an MPEG stream (junk before its first packet allowed).
+pub const SNIFF: usize = 64 << 10;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Packet {
     /// Presentation time, nanoseconds.
     pub pts: i64,
     pub key: bool,
+    /// The time is the file's own for this frame; false when it is a decoding time (AVI) or an estimate (an MPEG
+    /// access unit without a PTS): with `Video::derive_pts` the player places the picture by its order.
+    pub exact: bool,
 }
 
 pub enum Demuxer {
@@ -65,6 +71,8 @@ pub enum Demuxer {
     /// `stream`: index into `avi.streams`; `next`: the next chunk; `lengths`: the chunks are already length-prefixed
     /// (avc1 with an avcC), else Annex B (start codes, turned into 4-octet lengths); `frame_ns`: one frame.
     Avi { avi: Box<avi::Avi>, stream: usize, next: usize, lengths: bool, frame_ns: f64 },
+    /// `pending`: the first keyframe, read at open for its parameter sets.
+    Mpeg { m: Box<mpeg::Mpeg>, v: Box<mpeg::VideoTrack>, pending: Option<mpeg::VideoAu> },
 }
 
 /// Matroska codec IDs of the video codecs played, as the files carry them.
@@ -99,14 +107,17 @@ impl Demuxer {
 
     /// As open, with the video track chosen by its number (MP4 track ID, Matroska TrackNumber; None: the first).
     pub fn open_choice<R: Read + Seek>(r: &mut R, choice: Option<u64>) -> Result<(Demuxer, Video)> {
-        let mut magic = [0u8; 4];
+        let mut magic = [0u8; 8];
         r.seek(SeekFrom::Start(0)).map_err(|e| format!("can't read the file: {e}"))?;
         let n = r.read(&mut magic).map_err(|e| format!("can't read the file: {e}"))?;
-        if n == 4 && u32::from_be_bytes(magic) == mkv::id::EBML {
+        if n >= 4 && u32::from_be_bytes(magic[..4].try_into().unwrap()) == mkv::id::EBML {
             return Self::open_mkv(r, choice);
         }
-        if n == 4 && &magic == b"RIFF" {
+        if n >= 4 && &magic[..4] == b"RIFF" {
             return Self::open_avi(r, choice);
+        }
+        if !(n == 8 && &magic[4..8] == b"ftyp") && is_mpeg(r)? {
+            return Self::open_mpeg(r, choice);
         }
         let movie = mp4::read(r)?;
         let pick = match choice {
@@ -133,6 +144,63 @@ impl Demuxer {
             chunk: track.frame_seconds(),
         };
         Ok((Demuxer::Mp4 { track: Box::new(track), next: 0 }, video))
+    }
+
+    fn open_mpeg<R: Read + Seek>(r: &mut R, choice: Option<u64>) -> Result<(Demuxer, Video)> {
+        let m = mpeg::read(r)?;
+        let first = m.programs.first().map(|p| p.number);
+        let video = |s: &&mpeg::Stream| s.es.kind() == mpeg::Kind::Video;
+        let pick = match choice {
+            Some(c) => m.streams.iter().position(|s| video(&s) && s.number() == c),
+            None => m.streams.iter().position(|s| video(&s) && Some(s.program) == first).or_else(|| m.streams.iter().position(|s| video(&s))),
+        };
+        let Some(si) = pick else { return Err("no video track".into()) };
+        let s = m.streams[si].clone();
+        if let Some(why) = s.refusal() {
+            return Err(why);
+        }
+        let codec = if s.es == mpeg::Es::Hevc { Codec::Hevc } else { Codec::H264 };
+        let mut v = mpeg::VideoTrack::open(&m, si);
+        let first = v.next(r)?.ok_or("the video stream has no keyframe")?;
+        let units = avi::annexb_units(&first.au.data);
+        let (config, (width, height)) = match codec {
+            Codec::H264 => {
+                let of = |t: u8| units.iter().filter(|u| u.first().is_some_and(|b| b & 0x1F == t)).copied().collect::<Vec<&[u8]>>();
+                let (sps, pps) = (of(7), of(8));
+                let config = avi::make_avcc(&sps, &pps).ok_or("the H.264 stream's first keyframe has no sequence and picture parameter sets")?;
+                let size = crate::h264::parse_sps(sps[0]).map(|p| {
+                    let (_, _, w, h) = p.visible();
+                    (w, h)
+                });
+                (config, size.unwrap_or((0, 0)))
+            }
+            _ => {
+                let of = |t: u8| units.iter().filter(|u| u.first().is_some_and(|b| (b >> 1) & 0x3F == t)).copied().collect::<Vec<&[u8]>>();
+                let (vps, sps, pps) = (of(32), of(33), of(34));
+                let config = mpeg::make_hvcc(&vps, &sps, &pps).ok_or("the HEVC stream's first keyframe has no parameter sets")?;
+                let size = crate::hevc::parse_sps(sps[0]).map(|p| {
+                    let (l, r, t, b) = p.crop;
+                    (p.width.saturating_sub(l + r), p.height.saturating_sub(t + b))
+                });
+                (config, size.unwrap_or((0, 0)))
+            }
+        };
+        let frame = s.period as f64 / mpeg::TICKS as f64;
+        let video = Video {
+            codec,
+            tag: format!("{} (stream type 0x{:02x})", s.es.name(), s.stream_type),
+            config,
+            width,
+            height,
+            frame,
+            duration: m.seconds(&s),
+            matrix: None,
+            full_range: None,
+            container: m.container(),
+            derive_pts: true,
+            chunk: frame,
+        };
+        Ok((Demuxer::Mpeg { m: Box::new(m), v: Box::new(v), pending: Some(first) }, video))
     }
 
     fn open_mkv<R: Read + Seek>(r: &mut R, choice: Option<u64>) -> Result<(Demuxer, Video)> {
@@ -280,9 +348,9 @@ impl Demuxer {
                     mp4::read_sample(r, &s, &mut tmp)?;
                     buf.extend_from_slice(&tmp);
                 }
-                Ok(Some(Packet { pts: (s.pts as i128 * 1_000_000_000 / track.timescale.max(1) as i128) as i64, key: s.key }))
+                Ok(Some(Packet { pts: (s.pts as i128 * 1_000_000_000 / track.timescale.max(1) as i128) as i64, key: s.key, exact: true }))
             }
-            Demuxer::Mkv { m, walker } => Ok(walker.read(r, m, buf)?.map(|f| Packet { pts: f.time, key: f.key })),
+            Demuxer::Mkv { m, walker } => Ok(walker.read(r, m, buf)?.map(|f| Packet { pts: f.time, key: f.key, exact: true })),
             Demuxer::Avi { avi, stream, next, lengths, frame_ns } => {
                 let s = &avi.streams[*stream];
                 let mut tmp = Vec::new();
@@ -308,8 +376,19 @@ impl Demuxer {
                         avi::annexb_to_lengths(&tmp[8..], buf);
                     }
                     let pts = ((s.start as f64 + at as f64) * *frame_ns).round() as i64;
-                    return Ok(Some(Packet { pts, key: c.key }));
+                    return Ok(Some(Packet { pts, key: c.key, exact: false }));
                 }
+            }
+            Demuxer::Mpeg { v, pending, .. } => {
+                let a = match pending.take() {
+                    Some(a) => a,
+                    None => match v.next(r)? {
+                        Some(a) => a,
+                        None => return Ok(None),
+                    },
+                };
+                avi::annexb_to_lengths(&a.au.data, buf);
+                Ok(Some(Packet { pts: (a.pts as i128 * 1_000_000_000 / mpeg::TICKS as i128) as i64, key: a.au.key, exact: a.exact }))
             }
         }
     }
@@ -341,6 +420,21 @@ impl Demuxer {
                 *next = k;
                 Ok(time(k))
             }
+            Demuxer::Mpeg { v, pending, .. } => {
+                *pending = None;
+                match v.seek(r, (seconds * mpeg::TICKS as f64).round() as i64)? {
+                    Some(t) => Ok(t as f64 / mpeg::TICKS as f64),
+                    None => Err("the video track has no keyframe".into()),
+                }
+            }
+        }
+    }
+
+    /// The playback check's control (flags::TEST_MPEG_DTS): an MPEG file's pictures timed by their decoding
+    /// times (out of order where there are B-pictures, so pictures are dropped).
+    pub fn test_decode_times(&mut self) {
+        if let Demuxer::Mpeg { v, .. } = self {
+            v.decode_times = true;
         }
     }
 
@@ -360,8 +454,35 @@ impl Demuxer {
                 let s = &avi.streams[*stream];
                 format!("{}, {} frames, {} keyframes", avi.describe(), s.chunks.len(), s.chunks.iter().filter(|c| c.key && c.size > 0).count())
             }
+            Demuxer::Mpeg { m, .. } => {
+                let note = m.note();
+                let base = format!("{}, seeking by bisection on the time stamps (no index)", m.container());
+                if note.is_empty() {
+                    base
+                } else {
+                    format!("{base}; {note}")
+                }
+            }
         }
     }
+}
+
+/// Whether the file is an MPEG transport stream or program stream (by its first `SNIFF` octets).
+pub fn is_mpeg<R: Read + Seek>(r: &mut R) -> Result<bool> {
+    let mut head = vec![0u8; SNIFF];
+    r.seek(SeekFrom::Start(0)).map_err(|e| format!("can't read the file: {e}"))?;
+    let mut n = 0;
+    while n < head.len() {
+        match r.read(&mut head[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(format!("can't read the file: {e}")),
+        }
+    }
+    head.truncate(n);
+    r.seek(SeekFrom::Start(0)).map_err(|e| format!("can't read the file: {e}"))?;
+    Ok(mpeg::sniff(&head))
 }
 
 #[cfg(test)]

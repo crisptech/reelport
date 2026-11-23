@@ -326,9 +326,12 @@ pub struct Stream {
     pub frame: f64,
     /// The size of the picture in each surface, when it is not the decoder's visible size (VP9).
     sizes: Vec<(u32, u32)>,
-    /// Files with decoding times only (AVI): the last IDR picture's decoding time and picture order count, which
-    /// the later pictures' presentation times count from (two counts a frame).
+    /// Files with decoding times only (AVI) or with presentation times on some pictures only (MPEG): the last IDR
+    /// picture's decoding time, or the last picture's own presentation time, and its picture order count, which
+    /// the later pictures' presentation times count from (H.264: two counts a frame; HEVC: one).
     anchor: Option<(i64, i32)>,
+    /// The frame being decoded came with its own presentation time (`demux::Packet::exact`).
+    exact: bool,
 }
 
 impl Stream {
@@ -349,6 +352,7 @@ impl Stream {
             frame,
             sizes: Vec::new(),
             anchor: None,
+            exact: false,
         }
     }
 
@@ -412,12 +416,18 @@ impl Stream {
     pub fn decode_next(&mut self) -> Result<Option<Pic>, String> {
         loop {
             let (mut buf, tag) = match self.src.first.take() {
-                Some(f) => f,
+                Some(f) => {
+                    self.exact = false;
+                    f
+                }
                 None => {
                     let mut buf = std::mem::take(&mut self.buf);
                     buf.clear();
                     match self.src.demux.next(&mut self.src.file, &mut buf)? {
-                        Some(p) => (buf, p.pts),
+                        Some(p) => {
+                            self.exact = p.exact;
+                            (buf, p.pts)
+                        }
                         None => {
                             self.buf = buf;
                             if !self.eos {
@@ -460,10 +470,10 @@ impl Stream {
                 let (out, rel) = (done.output.iter().map(|f| (f.id, f.tag)).collect(), done.released);
                 self.take(out, rel);
                 if self.src.video.derive_pts {
-                    // the decoding time of the IDR picture is its presentation time; the others are placed by their
-                    // picture order count from it
+                    // the decoding time of the IDR picture is its presentation time (a picture with its own
+                    // presentation time likewise); the others are placed by their picture order count from it
                     let poc = cur.top_poc.min(cur.bottom_poc);
-                    if cur.idr || self.anchor.is_none() {
+                    if self.exact || cur.idr || self.anchor.is_none() {
                         self.anchor = Some((tag, poc));
                     }
                     let (t0, p0) = self.anchor.unwrap_or((tag, poc));
@@ -503,6 +513,14 @@ impl Stream {
                     self.skipped += 1;
                     return Ok(None);
                 };
+                if self.src.video.derive_pts {
+                    // as for H.264, with one picture order count a frame
+                    if self.exact || pic.nal.is_irap() || self.anchor.is_none() {
+                        self.anchor = Some((tag, cur.poc));
+                    }
+                    let (t0, p0) = self.anchor.unwrap_or((tag, cur.poc));
+                    tag = t0 + ((cur.poc - p0) as f64 * self.frame * 1e9).round() as i64;
+                }
                 let id = self.dec.acquire().ok_or("no free decode surface")?;
                 if let Err(e) = self.dec.decode_hevc(&pic, &cur, id) {
                     self.dec.release(id);
@@ -632,6 +650,9 @@ fn hevc_shape(sps: &hevc::Sps) -> (u32, u32, u32) {
 pub fn stream_for(dev: &render::Device, mut src: Source, f: u32) -> Result<Stream, String> {
     if f & flags::TEST_AVI_CHUNK_PERIOD != 0 && src.video.derive_pts {
         src.video.frame = src.video.chunk;
+    }
+    if f & flags::TEST_MPEG_DTS != 0 {
+        src.demux.test_decode_times();
     }
     let mut why = String::new();
     let sps = match &src.book {
