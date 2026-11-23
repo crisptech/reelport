@@ -2,7 +2,7 @@
 
 A media library for playing sound and video on Windows without FFmpeg, for Latheport 2.0.
 
-**Status: M6 stage 3, four video codecs in three containers.** reelport plays **H.264, HEVC, AV1 and VP9 video
+**Status: M6 stage 6, four video codecs in three containers, and six sound codecs.** reelport plays **H.264, HEVC, AV1 and VP9 video
 in MP4, Matroska (.mkv) and WebM**: its own MP4 and Matroska readers, its own H.264, HEVC, AV1 and VP9 bookkeeping,
 and
 
@@ -24,8 +24,9 @@ reelport reads and decodes sound itself:
   with its channel mask), native FLAC (with or without an ID3 tag in front), Ogg (RFC 3533: pages checked by
   their CRC, packets across pages, damaged pages skipped, seeking by bisection on the granule position) with
   Vorbis, FLAC or Opus (RFC 7845: pre-skip, end trimming by the last granule position, output gain, seeking
-  80 ms early), and the sound tracks of Matroska/WebM (FLAC, Vorbis, Opus, PCM; CodecDelay, SeekPreRoll and
-  DiscardPadding are honoured) and MP4 (FLAC and Opus; the edit list's start and end are honoured).
+  80 ms early), MP3 and ADTS AAC files, and the sound tracks of Matroska/WebM (FLAC, Vorbis, Opus, PCM, AAC,
+  MP3; CodecDelay, SeekPreRoll and DiscardPadding are honoured) and MP4 (FLAC, Opus, AAC, MP3; the edit list's
+  start and end are honoured).
 - **Decoders**: PCM; FLAC from RFC 9639 (every subframe type, fixed orders 0 to 4, linear prediction of orders
   1 to 32, wasted bits, the three stereo decorrelations, 4 to 32 bits, 1 to 8 channels, CRC-8 and CRC-16
   checked); Vorbis I from the Xiph.Org specification (floor 1, residues 0 to 2, coupling, inverse MDCT through
@@ -33,7 +34,8 @@ reelport reads and decodes sound itself:
   CELT and hybrid frames, mono and stereo, every frame size from 2.5 to 60 ms, all four packet codes (up to
   120 ms a packet), the mode transitions with their redundant frames, and up to 8 channels in channel mapping
   families 0 and 1 (Vorbis order, given out in WAVE order). Floor 0 Vorbis streams and Opus mapping families
-  other than 0 and 1 (ambisonics, unnamed channels) are refused. AAC, MP3, AC-3 and DTS are not decoded yet.
+  other than 0 and 1 (ambisonics, unnamed channels) are refused. AAC and MP3 are decoded by Windows Media
+  Foundation (see below). AC-3 and DTS are not decoded yet.
 - **Accuracy**: PCM and FLAC are bit-exact with FFmpeg's decoders and Vorbis is within 3.6e-7 of full scale
   (SNR 135.7 dB or better) over 118 test files, whole and after a seek. Opus against FFmpeg's libopus decoder
   (float output) on 56 files made with FFmpeg's libopus encoder (every mode, bandwidth and frame size, mono,
@@ -42,25 +44,107 @@ reelport reads and decodes sound itself:
   them (quality 95.4 % or more, 99.3 % or more without DTX), SILK-only files are bit-exact, the others are within
   1.2e-5 of full scale (SNR 99.4 dB or better); 7 seeks match too. Controls that must fail do: the output 2.5 ms
   late, one SILK step and one CELT step broken on purpose, and a wrong channel order.
+- **Opus conformance**: the 12 official test vectors of RFC 8251 pass `opus_compare` both ways, stereo against
+  the `.dec` files (quality 99.25 % or more, 4 of them bit-exact) and mono against the `m.dec` files (96.17 % or
+  more), and the decoder's final range coder state matches the encoder's on every packet where the reference
+  checks it (20063 packets a mode, 0 wrong). A mono downmix leaves out CELT's phase inversion, as RFC 8251
+  section 10 allows; with the inversion the mono files fail (quality 39.2 %). Controls that must fail do: a SILK
+  fault and a CELT fault fail 9 of the 12 vectors each (the other 3 do not use that part), the output 2.5 ms
+  late fails all 12, and a copy with one range value changed is caught.
 - **Lost Opus frames** are concealed. SILK frames are concealed as the RFC's reference decoder does (identical to
   libopus's output, or within 4e-3 of full scale where libopus differs, and identical again two frames on); CELT
   frames by shaped noise, the simplest concealment the RFC allows, where libopus extrapolates the pitch, so a
   lost CELT frame sounds different and the difference fades over a few frames. In-band FEC data is read past, not
   used to rebuild a lost packet.
-- **Opus in MP4** (`Opus` sample entry, `dOps` box) is read as FFmpeg writes it: the layout (OpusHead's fields,
-  big-endian, after a version octet, without the magic) was worked out from FFmpeg's files, not from the
-  encapsulation specification, which was not at hand.
-- **Damaged files**: 20000 damaged copies of fourteen small sound files (WAV, FLAC, Ogg, Matroska, WebM, MP4;
-  six of them Opus) decode, seek and play through the mixer and resampler with no crash, no lost samples and
-  none slower than 2 s.
+- **Opus in MP4** (`Opus` sample entry, `dOps` box) is read as the Opus in ISOBMFF encapsulation (version 0.6.8)
+  says: a `dOps` box of a version other than 0 is refused without reading further, the edit list (not the
+  PreSkip field, which is informative there) decides where the sound starts and ends, a track with no edit list
+  ends where its last sample's duration says, and a seek starts as far back as the `roll` sample group asks
+  (or 80 ms, whichever is earlier).
+- **Damaged files**: 20000 damaged copies of 21 small sound files (WAV, FLAC, Ogg, Matroska, WebM, MP4, MP3,
+  ADTS; six of them Opus, seven AAC or MP3) decode, seek and play through the mixer and resampler with no crash,
+  no lost samples, no leak and none slower than 2 s (13000 played to the end, 7000 refused with a message).
 - **Playback**: the sound is mixed to the device's channels (centre and surrounds folded in at -3 dB, LFE
   dropped when the device has none) and resampled to the device's rate by a polyphase windowed-sinc filter
   (flat to 0.01 dB up to 20 kHz between 44.1 and 48 kHz, aliases below -90 dB), then written into the WASAPI
   stream that is the clock: pictures follow the sound device. The device's own format is used and never
   changed. A file with no sound reelport decodes plays against silence, as before.
-- **Sound files** (WAV, FLAC, Ogg, and Matroska, WebM or MP4 files with sound and no video) play without a
-  graphics device: the window opens and the sound starts
-  about 30 to 40 ms after `rp_quickstart`.
+- **Sound files** (WAV, FLAC, Ogg, MP3, ADTS AAC, and Matroska, WebM or MP4 files with sound and no video, .m4a
+  among them) play without a graphics device: the window opens and the sound starts about 30 to 40 ms after
+  `rp_quickstart` (FLAC 34.9 ms, MP3 37.8 ms, AAC 40.3 ms in one measurement; opening a Media Foundation
+  decoder takes about 6 ms of that).
+
+### AAC and MP3 through Windows Media Foundation
+
+reelport reads AAC and MP3 itself (the containers, the frames, the tags, the encoder delay and padding, seeking)
+and hands the compressed frames to the AAC and MP3 decoders that come with Windows (Media Foundation transforms,
+called through their documented COM interfaces; no crates). Media Foundation decodes; reelport decides what is
+played.
+
+| Format | Containers | Read by reelport | Decoded by |
+|---|---|---|---|
+| AAC LC, 8 to 48 kHz, 1 to 6 channels (mono to 5.1) | MP4/M4A (`esds`), Matroska/WebM (`A_AAC`), ADTS (.aac) | AudioSpecificConfig, edit list, CodecDelay, ADTS headers (7 and 9 octets) | Windows' AAC decoder |
+| HE-AAC v1 and v2 (SBR, PS) | same | the configuration (explicit and backward-compatible signalling) | Windows' AAC decoder; not tested here |
+| MP3 (MPEG-1, 2 and 2.5 layer III), CBR and VBR | .mp3, MP4 (`mp4a`, 0x6B and 0x69), Matroska (`A_MPEG/L3`) | frame sync (also after junk), ID3v2 and ID3v1 (and APE) tags, Xing/Info, LAME and VBRI headers, LAME encoder delay and padding, seeking | Windows' MP3 decoder |
+
+- **Gapless**: the length played matches FFmpeg's on every test file. MP3 with a LAME tag starts 529 samples
+  after the tag's encoder delay and ends at its padding, as FFmpeg does; MP3 without a tag is played whole.
+  Where FFmpeg differs from what a file says (it misses the Info tag of an MP3 with junk before its first
+  frame), the file's own fields decide.
+- **Refused with a message**: AAC above 48 kHz, more than 6 channels or channel configurations other than 1 to
+  6 (Windows' decoder does not take them, and channel configuration 12 crashed it, so reelport checks every
+  configuration before it reaches the decoder: all 65536 two-octet configurations were tried, 120 reach it),
+  AAC object types other than LC (with or without SBR and PS), and MP3 layers I and II and free-format MP3.
+- **Without Media Foundation** (the N and KN editions of Windows without the Media Feature Pack), AAC and MP3
+  files are refused with "Windows Media Foundation is not available on this PC (Windows N editions need the
+  Media Feature Pack), so AAC and MP3 sound cannot be played", which `rp_stats` gives as the reason there is no
+  sound; the file still opens and a video with such a sound track plays without sound, with no crash.
+  Nothing else needs Media Foundation, and it is loaded only when an AAC or MP3 track is opened. The
+  test-only switch `REELPORT_TEST_NO_MEDIA_FOUNDATION=1` makes reelport act as if it were missing.
+- **How the layouts were worked out**: the standards were not at hand, so the layouts were inferred black-box
+  from files FFmpeg writes (libmp3lame, libshine, its AAC encoder, its MP3, MP4 and Matroska muxers) and from
+  FFmpeg's own reading of them (packet and frame listings, decoded lengths): the MP3 and ADTS frame headers, the
+  Xing/Info tag and its LAME extension (with its CRC), the VBRI header, the `esds` box, and FFmpeg's trimming.
+  The AudioSpecificConfig fields read are the ones Microsoft's page on its AAC decoder names. Everything is
+  checked by decoding against FFmpeg; nothing was taken from any decoder's or muxer's source. The documents that
+  would settle it are ISO/IEC 11172-3 and 13818-3 (MP3) and 14496-3 and 14496-1 (AAC and its MP4 boxes), all
+  paid; the free descriptions are the LAME project's "Mp3 Info Tag rev 1 specifications" page for the LAME tag
+  and the many public descriptions of the MPEG audio frame header.
+- **Accuracy** against FFmpeg's own decoders (float output) on 67 test files, pass marks set before the run:
+  SNR 60 dB or more and the largest difference 2^-8 of full scale or less.
+
+  | Group | Files | Passed | Worst SNR | Largest difference |
+  |---|---|---|---|---|
+  | AAC LC, 8 to 48 kHz | 9 | 9 | 135.8 dB | 1.5e-7 |
+  | AAC LC, 1 to 6 channels | 7 | 7 | 136.1 dB | 1.2e-7 |
+  | AAC LC, 32 to 320 kbit/s | 6 | 6 | 135.8 dB | 1.7e-7 |
+  | AAC LC in M4A, MP4, ADTS, Matroska | 5 | 5 | 135.9 dB | 1.2e-7 |
+  | MP3 CBR | 7 | 7 | 74.3 dB | 3.1e-5 |
+  | MP3 VBR | 5 | 5 | 74.7 dB | 3.1e-5 |
+  | MP3 8 to 48 kHz (MPEG-1, 2 and 2.5) | 8 | 8 | 75.1 dB | 3.1e-5 |
+  | MP3 mono, stereo, joint stereo | 3 | 3 | 75.0 dB | 3.1e-5 |
+  | MP3 with ID3 tags, without Xing, after junk | 3 | 3 | 74.7 dB | 3.1e-5 |
+  | MP3 from a second encoder (shine) | 2 | 2 | 76.5 dB | 3.1e-5 |
+  | MP3 in MP4 and Matroska | 3 | 3 | 74.7 dB | 3.1e-5 |
+  | AAC above 48 kHz and 7.1 (must be refused) | 4 | 4 refused | | |
+  | 10 seeks (AAC and MP3) | 10 | 10 | 136 dB (AAC), 75 dB (MP3) | |
+
+  0 failed. Windows' MP3 decoder gives out about 16 bits of resolution, which is why MP3 stops near 75 dB.
+  Not judged by the mark: 2 AAC files that use perceptual noise substitution (the decoder makes its own random
+  noise there, so SNR is 19.7 to 20.1 dB by design; their band energies agree within a median of 0.06 dB) and
+  3 files from Windows' own AAC encoder (48.5 to 50.9 dB, band energies within 0.004 dB). Not tested: HE-AAC v1
+  and v2 (no encoder for them here). Controls that must fail do: the output one sample late (63 of 63 files
+  fail), the channels swapped (56 of 56) and a wrong encoder delay (57 of 57).
+- **Damaged input**: Windows' decoders get only frames reelport has checked; in the 20000 damaged files above,
+  none crashed them, and a control that loses each decoder's output buffers on purpose is caught (38.8 MB grown
+  against under 8 MB normally).
+- **Gaps**: HE-AAC is not tested; the iTunes gapless tag (`iTunSMPB`) is not read (the edit list is); a jump of
+  more than 64 MB in an MP3 file without a frame index lands by the Xing table of contents, so it is close but
+  not sample-exact; the VBRI header's delay field is not used (FFmpeg does not use it either); Windows' MP3
+  decoder does not give out the first 528 samples of a stream, so an MP3 file without a LAME tag starts with
+  that much silence.
+- **Wanted downloads** to test more: the ISO/IEC 14496-26 AAC conformance bitstreams (HE-AAC v1 and v2 among
+  them), an HE-AAC encoder (FFmpeg built with libfdk_aac), and ISO/IEC 11172-3, 13818-3, 14496-3 and 14496-1.
 
 ### Measured (M6: sound files against VLC 3.0.24)
 
@@ -359,7 +443,8 @@ Windows 10 or 11 with Direct3D 11. 8-bit 4:2:0 H.264, 8- and 10-bit 4:2:0 HEVC, 
 interlaced video), in MP4 files that are not fragmented or in Matroska and WebM files. For decoding on the
 graphics card: H.264 and HEVC decoding through Direct3D 11 with the short slice format, AV1 profile 0 decoding,
 VP9 profile 0 and 10-bit profile 2 decoding (NVIDIA and Intel tested). The software decoder needs a 64-bit x86 processor for its vector code (it has scalar
-code for anything else). Without a sound device the clock falls back to the system timer.
+code for anything else). Without a sound device the clock falls back to the system timer. AAC and MP3 need
+Windows Media Foundation (part of Windows; the N editions need the Media Feature Pack); nothing else does.
 
 ## Build
 
@@ -383,8 +468,11 @@ Matroska or WebM file as reelport reads them, one line each; `tools\av1trace.py 
 FFmpeg's reading (`--shift 1` is the control that must fail). `vp9headers.exe INPUT [--frames N]` and
 `tools\vp9trace.py FILE...` do the same for VP9's uncompressed headers. `sound.exe decode INPUT OUT` writes a sound
 track as reelport decodes it (raw, interleaved), and `tools\opus_compare.py [-s] REF.sw OUT.sw` is RFC 6716's
-quality check for Opus decoders, written in Python (NumPy). Opus's tables are generated from RFC 6716 by
-`tools\opus_tables.py`. See [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+quality check for Opus decoders, written in Python (NumPy). `sound.exe opusbit INPUT.bit OUT --channels N
+[--inv|--no-inv]` decodes an RFC 8251 test vector and checks its final range values, and
+`tools\opus_vectors.py [VECTOR_DIR]` runs all 12 vectors with their controls (default directory
+`work\specs\opus-testvectors\unpacked\opus_newvectors`, results in `work\opusvec\`). Opus's tables are generated
+from RFC 6716 by `tools\opus_tables.py`. See [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
 
 ## License
 

@@ -142,7 +142,7 @@ fn missing() -> bool {
 
 fn api() -> Result<&'static Api> {
     if missing() {
-        return Err(format!("{MISSING}: {} cannot be decoded", "this sound track"));
+        return Err(format!("{MISSING}, so AAC and MP3 sound cannot be played"));
     }
     API.get_or_init(|| {
         // SAFETY: loading a system DLL by name from System32 only, and looking up exported functions whose
@@ -150,7 +150,7 @@ fn api() -> Result<&'static Api> {
         unsafe {
             let m = LoadLibraryExW(crate::sys::wide("mfplat.dll").as_ptr(), 0, LOAD_LIBRARY_SEARCH_SYSTEM32);
             if m == 0 {
-                return Err(MISSING.to_string());
+                return Err(format!("{MISSING}, so AAC and MP3 sound cannot be played"));
             }
             let get = |name: &[u8]| crate::sys::GetProcAddress(m, name.as_ptr());
             let (s, t, sa, b) = (get(b"MFStartup\0"), get(b"MFCreateMediaType\0"), get(b"MFCreateSample\0"), get(b"MFCreateMemoryBuffer\0"));
