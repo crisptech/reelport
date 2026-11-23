@@ -1,6 +1,7 @@
-//! AAC and MP3 through Windows Media Foundation: the AAC decoder MFT (CLSID_CMSAACDecMFT) and the Windows Media
-//! MP3 decoder (CLSID_CMP3DecMediaObject, used through IMFTransform), black boxes driven through their documented
-//! COM interfaces (learn.microsoft.com: "AAC Decoder", "Windows Media MP3 Decoder", IMFTransform, IMFMediaType,
+//! AAC, MP3 and ALAC through Windows Media Foundation: the AAC decoder MFT (CLSID_CMSAACDecMFT), the Windows Media
+//! MP3 decoder (CLSID_CMP3DecMediaObject, used through IMFTransform) and the ALAC decoder MFT (CLSID_CMSALACDecMFT),
+//! black boxes driven through their documented COM interfaces (learn.microsoft.com: "AAC Decoder", "Windows Media
+//! MP3 Decoder", "ALAC Decoder", IMFTransform, IMFMediaType,
 //! IMFSample, IMFMediaBuffer). Declared by hand like `sys.rs`: methods by their vtable slots, which follow the
 //! order of the methods in the Windows SDK headers (mftransform.h, mfobjects.h).
 //!
@@ -9,8 +10,9 @@
 //! says so; nothing else depends on it. `pretend_missing` (and REELPORT_TEST_NO_MEDIA_FOUNDATION=1) makes it
 //! look missing, for the tests.
 //!
-//! The decoders give 32-bit floats in WAVE channel order with a channel mask. One compressed frame goes in at a
-//! time; whatever comes out is appended. `drain` gives what the decoder still holds at the end, `flush` drops
+//! The AAC and MP3 decoders give 32-bit floats in WAVE channel order with a channel mask; the ALAC decoder gives
+//! integer PCM only (its registered output type), which is kept as integers (lossless). One compressed frame goes
+//! in at a time; whatever comes out is appended. `drain` gives what the decoder still holds at the end, `flush` drops
 //! it (a seek).
 
 #![allow(non_snake_case)]
@@ -31,6 +33,8 @@ const MF_MEDIA_TYPE_AUDIO: GUID = GUID(0x73647561, 0x0000, 0x0010, [0x80, 0x00, 
 const MF_AUDIO_FORMAT_FLOAT: GUID = wave(0x0003);
 const MF_AUDIO_FORMAT_MP3: GUID = wave(0x0055);
 const MF_AUDIO_FORMAT_AAC: GUID = wave(0x1610);
+const MF_AUDIO_FORMAT_PCM: GUID = wave(0x0001);
+const MF_AUDIO_FORMAT_ALAC: GUID = wave(0x6C61);
 
 // Media type attributes (mfapi.h). Their values are checked against the types the decoders themselves offer
 // (tests::the_decoders_offer_the_attributes_used_here).
@@ -39,6 +43,7 @@ const MF_MT_SUBTYPE: GUID = GUID(0xf7e34c9a, 0x42e8, 0x4714, [0xb7, 0x4b, 0xcb, 
 const MF_MT_AUDIO_NUM_CHANNELS: GUID = GUID(0x37e48bf5, 0x645e, 0x4c5b, [0x89, 0xde, 0xad, 0xa9, 0xe2, 0x9b, 0x69, 0x6a]);
 const MF_MT_AUDIO_SAMPLES_PER_SECOND: GUID = GUID(0x5faeeae7, 0x0290, 0x4c31, [0x9e, 0x8a, 0xc5, 0x34, 0xf6, 0x8d, 0x9d, 0xba]);
 const MF_MT_AUDIO_BITS_PER_SAMPLE: GUID = GUID(0xf2deb57f, 0x40fa, 0x4764, [0xaa, 0x33, 0xed, 0x4f, 0x2d, 0x1f, 0xf6, 0x69]);
+const MF_MT_AUDIO_BLOCK_ALIGNMENT: GUID = GUID(0x322de230, 0x9eeb, 0x43bd, [0xab, 0x7a, 0xff, 0x41, 0x22, 0x51, 0x54, 0x1d]);
 const MF_MT_AUDIO_CHANNEL_MASK: GUID = GUID(0x55fb5765, 0x644a, 0x4caf, [0x84, 0x79, 0x93, 0x89, 0x83, 0xbb, 0x15, 0x88]);
 const MF_MT_USER_DATA: GUID = GUID(0xb6bc765f, 0x4c3b, 0x40a4, [0xbd, 0x51, 0x25, 0x35, 0xb6, 0x6f, 0xe0, 0x9d]);
 const MF_MT_AAC_PAYLOAD_TYPE: GUID = GUID(0xbfbabe79, 0x7434, 0x4d1c, [0x94, 0xf0, 0x72, 0xa3, 0xb9, 0xe1, 0x71, 0x88]);
@@ -47,6 +52,9 @@ const MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION: GUID = GUID(0x7632f0e6, 0x9538, 
 // wmcodecdsp.h
 const CLSID_CMSAACDECMFT: GUID = GUID(0x32d186a7, 0x218f, 0x4c75, [0x88, 0x76, 0xdd, 0x77, 0x27, 0x3a, 0x89, 0x99]);
 const CLSID_CMP3DECMEDIAOBJECT: GUID = GUID(0xbbeea841, 0x0a63, 0x4f52, [0xa7, 0xab, 0xa9, 0xb3, 0xa8, 0x4e, 0xd3, 0x8a]);
+// the class registered as "Microsoft ALAC Audio Decoder MFT" (MSAlacDecoder.dll; its registered input type is
+// MFAudioFormat_ALAC, its output type MFAudioFormat_PCM: HKLM\SOFTWARE\Classes\MediaFoundation\Transforms)
+const CLSID_CMSALACDECMFT: GUID = GUID(0xc0cd7d12, 0x31fc, 0x4bbc, [0xb3, 0x63, 0x73, 0x22, 0xee, 0x3e, 0x18, 0x79]);
 const IID_IMFTRANSFORM: GUID = GUID(0xbf94c121, 0x5b05, 0x4e6f, [0x80, 0x00, 0xba, 0x59, 0x89, 0x61, 0x41, 0x4d]);
 
 const MF_E_TRANSFORM_NEED_MORE_INPUT: i32 = 0xC00D6D72u32 as i32;
@@ -75,8 +83,10 @@ const GET_ITEM_BY_INDEX: usize = 31;
 // IMFSample (after IMFAttributes' 33 slots)
 const SET_SAMPLE_TIME: usize = 36;
 const SET_SAMPLE_DURATION: usize = 38;
+const GET_BUFFER_COUNT: usize = 39;
 const GET_BUFFER_BY_INDEX: usize = 40;
 const ADD_BUFFER: usize = 42;
+const REMOVE_BUFFER_BY_INDEX: usize = 43;
 // IMFMediaBuffer
 const LOCK: usize = 3;
 const UNLOCK: usize = 4;
@@ -142,7 +152,7 @@ fn missing() -> bool {
 
 fn api() -> Result<&'static Api> {
     if missing() {
-        return Err(format!("{MISSING}, so AAC and MP3 sound cannot be played"));
+        return Err(format!("{MISSING}, so AAC, MP3 and ALAC sound cannot be played"));
     }
     API.get_or_init(|| {
         // SAFETY: loading a system DLL by name from System32 only, and looking up exported functions whose
@@ -150,7 +160,7 @@ fn api() -> Result<&'static Api> {
         unsafe {
             let m = LoadLibraryExW(crate::sys::wide("mfplat.dll").as_ptr(), 0, LOAD_LIBRARY_SEARCH_SYSTEM32);
             if m == 0 {
-                return Err(format!("{MISSING}, so AAC and MP3 sound cannot be played"));
+                return Err(format!("{MISSING}, so AAC, MP3 and ALAC sound cannot be played"));
             }
             let get = |name: &[u8]| crate::sys::GetProcAddress(m, name.as_ptr());
             let (s, t, sa, b) = (get(b"MFStartup\0"), get(b"MFCreateMediaType\0"), get(b"MFCreateSample\0"), get(b"MFCreateMemoryBuffer\0"));
@@ -214,6 +224,8 @@ pub enum Input {
     Aac { config: Vec<u8>, rate: u32, channels: u32 },
     /// MPEG audio layer 3 frames, header included.
     Mp3 { rate: u32, channels: u32 },
+    /// ALAC packets with their magic cookie (`alac.rs`) and its fields: samples per packet, rate, channels, bits.
+    Alac { cookie: Vec<u8>, frame: u32, rate: u32, channels: u32, bits: u32 },
 }
 
 /// One decoder MFT, set up for one input format, giving floats.
@@ -222,6 +234,10 @@ pub struct Decoder {
     pub rate: u32,
     pub channels: u32,
     pub mask: u32,
+    /// Bits per sample of integer output (ALAC: 16, 24 or 32 in that many bits); 0: 32-bit floats.
+    pub out_bits: u32,
+    /// ALAC with 3 channels or more: for each WAVE channel, the decoder's channel that holds it.
+    order: Option<&'static [usize]>,
     out_size: u32,
     provides: bool,
     out_sample: Com,
@@ -234,6 +250,10 @@ pub struct Decoder {
     pub changed: bool,
     /// Test-only: the first two output channels swapped (a control that must fail a comparison).
     pub swap_channels: bool,
+    /// ALAC: packets decoded, and those the decoder gave no samples for (damage, or what Windows' decoder does
+    /// not take: measured, a packet where a long run of the most negative value turns to 0).
+    pub packets: u64,
+    pub empty: u64,
 }
 
 // SAFETY: the decoders run in the multithreaded apartment (each thread that uses one joins it first) and one
@@ -248,6 +268,7 @@ impl Decoder {
         let (clsid, name) = match &input {
             Input::Aac { .. } => (&CLSID_CMSAACDECMFT, "AAC"),
             Input::Mp3 { .. } => (&CLSID_CMP3DECMEDIAOBJECT, "MP3"),
+            Input::Alac { .. } => (&CLSID_CMSALACDECMFT, "ALAC"),
         };
         let mut mft = Com::null();
         // SAFETY: CoCreateInstance with the decoder's class and IMFTransform's interface identifier
@@ -276,20 +297,31 @@ impl Decoder {
                 a.set_u32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, *rate)?;
                 a.set_u32(&MF_MT_AUDIO_NUM_CHANNELS, *channels)?;
             }
+            Input::Alac { cookie, rate, channels, bits, .. } => {
+                a.set_guid(&MF_MT_SUBTYPE, &MF_AUDIO_FORMAT_ALAC)?;
+                a.set_u32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, *rate)?;
+                a.set_u32(&MF_MT_AUDIO_NUM_CHANNELS, *channels)?;
+                a.set_u32(&MF_MT_AUDIO_BITS_PER_SAMPLE, *bits)?;
+                // the cookie itself (measured: the decoder also takes it after 'frma' and 'alac' boxes, and
+                // refuses it after the 'alac' full box's version and flags alone)
+                a.set_blob(&MF_MT_USER_DATA, cookie)?;
+            }
         }
         // SAFETY: IMFTransform::SetInputType(DWORD stream, IMFMediaType*, DWORD flags)
         let hr = unsafe { mft.method::<unsafe extern "system" fn(*mut c_void, u32, *mut c_void, u32) -> i32>(SET_INPUT_TYPE)(mft.0, 0, it.0, 0) };
         if hr < 0 {
             return Err(format!("Windows' {name} decoder does not take this stream ({}; 0x{:08x})", describe(&input), hr as u32));
         }
-        let mut d = Decoder { mft, rate: 0, channels: 0, mask: 0, out_size: 0, provides: false, out_sample: Com::null(), started: false, time: 0, input, lose_release: false, changed: false, swap_channels: false };
+        let mut d = Decoder { mft, rate: 0, channels: 0, mask: 0, out_bits: 0, order: None, out_size: 0, provides: false, out_sample: Com::null(), started: false, time: 0, input, lose_release: false, changed: false, swap_channels: false, packets: 0, empty: 0 };
         d.pick_output(api)?;
         Ok(d)
     }
 
-    /// Chooses the float output with the most channels (the decoder's own layout, not a fold-down).
+    /// Chooses the float output with the most channels (the decoder's own layout, not a fold-down); for ALAC the
+    /// integer output with the most channels, then the most bits.
     fn pick_output(&mut self, api: &Api) -> Result<()> {
-        let mut best: Option<(Com, u32, u32, u32)> = None;
+        let pcm = matches!(self.input, Input::Alac { .. });
+        let mut best: Option<(Com, u32, u32, u32, u32)> = None;
         for i in 0..64 {
             let mut t = Com::null();
             // SAFETY: IMFTransform::GetOutputAvailableType(DWORD stream, DWORD index, IMFMediaType**)
@@ -298,30 +330,54 @@ impl Decoder {
                 break;
             }
             let a = Attrs(&t);
-            if a.guid(&MF_MT_SUBTYPE) != Some(MF_AUDIO_FORMAT_FLOAT) || a.u32(&MF_MT_AUDIO_BITS_PER_SAMPLE).is_some_and(|b| b != 32) {
-                continue;
-            }
+            let bits = a.u32(&MF_MT_AUDIO_BITS_PER_SAMPLE);
             let ch = a.u32(&MF_MT_AUDIO_NUM_CHANNELS).unwrap_or(0);
             let rate = a.u32(&MF_MT_AUDIO_SAMPLES_PER_SECOND).unwrap_or(0);
             let mask = a.u32(&MF_MT_AUDIO_CHANNEL_MASK).unwrap_or(0);
-            if ch > 0 && rate > 0 && best.as_ref().is_none_or(|b| ch > b.1) {
-                best = Some((t, ch, rate, mask));
+            let bits = if pcm {
+                // whole octets, packed (block alignment = channels x octets)
+                let (bits, align) = (bits.unwrap_or(0), a.u32(&MF_MT_AUDIO_BLOCK_ALIGNMENT).unwrap_or(0));
+                if a.guid(&MF_MT_SUBTYPE) != Some(MF_AUDIO_FORMAT_PCM) || !matches!(bits, 16 | 24 | 32) || (align != 0 && align != ch * bits / 8) {
+                    continue;
+                }
+                bits
+            } else {
+                if a.guid(&MF_MT_SUBTYPE) != Some(MF_AUDIO_FORMAT_FLOAT) || bits.is_some_and(|b| b != 32) {
+                    continue;
+                }
+                0
+            };
+            if ch > 0 && rate > 0 && best.as_ref().is_none_or(|b| (ch, bits) > (b.1, b.4)) {
+                best = Some((t, ch, rate, mask, bits));
             }
         }
-        let Some((t, ch, rate, mask)) = best else {
-            return Err(format!("Windows' decoder offers no float output for this stream ({})", describe(&self.input)));
+        let Some((t, ch, rate, mask, bits)) = best else {
+            return Err(format!("Windows' decoder offers no {} output for this stream ({})", if pcm { "PCM" } else { "float" }, describe(&self.input)));
         };
         // SAFETY: IMFTransform::SetOutputType(DWORD stream, IMFMediaType*, DWORD flags)
         check(unsafe { self.mft.method::<unsafe extern "system" fn(*mut c_void, u32, *mut c_void, u32) -> i32>(SET_OUTPUT_TYPE)(self.mft.0, 0, t.0, 0) }, "SetOutputType")?;
         self.channels = ch;
         self.rate = rate;
+        self.out_bits = bits;
         self.mask = if mask != 0 && mask.count_ones() == ch { mask } else { super::flac::default_mask(ch) };
+        self.order = None;
+        if pcm {
+            // ALAC's channel order put into WAVE order (the decoder's mask is not used: see alac::wave_order)
+            let (order, mask) = super::alac::wave_order(ch);
+            self.order = (ch >= 3).then_some(order);
+            self.mask = mask;
+        }
         let mut info = OutputStreamInfo::default();
         // SAFETY: IMFTransform::GetOutputStreamInfo(DWORD stream, MFT_OUTPUT_STREAM_INFO*)
         check(unsafe { self.mft.method::<unsafe extern "system" fn(*mut c_void, u32, *mut OutputStreamInfo) -> i32>(GET_OUTPUT_STREAM_INFO)(self.mft.0, 0, &mut info) }, "GetOutputStreamInfo")?;
         self.provides = info.flags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES != 0;
-        // room for the largest frame: 2048 samples (HE-AAC) x 8 channels of floats, or what the decoder asks
-        self.out_size = info.size.max(2048 * 8 * 4);
+        // room for the largest frame: 2048 samples (HE-AAC) x 8 channels of floats, an ALAC packet, or what the
+        // decoder asks
+        let packet = match self.input {
+            Input::Alac { frame, .. } => frame * ch * bits.div_ceil(8),
+            _ => 0,
+        };
+        self.out_size = info.size.max(2048 * 8 * 4).max(packet);
         self.out_sample = if self.provides { Com::null() } else { new_sample(api, self.out_size)? };
         Ok(())
     }
@@ -331,8 +387,9 @@ impl Decoder {
         unsafe { self.mft.method::<unsafe extern "system" fn(*mut c_void, u32, usize) -> i32>(PROCESS_MESSAGE)(self.mft.0, msg, 0) }
     }
 
-    /// Decodes one compressed frame, appending interleaved floats; returns the frames per channel added.
-    pub fn decode(&mut self, data: &[u8], out: &mut Vec<f32>) -> Result<usize> {
+    /// Decodes one compressed frame, appending interleaved samples (floats, or for integer output 32-bit
+    /// left-justified integers); returns the frames per channel added.
+    pub fn decode(&mut self, data: &[u8], out: &mut super::Out) -> Result<usize> {
         let api = api()?;
         if data.is_empty() {
             return Ok(0);
@@ -348,6 +405,7 @@ impl Decoder {
         let dur: i64 = match &self.input {
             Input::Aac { rate, .. } => 1024 * 10_000_000 / (*rate).max(1) as i64,
             Input::Mp3 { rate, .. } => 1152 * 10_000_000 / (*rate).max(1) as i64,
+            Input::Alac { frame, rate, .. } => *frame as i64 * 10_000_000 / (*rate).max(1) as i64,
         };
         // SAFETY: IMFSample::SetSampleTime(LONGLONG) and SetSampleDuration(LONGLONG)
         unsafe {
@@ -355,7 +413,7 @@ impl Decoder {
             s.method::<unsafe extern "system" fn(*mut c_void, i64) -> i32>(SET_SAMPLE_DURATION)(s.0, dur);
         }
         self.time += dur;
-        let before = out.len();
+        let before = self.len(out);
         for _ in 0..4 {
             // SAFETY: IMFTransform::ProcessInput(DWORD stream, IMFSample*, DWORD flags)
             let hr = unsafe { self.mft.method::<unsafe extern "system" fn(*mut c_void, u32, *mut c_void, u32) -> i32>(PROCESS_INPUT)(self.mft.0, 0, s.0, 0) };
@@ -371,11 +429,34 @@ impl Decoder {
             break;
         }
         self.pull(api, out)?;
-        Ok((out.len() - before) / self.channels.max(1) as usize)
+        let n = (self.len(out) - before) / self.channels.max(1) as usize;
+        if matches!(self.input, Input::Alac { .. }) {
+            self.packets += 1;
+            self.empty += (n == 0) as u64;
+        }
+        Ok(n)
+    }
+
+    /// The codec's name.
+    pub fn input_kind(&self) -> &'static str {
+        match self.input {
+            Input::Aac { .. } => "AAC",
+            Input::Mp3 { .. } => "MP3",
+            Input::Alac { .. } => "ALAC",
+        }
+    }
+
+    /// The samples in `out` of the kind this decoder gives.
+    fn len(&self, out: &super::Out) -> usize {
+        if self.out_bits == 0 {
+            out.float.len()
+        } else {
+            out.int.len()
+        }
     }
 
     /// Takes every output the decoder has ready.
-    fn pull(&mut self, api: &Api, out: &mut Vec<f32>) -> Result<()> {
+    fn pull(&mut self, api: &Api, out: &mut super::Out) -> Result<()> {
         for _ in 0..64 {
             // the control: a new output sample each time, its release lost
             let fresh = if self.lose_release && !self.provides { Some(new_sample(api, self.out_size)?) } else { None };
@@ -412,11 +493,23 @@ impl Decoder {
             if sample.is_null() {
                 continue;
             }
-            let at = out.len();
-            read_sample(&sample, out)?;
+            let at = self.len(out);
+            read_sample(&sample, self.out_bits, out, !self.provides)?;
+            if let Some(order) = self.order.filter(|o| o.len() == self.channels as usize) {
+                let mut f = [0i32; 8];
+                for s in out.int[at..].chunks_exact_mut(order.len()) {
+                    f[..s.len()].copy_from_slice(s);
+                    for (d, &k) in s.iter_mut().zip(order) {
+                        *d = f[k];
+                    }
+                }
+            }
             if self.swap_channels && self.channels >= 2 {
-                for f in out[at..].chunks_exact_mut(self.channels as usize) {
-                    f.swap(0, 1);
+                let ch = self.channels as usize;
+                if self.out_bits == 0 {
+                    out.float[at..].chunks_exact_mut(ch).for_each(|f| f.swap(0, 1));
+                } else {
+                    out.int[at..].chunks_exact_mut(ch).for_each(|f| f.swap(0, 1));
                 }
             }
             if self.lose_release {
@@ -430,31 +523,31 @@ impl Decoder {
     /// How many samples of the standard decoded stream the decoder's output leaves out at its start, so that
     /// its sample k is the stream's sample k + advance. Windows' MP3 decoder: 528 (measured: its output leads
     /// FFmpeg's by 528 samples on every file of the accuracy set, and it gives the first frame's samples only
-    /// with the second's); its AAC decoder: 0.
+    /// with the second's); its AAC and ALAC decoders: 0.
     pub fn advance(&self) -> i64 {
         match self.input {
             Input::Mp3 { .. } => MP3_ADVANCE,
-            Input::Aac { .. } => 0,
+            Input::Aac { .. } | Input::Alac { .. } => 0,
         }
     }
 
     /// The input's sampling rate (the AAC core's, before SBR).
     pub fn input_rate(&self) -> u32 {
         match &self.input {
-            Input::Aac { rate, .. } | Input::Mp3 { rate, .. } => *rate,
+            Input::Aac { rate, .. } | Input::Mp3 { rate, .. } | Input::Alac { rate, .. } => *rate,
         }
     }
 
     /// What the decoder still holds at the end of the stream.
-    pub fn drain(&mut self, out: &mut Vec<f32>) -> Result<usize> {
+    pub fn drain(&mut self, out: &mut super::Out) -> Result<usize> {
         let api = api()?;
         if !self.started {
             return Ok(0);
         }
-        let before = out.len();
+        let before = self.len(out);
         self.message(MFT_MESSAGE_COMMAND_DRAIN);
         self.pull(api, out)?;
-        Ok((out.len() - before) / self.channels.max(1) as usize)
+        Ok((self.len(out) - before) / self.channels.max(1) as usize)
     }
 
     /// Drops everything in the decoder (a seek).
@@ -468,6 +561,7 @@ fn describe(i: &Input) -> String {
     match i {
         Input::Aac { config, rate, channels } => format!("AAC, {rate} Hz, {channels} channels, config {}", config.iter().map(|b| format!("{b:02x}")).collect::<String>()),
         Input::Mp3 { rate, channels } => format!("MP3, {rate} Hz, {channels} channels"),
+        Input::Alac { frame, rate, channels, bits, .. } => format!("ALAC, {rate} Hz, {channels} channels, {bits} bits, {frame} samples a packet"),
     }
 }
 
@@ -505,18 +599,47 @@ fn fill_sample(s: &Com, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn read_sample(s: &Com, out: &mut Vec<f32>) -> Result<()> {
-    // SAFETY: the sample's first buffer, locked for reading its current length (floats, as the output type says)
-    unsafe {
-        let mut b = Com::null();
-        check(s.method::<unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32>(GET_BUFFER_BY_INDEX)(s.0, 0, &mut b.0), "GetBufferByIndex")?;
-        let (mut p, mut max, mut cur) = (null_mut::<u8>(), 0u32, 0u32);
-        check(b.method::<unsafe extern "system" fn(*mut c_void, *mut *mut u8, *mut u32, *mut u32) -> i32>(LOCK)(b.0, &mut p, &mut max, &mut cur), "Lock")?;
-        let n = cur.min(max) as usize / 4;
-        let at = out.len();
-        out.resize(at + n, 0.0);
-        std::ptr::copy_nonoverlapping(p, out[at..].as_mut_ptr() as *mut u8, n * 4);
-        b.method::<unsafe extern "system" fn(*mut c_void) -> i32>(UNLOCK)(b.0);
+/// Appends a sample's data, every buffer of it in order: floats (`bits` 0), or little-endian integers of `bits`
+/// bits made 32-bit left-justified. The ALAC decoder adds a buffer of its own to the sample it is handed instead
+/// of filling the one there (measured: 2 buffers, the first empty); `trim` (a reused sample) takes the added
+/// buffers off again, keeping the first.
+fn read_sample(s: &Com, bits: u32, out: &mut super::Out, trim: bool) -> Result<()> {
+    let mut count = 0u32;
+    // SAFETY: IMFSample::GetBufferCount(DWORD*)
+    check(unsafe { s.method::<unsafe extern "system" fn(*mut c_void, *mut u32) -> i32>(GET_BUFFER_COUNT)(s.0, &mut count) }, "GetBufferCount")?;
+    let mut bytes = Vec::new();
+    for i in 0..count.min(64) {
+        // SAFETY: buffer i of the sample, locked for reading its current length (as the output type says)
+        unsafe {
+            let mut b = Com::null();
+            check(s.method::<unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32>(GET_BUFFER_BY_INDEX)(s.0, i, &mut b.0), "GetBufferByIndex")?;
+            let (mut p, mut max, mut cur) = (null_mut::<u8>(), 0u32, 0u32);
+            check(b.method::<unsafe extern "system" fn(*mut c_void, *mut *mut u8, *mut u32, *mut u32) -> i32>(LOCK)(b.0, &mut p, &mut max, &mut cur), "Lock")?;
+            let len = cur.min(max) as usize;
+            if !p.is_null() && len > 0 {
+                if bits == 0 && count == 1 {
+                    let n = len / 4;
+                    let at = out.float.len();
+                    out.float.resize(at + n, 0.0);
+                    std::ptr::copy_nonoverlapping(p, out.float[at..].as_mut_ptr() as *mut u8, n * 4);
+                } else {
+                    bytes.extend_from_slice(std::slice::from_raw_parts(p, len));
+                }
+            }
+            b.method::<unsafe extern "system" fn(*mut c_void) -> i32>(UNLOCK)(b.0);
+        }
+    }
+    match bits {
+        0 => out.float.extend(bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c))),
+        16 => out.int.extend(bytes.as_chunks::<2>().0.iter().map(|c| (i16::from_le_bytes(*c) as i32) << 16)),
+        24 => out.int.extend(bytes.as_chunks::<3>().0.iter().map(|c| i32::from_le_bytes([0, c[0], c[1], c[2]]))),
+        _ => out.int.extend(bytes.as_chunks::<4>().0.iter().map(|c| i32::from_le_bytes(*c))),
+    }
+    if trim {
+        for i in (1..count).rev() {
+            // SAFETY: IMFSample::RemoveBufferByIndex(DWORD): the sample lets go of the buffer the decoder added
+            unsafe { s.method::<unsafe extern "system" fn(*mut c_void, u32) -> i32>(REMOVE_BUFFER_BY_INDEX)(s.0, i) };
+        }
     }
     Ok(())
 }
@@ -589,6 +712,43 @@ mod tests {
         let (_, subtypes, out_keys) = offered(&CLSID_CMP3DECMEDIAOBJECT, Some(&mp3)).unwrap();
         assert!(subtypes.contains(&MF_AUDIO_FORMAT_MP3) && subtypes.contains(&MF_AUDIO_FORMAT_FLOAT), "{subtypes:?}");
         assert!(out_keys.contains(&MF_MT_AUDIO_NUM_CHANNELS));
+    }
+
+    /// What Windows' ALAC decoder takes, by depth, channels and rate (cookies made here in FFmpeg's layout): every
+    /// depth ALAC has (16, 20, 24, 32), 1 to 8 channels, 8 to 384 kHz; its PCM output has the channels and at
+    /// least the depth, and its type carries the attribute keys used here (block alignment included).
+    #[test]
+    fn alac_configurations_windows_takes() {
+        let (mut taken, mut refused) = (0, Vec::new());
+        for bits in [16u32, 20, 24, 32] {
+            for channels in 1..=8u32 {
+                for rate in [8000u32, 44100, 96000, 192000, 384000] {
+                    let mut cookie = vec![0, 0, 0x10, 0, 0, bits as u8, 40, 10, 14, channels as u8, 0, 255];
+                    cookie.extend(0x4000u32.to_be_bytes());
+                    cookie.extend(0u32.to_be_bytes());
+                    cookie.extend(rate.to_be_bytes());
+                    match Decoder::new(Input::Alac { cookie, frame: 4096, rate, channels, bits }) {
+                        Ok(d) => {
+                            taken += 1;
+                            assert_eq!((d.channels, d.rate), (channels, rate));
+                            assert!(d.out_bits >= bits, "{bits} bits out as {}", d.out_bits);
+                            if channels == 2 && rate == 44100 {
+                                println!("ALAC {bits} bits: PCM output of {} bits", d.out_bits);
+                            }
+                        }
+                        Err(e) => refused.push(format!("{bits}/{channels}/{rate}: {e}")),
+                    }
+                }
+            }
+        }
+        println!("ALAC configurations: {taken} taken, refused {refused:?}");
+        assert_eq!(taken, 4 * 8 * 5, "{refused:?}");
+        let alac = Input::Alac { cookie: vec![0, 0, 0x10, 0, 0, 16, 40, 10, 14, 2, 0, 255, 0, 0, 0x40, 0, 0, 0, 0, 0, 0, 0, 0xac, 0x44], frame: 4096, rate: 44100, channels: 2, bits: 16 };
+        let (_, subtypes, out_keys) = offered(&CLSID_CMSALACDECMFT, Some(&alac)).unwrap();
+        assert!(subtypes.contains(&MF_AUDIO_FORMAT_ALAC) && subtypes.contains(&MF_AUDIO_FORMAT_PCM), "{subtypes:?}");
+        for k in [MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT] {
+            assert!(out_keys.contains(&k), "{k:?} not among the ALAC output keys");
+        }
     }
 
     #[test]

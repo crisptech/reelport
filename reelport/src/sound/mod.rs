@@ -1,13 +1,14 @@
 //! Sound: the readers (WAV, native FLAC, Ogg, MP3, ADTS AAC, and the sound tracks of MP4, Matroska/WebM, AVI and
 //! MPEG transport and program streams), the
-//! decoders (PCM, FLAC, Vorbis, Opus, AC-3 and E-AC-3, DTS core; AAC and MP3 through Windows Media Foundation,
-//! `mf.rs`), raw AC-3/E-AC-3/DTS files (`raw.rs`), the channel mix
+//! decoders (PCM, FLAC, Vorbis, Opus, AC-3 and E-AC-3, DTS core; AAC, MP3 and ALAC through Windows Media
+//! Foundation, `mf.rs`), raw AC-3/E-AC-3/DTS files (`raw.rs`), the channel mix
 //! and the resampler. A `Track` hands out decoded blocks with the
 //! number of their first sample; seeking lands at or before the time asked for, and the caller drops what
-//! comes before it. Portable: no Windows types.
+//! comes before it. Portable: no Windows types. CAF files are recognised and refused.
 
 pub mod aac;
 pub mod ac3;
+pub mod alac;
 pub mod bits;
 pub mod dts;
 pub mod flac;
@@ -63,6 +64,23 @@ impl Out {
         self.int.clear();
         self.float.clear();
     }
+
+    /// The samples held of one kind (floats or integers).
+    fn len_of(&self, float: bool) -> usize {
+        if float {
+            self.float.len()
+        } else {
+            self.int.len()
+        }
+    }
+
+    fn truncate_of(&mut self, float: bool, n: usize) {
+        if float {
+            self.float.truncate(n);
+        } else {
+            self.int.truncate(n);
+        }
+    }
 }
 
 /// A decoded block: the number of its first sample (negative for samples before the start, which are to be
@@ -78,7 +96,7 @@ enum Dec {
     Flac(Box<flac::Decoder>),
     Vorbis(Box<vorbis::Decoder>),
     Opus(Box<opus::Decoder>),
-    /// AAC or MP3 through Media Foundation.
+    /// AAC, MP3 or ALAC through Media Foundation.
     Mf(Box<mf::Decoder>),
     Ac3(Box<ac3::Decoder>),
     Dts(Box<dts::Decoder>),
@@ -127,9 +145,16 @@ pub struct Track {
     /// Media Foundation: where the next packet starts, counted on from the first one (Matroska's block times
     /// are rounded to the timestamp scale).
     mf_in: Option<i64>,
+    /// Media Foundation, packets of one size (`mf_fixed`: ALAC): where the first one starts. Matroska's rounded
+    /// block times are put back on this grid of packets (a seek's first packet included).
+    mf_fixed: bool,
+    mf_grid: Option<i64>,
 }
 
 const VORBIS_CHANNELS: u32 = 8;
+
+/// What a CAF file is told (Apple's Core Audio Format: its specification is not at hand).
+pub const CAF_REFUSED: &str = "CAF (Core Audio Format) files are not supported; the same sound in an M4A, MP4, MOV or Matroska file plays";
 
 /// Whether a file plays as a sound file (no graphics device): WAV, FLAC and Ogg by their first octets, and
 /// Matroska, WebM and MP4 files with a sound track and no video track (their headers are read to find out).
@@ -147,7 +172,8 @@ pub fn is_sound_file(path: &std::path::Path) -> bool {
             return crate::avi::read(&mut f).is_ok_and(|a| a.video().all(|s| s.chunks.is_empty()) && a.audio().any(|s| !s.chunks.is_empty()));
         }
     }
-    if matches!(&head[..4], b"RIFF" | b"RF64" | b"BW64" | b"fLaC" | b"OggS") || head[..3] == *b"ID3" || mpa::Frames::sniff(&head).is_some() || raw::Raw::sniff(&head).is_some() {
+    // CAF: a sound file, so that opening it says why it does not play
+    if matches!(&head[..4], b"RIFF" | b"RF64" | b"BW64" | b"fLaC" | b"OggS" | b"caff") || head[..3] == *b"ID3" || mpa::Frames::sniff(&head).is_some() || raw::Raw::sniff(&head).is_some() {
         return true;
     }
     if u32::from_be_bytes(head[..4].try_into().unwrap()) != mkv::id::EBML && &head[4..8] != b"ftyp" && crate::demux::is_mpeg(&mut f).unwrap_or(false) {
@@ -249,6 +275,15 @@ fn mp3_dec(first: &[u8]) -> Result<Dec> {
 
 fn mf_info(codec: &'static str) -> Info {
     Info { codec, float: true, ..Default::default() }
+}
+
+/// A Media Foundation ALAC decoder for a magic cookie, its track information (integer samples) and the samples
+/// in a full packet.
+fn alac_dec(cookie: &[u8]) -> Result<(Dec, Info, i64)> {
+    let c = alac::parse(cookie)?;
+    let input = mf::Input::Alac { cookie: c.data.clone(), frame: c.frame, rate: c.rate, channels: c.channels, bits: c.bits };
+    let d = mf::Decoder::new(input)?;
+    Ok((Dec::Mf(Box::new(d)), Info { codec: "ALAC", bits: c.bits, float: false, ..Default::default() }, c.frame as i64))
 }
 
 /// Seek pre-roll for Opus (RFC 7845 4.6: at least 80 ms), in samples at 48 kHz.
@@ -436,6 +471,7 @@ impl Track {
             Some(b"RIFF") | Some(b"RF64") | Some(b"BW64") => Self::open_wav(file),
             Some(b"fLaC") => Self::open_flac(file, 4),
             Some(b"OggS") => Self::open_ogg(file),
+            Some(b"caff") => Err(CAF_REFUSED.into()),
             Some(m) if u32::from_be_bytes(m.try_into().unwrap()) == mkv::id::EBML => Self::open_mkv(file, choice),
             _ if head.len() >= 8 && &head[4..8] == b"ftyp" => Self::open_mp4(file, choice),
             _ if crate::demux::is_mpeg(&mut file)? => Self::open_mpeg(file, choice),
@@ -464,7 +500,7 @@ impl Track {
     }
 
     fn new(file: Option<Box<dyn Source>>, reader: Reader, dec: Dec, info: Info) -> Track {
-        Track { file, reader, dec, info, unplaced: VecDeque::new(), ready: VecDeque::new(), known_end: None, from_start: true, granule_offset: 0, restart: false, buf: Vec::new(), drained: false, limit: None, mf_spf: 0, mf_back: 0, mf_in: None }
+        Track { file, reader, dec, info, unplaced: VecDeque::new(), ready: VecDeque::new(), known_end: None, from_start: true, granule_offset: 0, restart: false, buf: Vec::new(), drained: false, limit: None, mf_spf: 0, mf_back: 0, mf_in: None, mf_fixed: false, mf_grid: None }
     }
 
     /// A raw AC-3, E-AC-3 or DTS file.
@@ -543,6 +579,7 @@ impl Track {
         match &self.dec {
             Dec::Ac3(d) => Some((d.frames, d.bad_frames)),
             Dec::Dts(d) => Some((d.frames, d.bad_frames)),
+            Dec::Mf(d) if matches!(d.input_kind(), "ALAC") => Some((d.packets, d.empty)),
             _ => None,
         }
     }
@@ -587,6 +624,8 @@ impl Track {
         }
         let Dec::Mf(d) = &mut self.dec else { unreachable!() };
         d.changed = false;
+        // the probe's packets are not counted
+        (d.packets, d.empty) = (0, 0);
         self.info.rate = d.rate;
         self.info.channels = d.channels;
         self.info.mask = d.mask;
@@ -717,6 +756,7 @@ impl Track {
                 continue;
             }
             let a = t.audio.clone().unwrap_or_default();
+            let mut alac_frame = 0;
             let made = match t.codec_id.as_str() {
                 "A_VORBIS" => {
                     let h = xiph_headers(&t.private)?;
@@ -767,6 +807,12 @@ impl Track {
                     let (ch, rate) = (a.channels as u32, a.rate.round() as u32);
                     Some((Dec::Mf(Box::new(mf::Decoder::new(mf::Input::Mp3 { rate, channels: ch })?)), mf_info("MP3")))
                 }
+                // CodecPrivate is the magic cookie (draft-ietf-cellar-codec 3.4.14)
+                "A_ALAC" => {
+                    let (dec, info, frame) = alac_dec(&t.private)?;
+                    alac_frame = frame;
+                    Some((dec, info))
+                }
                 _ => None,
             };
             match made {
@@ -789,6 +835,8 @@ impl Track {
                         preroll = preroll.max(64_000_000);
                     }
                     let mf = match &dec {
+                        // ALAC packets stand alone: no pre-roll
+                        Dec::Mf(_) if alac_frame > 0 => Some((alac_frame, 0)),
                         Dec::Mf(_) => {
                             let (spf, back) = if t.codec_id == "A_MPEG/L3" { (if a.rate >= 32000.0 { 1152 } else { 576 }, MP3_BACK) } else { (1024, AAC_BACK) };
                             preroll = preroll.max((back * spf * 1_000_000_000) as i64 / a.rate.max(1.0) as i64);
@@ -799,6 +847,7 @@ impl Track {
                     let mut tr = Track::new(Some(file), Reader::Mkv { m: Box::new(m.clone()), walker: Box::new(walker), delay, preroll }, dec, info);
                     if let Some((spf, back)) = mf {
                         tr.mf_back = back;
+                        tr.mf_fixed = alac_frame > 0;
                         tr.mf_start(spf)?;
                     }
                     return Ok(tr);
@@ -832,6 +881,16 @@ impl Track {
             }
         } else if &kind == b"dOps" {
             opus_dec(&dops_head(&config)?)?
+        } else if &kind == b"alac" {
+            // a full box: version 0 and flags, then the magic cookie
+            match config.first() {
+                Some(0) if config.len() >= 4 => {}
+                Some(v) if *v != 0 => return Err(format!("ALAC in MP4: 'alac' box version {v} is not supported (0 is)")),
+                _ => return Err("damaged file: the 'alac' box is short".into()),
+            }
+            let (dec, info, frame) = alac_dec(&config[4..])?;
+            mf = Some((frame, 0));
+            (dec, info)
         } else if &kind == b"esds" {
             let (oti, dsi) = aac::esds(&config)?;
             match oti {
@@ -881,6 +940,7 @@ impl Track {
         let mut tr = Track::new(Some(file), Reader::Mp4 { track: Box::new(t), next: 0 }, dec, info);
         if let Some((spf, back)) = mf {
             tr.mf_back = back;
+            tr.mf_fixed = tr.info.codec == "ALAC";
             tr.mf_start(spf)?;
             tr.limit = Some((end as i128 * tr.info.rate as i128 / scale) as i64);
         }
@@ -1093,7 +1153,7 @@ impl Track {
             },
             Dec::Vorbis(d) => Ok((d.decode(data, &mut out.float), None)),
             Dec::Opus(d) => Ok((d.decode(Some(data), 0, &mut out.float)?, None)),
-            Dec::Mf(d) => Ok((d.decode(data, &mut out.float)?, None)),
+            Dec::Mf(d) => Ok((d.decode(data, out)?, None)),
             Dec::Ac3(d) => Ok((d.decode(data, &mut out.float)?, None)),
             Dec::Dts(d) => Ok((d.decode(data, &mut out.float)?, None)),
         }
@@ -1133,7 +1193,16 @@ impl Track {
             Reader::Mkv { m, walker, delay, .. } => match walker.read(file, m, &mut self.buf)? {
                 Some(f) => {
                     let t = f.time as i128 - *delay as i128;
-                    let pos = (t * rate as i128 + 500_000_000).div_euclid(1_000_000_000) as i64;
+                    let mut pos = (t * rate as i128 + 500_000_000).div_euclid(1_000_000_000) as i64;
+                    if self.mf_fixed {
+                        // packets of one size: the nearest packet start counted from the first packet (block
+                        // times are rounded to the timestamp scale, a few samples off)
+                        match self.mf_grid {
+                            Some(g) if self.mf_spf > 0 => pos = g + (pos - g + self.mf_spf / 2).div_euclid(self.mf_spf) * self.mf_spf,
+                            Some(_) => {}
+                            None => self.mf_grid = Some(pos),
+                        }
+                    }
                     if f.discard > 0 {
                         // DiscardPadding: the end of this block's samples is not played
                         drop = ((f.discard as i128 * rate as i128 + 500_000_000) / 1_000_000_000) as i64;
@@ -1156,18 +1225,21 @@ impl Track {
             }
         }
         let Dec::Mf(d) = &mut self.dec else { unreachable!() };
-        let base = out.float.len();
+        let float = self.info.float;
+        let base = out.len_of(float);
         let (start, n) = match pos {
             Some(p) => {
                 // the first packet places the stream (where the decoder's first output sample belongs); a gap of
                 // more than two packets (damage, a lost frame) places it again
                 let p = p + d.advance();
+                // ALAC: a packet's samples come out with it, so its own position holds (a packet the decoder
+                // gives nothing for leaves a gap, not a shift of everything after it)
                 let at = match self.known_end {
-                    Some(e) if (p - e).abs() <= 2 * self.mf_spf.max(1) => e,
+                    Some(e) if !self.mf_fixed && (p - e).abs() <= 2 * self.mf_spf.max(1) => e,
                     _ => p,
                 };
-                let n = d.decode(&self.buf, &mut out.float).unwrap_or_else(|_| {
-                    out.float.truncate(base);
+                let n = d.decode(&self.buf, out).unwrap_or_else(|_| {
+                    out.truncate_of(float, base);
                     0
                 });
                 (at, n)
@@ -1178,16 +1250,16 @@ impl Track {
                 }
                 self.drained = true;
                 let at = self.known_end.unwrap_or(0);
-                (at, d.drain(&mut out.float).unwrap_or(0))
+                (at, d.drain(out).unwrap_or(0))
             }
         };
         if d.changed && !probing {
             return Err("the sound stream changed its format midway (not supported)".into());
         }
         let ch = self.info.channels.max(1) as usize;
-        if out.float.len() != base + n * ch {
+        if out.len_of(float) != base + n * ch {
             // a block that does not fill whole frames of the known channel count
-            out.float.truncate(base);
+            out.truncate_of(float, base);
             self.known_end = Some(start);
             return Ok(Step::Again);
         }
@@ -1195,7 +1267,7 @@ impl Track {
         let mut keep = n;
         if let Some(l) = self.limit {
             keep = (l - start).clamp(0, n as i64) as usize;
-            out.float.truncate(base + keep * ch);
+            out.truncate_of(float, base + keep * ch);
         }
         if keep == 0 {
             return Ok(Step::Again);
@@ -1944,6 +2016,157 @@ mod tests {
         (t, all, first.unwrap_or(0))
     }
 
+    /// A whole track's integer samples from position 0 on, and the first block's position.
+    fn decode_ints(file: &[u8]) -> (Track, Vec<i32>, i64) {
+        let mut t = Track::open(Box::new(Cursor::new(file.to_vec()))).unwrap();
+        let ch = t.info.channels as usize;
+        let mut out = Out::default();
+        let (mut all, mut first) = (Vec::new(), None);
+        while let Some(b) = t.next(&mut out).unwrap() {
+            first.get_or_insert(b.pos);
+            let lo = ((-b.pos).max(0) as usize).min(b.frames);
+            all.extend_from_slice(&out.int[lo * ch..b.frames * ch]);
+            out.clear();
+        }
+        (t, all, first.unwrap_or(0))
+    }
+
+    /// ALAC through Windows' decoder is lossless: each ALAC fixture (FFmpeg's, made from a WAV or FLAC fixture)
+    /// decodes to the same integers as the file it was made from, count included, in WAVE channel order (5.1
+    /// from ALAC's own order); MP4, QuickTime and Matroska alike. Controls: the first two channels swapped, and
+    /// the source shifted by one sample, must differ.
+    #[test]
+    fn alac_decodes_to_the_samples_it_was_made_from() {
+        let f = |n: &str| std::fs::read(format!("{}/fixtures/{n}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        for (alac, src, bits, ch, mask, container) in [
+            ("s64-alac.m4a", "s64.wav", 16, 2, 3, "MP4"),
+            ("s64-alac.mov", "s64.wav", 16, 2, 3, "MP4"),
+            ("s64-alac24.mka", "s64.flac", 24, 2, 3, "Matroska"),
+            ("s64-alac6.m4a", "s64-6ch.flac", 24, 6, 0x3F, "MP4"),
+        ] {
+            let (t, got, first) = decode_ints(&f(alac));
+            let (_, want, _) = decode_ints(&f(src));
+            assert_eq!((t.info.codec, t.info.container, t.info.bits, t.info.channels, t.info.mask, t.info.float, first), ("ALAC", container, bits, ch, mask, false, 0), "{alac}");
+            assert_eq!(got.len(), want.len(), "{alac}: sample count");
+            assert!(got == want, "{alac}: not bit-exact");
+            assert!((t.info.duration - want.len() as f64 / ch as f64 / t.info.rate as f64).abs() < 1e-6, "{alac}: duration {}", t.info.duration);
+            // controls
+            let mut swapped = Track::open(Box::new(Cursor::new(f(alac)))).unwrap();
+            swapped.set_test_fault(3);
+            let mut out = Out::default();
+            let mut s = Vec::new();
+            while swapped.next(&mut out).unwrap().is_some() {
+                s.extend_from_slice(&out.int);
+                out.clear();
+            }
+            assert!(s.len() == want.len() && s != want, "{alac}: the swapped control must differ");
+            assert!(got[ch as usize..] != want[..want.len() - ch as usize], "{alac}: the shifted control must differ");
+        }
+    }
+
+    /// Seeks land on the packet holding the target (packets stand alone): in MP4 by the sample table, in Matroska
+    /// by block times rounded to the millisecond put back on the 4096-sample grid; what follows is the source's
+    /// samples from there. Control: without the grid, the Matroska landing is off by the rounding.
+    #[test]
+    fn alac_seeks_land_on_the_packet_holding_the_target() {
+        let f = |n: &str| std::fs::read(format!("{}/fixtures/{n}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        // 11025 Hz: a 4096-sample packet lasts 371.5 ms, so Matroska's millisecond block times are rounded
+        let (_, want, _) = decode_ints(&f("s64-alac-seek.m4a"));
+        assert_eq!(want.len(), 17640 * 2);
+        for (name, grid) in [("s64-alac-seek.m4a", true), ("s64-alac-seek.mka", true), ("s64-alac-seek.mka", false)] {
+            let mut t = Track::open(Box::new(Cursor::new(f(name)))).unwrap();
+            t.mf_fixed = grid;
+            let (rate, ch) = (t.info.rate as f64, t.info.channels as usize);
+            let mut off = 0;
+            for s in [0.0, 0.2, 0.5, 0.987_654, 4096.0 / rate, 8193.0 / rate, 1.55] {
+                t.seek(s).unwrap();
+                let k = (s * rate) as i64;
+                let mut out = Out::default();
+                // the first block that reaches the target (Matroska lands on the cluster before it; the blocks
+                // before the target are skipped, as the player does)
+                let b = loop {
+                    out.clear();
+                    let b = t.next(&mut out).unwrap().unwrap();
+                    if b.pos + b.frames as i64 > k {
+                        break b;
+                    }
+                };
+                off += (b.pos - (k - k % 4096)).abs();
+                if grid {
+                    assert_eq!(b.pos, k - k % 4096, "{name} at {s}");
+                    let at = b.pos as usize * ch;
+                    assert!(out.int[..] == want[at..at + out.int.len()], "{name} at {s}: samples");
+                }
+            }
+            println!("{name}: total landing error {off} samples over 7 seeks (grid {grid})");
+            assert_eq!(off > 0, !grid, "{name}: total landing error {off} samples (grid {grid})");
+        }
+    }
+
+    /// A packet Windows' ALAC decoder gives nothing for (measured: 2460 samples of -32768 then 0, which FFmpeg
+    /// decodes) leaves a gap where it was: the packet after it keeps its own place (and its samples), and the
+    /// track counts the empty packet. Control: placing blocks one after another (as for AAC) moves the third
+    /// packet's samples 4096 early.
+    #[test]
+    fn a_packet_windows_alac_decoder_drops_leaves_a_gap_not_a_shift() {
+        let d = std::fs::read(format!("{}/fixtures/s64-alac-gap.m4a", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        for fixed in [true, false] {
+            let mut t = Track::open(Box::new(Cursor::new(d.clone()))).unwrap();
+            t.mf_fixed = fixed;
+            let mut out = Out::default();
+            let mut blocks = Vec::new();
+            while let Some(b) = t.next(&mut out).unwrap() {
+                blocks.push((b.pos, b.frames, out.int[..4].to_vec()));
+                out.clear();
+            }
+            let third = vec![-45 << 16, -46 << 16, 94 << 16, 47 << 16];
+            let want = if fixed { vec![(0, 4096), (8192, 4096)] } else { vec![(0, 4096), (4096, 4096)] };
+            assert_eq!(blocks.iter().map(|b| (b.0, b.1)).collect::<Vec<_>>(), want, "fixed {fixed}");
+            assert_eq!(blocks[1].2, third);
+            assert_eq!(t.frame_counts(), Some((3, 1)));
+        }
+    }
+
+    /// What is refused at open says why, and nothing is decoded: a CAF file by name, ALAC without Media
+    /// Foundation (a Windows N edition), a cookie cut short or with impossible fields, an 'alac' box of another
+    /// version, and a Matroska ALAC track whose CodecPrivate is missing.
+    #[test]
+    fn alac_and_caf_refusals_say_why() {
+        let f = |n: &str| std::fs::read(format!("{}/fixtures/{n}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let open = |d: Vec<u8>| Track::open(Box::new(Cursor::new(d))).err().unwrap_or_default();
+        let mut caf = b"caff\x00\x01\x00\x00desc".to_vec();
+        caf.extend([0u8; 40]);
+        assert!(open(caf).contains("CAF (Core Audio Format)"));
+        mf::pretend_missing(true);
+        let e = open(f("s64-alac.m4a"));
+        mf::pretend_missing(false);
+        assert!(e.contains("Media Feature Pack") && e.contains("ALAC"), "{e}");
+        // the cookie inside the 'alac' box (after its version and flags): its fields changed in place
+        let m4a = f("s64-alac.m4a");
+        let at = m4a.windows(8).rposition(|w| &w[4..] == b"alac").unwrap() + 12;
+        let with = |i: usize, v: u8| {
+            let mut d = m4a.clone();
+            d[at + i] = v;
+            open(d)
+        };
+        assert!(with(5, 7).contains("bits per sample"), "{}", with(5, 7));
+        assert!(with(9, 0).contains("channels"));
+        assert!(with(9, 12).contains("channels"));
+        assert!(with(0, 0x80).contains("frame length"));
+        assert!(with(4, 3).contains("version"));
+        assert!(with(20, 0x7F).contains("Hz"));
+        assert!(with(9, 2).is_empty(), "the control: the same value written back opens");
+        let mut v1 = m4a.clone();
+        v1[at - 4] = 1;
+        assert!(open(v1).contains("'alac' box version 1"));
+        // Matroska: the CodecPrivate element (ID 63 A2, 24 octets) made a Void element (EC) of the same length
+        let mut mka = f("s64-alac24.mka");
+        let p = mka.windows(3).position(|w| w == [0x63, 0xA2, 0x98]).unwrap();
+        mka[p..p + 2].copy_from_slice(&[0xEC, 0x99]);
+        let e = open(mka);
+        assert!(e.contains("cookie is short"), "{e}");
+    }
+
     #[test]
     fn ac3_eac3_and_dts_files_and_containers() {
         use crate::mutate::S64;
@@ -2182,7 +2405,7 @@ mod tests {
                 Err(_) => refused += 1,
                 Ok(Dec::Mf(mut d)) => {
                     made += 1;
-                    let mut out = Vec::new();
+                    let mut out = Out::default();
                     for len in [1usize, 7, 200, 700] {
                         let junk: Vec<u8> = (0..len)
                             .map(|_| {
@@ -2193,7 +2416,7 @@ mod tests {
                         let _ = d.decode(&junk, &mut out);
                     }
                     let _ = d.drain(&mut out);
-                    assert!(out.iter().all(|x| x.is_finite()));
+                    assert!(out.float.iter().all(|x| x.is_finite()));
                 }
                 Ok(_) => unreachable!(),
             }

@@ -927,7 +927,7 @@ fn vp9_mutation_loop_never_panics() {
 const WHOLE_VP9: [usize; 4] = [30 + 18, 20 + 10, 24 + 12, 30 + 30];
 
 // ---- sound -----------------------------------------------------------------------------------------------------
-pub(crate) const S64: [&[u8]; 29] = [
+pub(crate) const S64: [&[u8]; 34] = [
     include_bytes!("../fixtures/s64.wav"),
     include_bytes!("../fixtures/s64.flac"),
     include_bytes!("../fixtures/s64-6ch.flac"),
@@ -957,7 +957,15 @@ pub(crate) const S64: [&[u8]; 29] = [
     include_bytes!("../fixtures/s64.dts"),
     include_bytes!("../fixtures/s64-14le.dts"),
     include_bytes!("../fixtures/s64-dts.mka"),
+    include_bytes!("../fixtures/s64-alac.m4a"),
+    include_bytes!("../fixtures/s64-alac.mov"),
+    include_bytes!("../fixtures/s64-alac24.mka"),
+    include_bytes!("../fixtures/s64-alac6.m4a"),
+    include_bytes!("../fixtures/s64-alac-seek.mka"),
 ];
+
+/// The ALAC fixtures' places in S64.
+const ALAC: std::ops::Range<usize> = 29..34;
 
 /// Samples decoded from each whole sound fixture (frames per channel) and an FNV-1a hash of them. Checked against
 /// FFmpeg's decoding (bit-exact for WAV and FLAC, within 1.8e-7 for Vorbis; Ogg and WebM decode alike; Opus
@@ -966,8 +974,9 @@ pub(crate) const S64: [&[u8]; 29] = [
 /// lengths and alignment, AAC SNR 136 dB or better, MP3 88 dB or better; AC-3 and E-AC-3, undithered, against
 /// FFmpeg's ac3/eac3 decoders: the same lengths, SNR 103.07 dB or better; the E-AC-3 7.1 programme (a dependent
 /// substream) channel by channel against the substreams decoded alone; DTS against FFmpeg's dca decoder: SNR
-/// 114.43 dB or better, the 14-bit little-endian copy alike).
-const S64_WHOLE: [(u64, u64); 29] = [
+/// 114.43 dB or better, the 14-bit little-endian copy alike; ALAC through Media Foundation bit-exact against
+/// the WAV and FLAC fixtures it was made from and against FFmpeg's decoding).
+const S64_WHOLE: [(u64, u64); 34] = [
     (2000, 0x182d_05cd_a0ea_6ba5),
     (2000, 0x34e6_af56_8bdf_00a5),
     (2756, 0xe71b_5453_38dc_e105),
@@ -997,6 +1006,12 @@ const S64_WHOLE: [(u64, u64); 29] = [
     (12288, 0xabd9_b26f_40b8_74fe),
     (12288, 0xabd9_b26f_40b8_74fe),
     (12288, 0xe7d2_23c2_bf07_229c),
+    // ALAC: the same samples as the WAV (twice), the FLAC and the 6-channel FLAC fixtures, so the same sums
+    (2000, 0x182d_05cd_a0ea_6ba5),
+    (2000, 0x182d_05cd_a0ea_6ba5),
+    (2000, 0x34e6_af56_8bdf_00a5),
+    (2756, 0xe71b_5453_38dc_e105),
+    (17640, 0x9062_ffa2_50fa_0765),
 ];
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1084,7 +1099,7 @@ fn sound_fixtures_decode_to_their_checksums() {
 }
 
 /// Media Foundation's decoders give back what they take: the private memory of this process after decoding the
-/// AAC and MP3 fixtures 150 times grows by less than 8 MB; the control (each output sample's release left
+/// AAC, MP3 and ALAC fixtures 150 times grows by less than 8 MB; the control (each output sample's release left
 /// out) must grow it by more than 20 MB in 60 times. The memory is the whole process's, so the measuring runs in a
 /// child process of its own: tests running beside it in the same process would count as growth.
 #[test]
@@ -1125,7 +1140,8 @@ fn media_foundation_decoders_release_what_they_take() {
     let run = |times: usize, leak: bool| -> f64 {
         let before = private();
         for i in 0..times {
-            let f = S64[14 + i % 7];
+            // AAC and MP3, then ALAC (whose decoder adds a buffer of its own to every output sample)
+            let f = if i % 12 < 7 { S64[14 + i % 12] } else { S64[ALAC.start + i % 12 - 7] };
             let mut t = Track::open(Box::new(Cursor::new(f.to_vec()))).unwrap();
             if leak {
                 t.set_test_fault(4);
@@ -1166,6 +1182,74 @@ fn sound_mutation_case() {
             println!("case {case}: fixture {}, {:?}", case % S64.len(), run_sound(&f, false).map(|r| r.frames));
         }
     }
+}
+
+/// Damaged ALAC files only (MP4, QuickTime and Matroska; stereo, 24-bit, 5.1): 20,000 cases, each through
+/// run_sound (decoded to its end, a seek, the pipeline). Windows' decoder runs in this process, so a crash in it
+/// would end the test run; a panic, a lost frame or a slow case fails it. The errors met are counted by kind.
+#[test]
+fn alac_mutation_loop_never_panics() {
+    let cases = 20_000;
+    let start = Instant::now();
+    let mut rng = Rng(0xA1AC_0000_0000_0001);
+    let (mut ok, mut panics, mut leaks, mut hangs) = (0, Vec::new(), Vec::new(), Vec::new());
+    let mut kinds: std::collections::BTreeMap<String, usize> = Default::default();
+    let only: Option<usize> = std::env::var("ALAC_CASE").ok().and_then(|v| v.parse().ok());
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    for case in 0..cases {
+        let src = S64[ALAC.start + case % ALAC.len()];
+        // a third damage the headers' end of the file, the rest only past its first third (the packets)
+        let f = if case % 3 == 0 {
+            mutate(src, &mut rng)
+        } else {
+            let keep = src.len() / 3;
+            let mut f = src[..keep].to_vec();
+            f.extend(mutate(&src[keep..], &mut rng));
+            f
+        };
+        // ALAC_CASE=N runs only case N (its time and result printed)
+        if only.is_some_and(|n| n != case) {
+            continue;
+        }
+        let t0 = Instant::now();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_sound(&f, false)));
+        if only.is_some() {
+            std::panic::set_hook(hook);
+            println!("case {case}: fixture {}, {} ms, {:?}", ALAC.start + case % ALAC.len(), t0.elapsed().as_millis(), r.as_ref().map(|r| r.as_ref().map(|s| s.frames)));
+            return;
+        }
+        match r {
+            Ok(Ok(_)) => ok += 1,
+            Ok(Err(e)) if e.contains("LEAK") || e.contains("on and on") => leaks.push((case, e)),
+            Ok(Err(e)) => {
+                // the message without its numbers
+                let k: String = e.chars().map(|c| if c.is_ascii_digit() { '#' } else { c }).take(90).collect();
+                *kinds.entry(k).or_default() += 1;
+            }
+            Err(_) => panics.push(case),
+        }
+        if t0.elapsed() > Duration::from_secs(2) {
+            hangs.push((case, t0.elapsed().as_millis()));
+        }
+    }
+    std::panic::set_hook(hook);
+    let err: usize = kinds.values().sum();
+    println!(
+        "alac mutation loop: {cases} cases in {:.2} s: {ok} played through, {err} errors, {} panics, {} leaks, {} slow",
+        start.elapsed().as_secs_f64(),
+        panics.len(),
+        leaks.len(),
+        hangs.len()
+    );
+    for (k, n) in &kinds {
+        println!("  {n:>6}  {k}");
+    }
+    assert!(panics.is_empty(), "panics in cases {:?}", &panics[..panics.len().min(20)]);
+    assert!(leaks.is_empty(), "leaks: {:?}", &leaks[..leaks.len().min(10)]);
+    assert!(hangs.is_empty(), "slow cases: {hangs:?}");
+    assert!(err > cases / 20, "the mutations should break many files ({err} errors)");
+    assert!(ok > cases / 20, "some damaged files should still play ({ok})");
 }
 
 #[test]

@@ -573,6 +573,8 @@ fn parse_sound_entry(kind: [u8; 4], entry: &[u8], t: &mut Track) -> Result<()> {
         b"ac-3" => b"dac3",
         b"ec-3" => b"dec3",
         b"dtsc" | b"dtsh" | b"dtsl" | b"dtse" => b"ddts",
+        // ALAC: its magic cookie in an 'alac' box (QuickTime: inside 'wave')
+        b"alac" => b"alac",
         _ => return Ok(()),
     };
     let mut e = Cur::new(entry);
