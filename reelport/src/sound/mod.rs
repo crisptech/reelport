@@ -1439,6 +1439,15 @@ impl Pipeline {
         self.controls
     }
 
+    /// As set_controls with no glide: for the start (a muted start must not click on).
+    pub fn start_controls(&mut self, c: Controls) {
+        let glide = self.eq.no_glide;
+        self.eq.no_glide = true;
+        self.set_controls(c);
+        self.eq.no_glide = glide;
+        self.gain.jump();
+    }
+
     /// Whether the track has been decoded to its end (or there is none) and everything queued was taken.
     pub fn done(&self) -> bool {
         self.queue.is_empty() && (self.silent_at.is_some() || ((self.track.is_none() || self.ended) && !self.stretching))

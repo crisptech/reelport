@@ -63,6 +63,45 @@ pub const CS_HREDRAW: u32 = 0x0002;
 pub const CS_VREDRAW: u32 = 0x0001;
 pub const GWLP_USERDATA: i32 = -21;
 pub const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
+pub const WS_CHILD: u32 = 0x4000_0000;
+pub const WS_POPUP: u32 = 0x8000_0000;
+pub const WS_VISIBLE: u32 = 0x1000_0000;
+pub const WS_CLIPSIBLINGS: u32 = 0x0400_0000;
+pub const WS_CLIPCHILDREN: u32 = 0x0200_0000;
+pub const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+pub const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+pub const SW_HIDE: i32 = 0;
+pub const WM_MOVE: u32 = 0x0003;
+pub const WM_COPYDATA: u32 = 0x004A;
+pub const GWL_STYLE: i32 = -16;
+pub const GA_ROOT: u32 = 2;
+pub const HWND_MESSAGE: HWND = -3;
+pub const HWND_TOP: HWND = 0;
+pub const SWP_NOZORDER: u32 = 0x0004;
+pub const SWP_NOACTIVATE: u32 = 0x0010;
+pub const SWP_FRAMECHANGED: u32 = 0x0020;
+pub const SWP_SHOWWINDOW: u32 = 0x0040;
+pub const SWP_NOOWNERZORDER: u32 = 0x0200;
+pub const SWP_ASYNCWINDOWPOS: u32 = 0x4000;
+pub const MONITOR_DEFAULTTONEAREST: u32 = 2;
+pub const SMTO_BLOCK: u32 = 0x0001;
+pub const SMTO_ABORTIFHUNG: u32 = 0x0002;
+
+#[repr(C)]
+pub struct COPYDATASTRUCT {
+    pub data: usize,
+    pub len: u32,
+    pub ptr: *const c_void,
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub struct MONITORINFO {
+    pub size: u32,
+    pub monitor: RECT,
+    pub work: RECT,
+    pub flags: u32,
+}
 
 #[link(name = "user32")]
 extern "system" {
@@ -95,6 +134,15 @@ extern "system" {
     pub fn GetClientRect(hwnd: HWND, rect: *mut RECT) -> i32;
     pub fn SetWindowLongPtrW(hwnd: HWND, index: i32, value: isize) -> isize;
     pub fn GetWindowLongPtrW(hwnd: HWND, index: i32) -> isize;
+    pub fn SetWindowPos(hwnd: HWND, after: HWND, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32;
+    pub fn GetWindowRect(hwnd: HWND, rect: *mut RECT) -> i32;
+    pub fn ClientToScreen(hwnd: HWND, point: *mut [i32; 2]) -> i32;
+    pub fn GetAncestor(hwnd: HWND, flags: u32) -> HWND;
+    pub fn MonitorFromWindow(hwnd: HWND, flags: u32) -> isize;
+    pub fn GetMonitorInfoW(monitor: isize, info: *mut MONITORINFO) -> i32;
+    pub fn FindWindowExW(parent: HWND, after: HWND, class: *const u16, title: *const u16) -> HWND;
+    pub fn SendMessageTimeoutW(hwnd: HWND, msg: u32, w: usize, l: isize, flags: u32, ms: u32, result: *mut usize) -> isize;
+    pub fn SetWindowTextW(hwnd: HWND, text: *const u16) -> i32;
     pub fn SetThreadDpiAwarenessContext(context: isize) -> isize;
 }
 
@@ -189,6 +237,7 @@ extern "system" {
     pub fn CoInitializeEx(reserved: *mut c_void, coinit: u32) -> i32;
     pub fn CoCreateInstance(clsid: *const GUID, outer: *mut c_void, context: u32, iid: *const GUID, out: *mut *mut c_void) -> i32;
     pub fn CoTaskMemFree(p: *mut c_void);
+    pub fn PropVariantClear(pv: *mut c_void) -> i32;
 }
 
 pub const COINIT_MULTITHREADED: u32 = 0;
@@ -598,7 +647,15 @@ pub mod slot {
     pub const VCTX_SUBMIT_DECODER_BUFFERS: usize = 11;
     // IMMDeviceEnumerator, IMMDevice
     pub const MMENUM_GET_DEFAULT_AUDIO_ENDPOINT: usize = 4;
+    pub const MMENUM_ENUM_AUDIO_ENDPOINTS: usize = 3;
+    pub const MMENUM_GET_DEVICE: usize = 5;
     pub const MMDEV_ACTIVATE: usize = 3;
+    pub const MMDEV_OPEN_PROPERTY_STORE: usize = 4;
+    pub const MMDEV_GET_ID: usize = 5;
+    // IMMDeviceCollection, IPropertyStore
+    pub const MMCOL_GET_COUNT: usize = 3;
+    pub const MMCOL_ITEM: usize = 4;
+    pub const PROPS_GET_VALUE: usize = 5;
     // IAudioClient
     pub const AC_INITIALIZE: usize = 3;
     pub const AC_GET_BUFFER_SIZE: usize = 4;

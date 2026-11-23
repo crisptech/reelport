@@ -55,14 +55,118 @@ unsafe fn format_of(f: *const WAVEFORMATEX) -> Format {
     Format { rate: w.nSamplesPerSec, channels: w.nChannels as u32, mask, float, bits: w.wBitsPerSample }
 }
 
-/// Opens the default render endpoint's IAudioClient and gives its mix format (to free with CoTaskMemFree).
-unsafe fn default_client() -> Result<(Com, *mut WAVEFORMATEX), String> {
+/// A sound output the system has (an active render endpoint).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Device {
+    /// The endpoint ID string (stable across runs; what `Sound::open_on` takes).
+    pub id: String,
+    /// The name Windows shows for it (PKEY_Device_FriendlyName).
+    pub name: String,
+    /// The default output for multimedia (the one `Sound::open` uses).
+    pub default: bool,
+}
+
+unsafe fn enumerator() -> Result<Com, String> {
     CoInitializeEx(null_mut(), COINIT_MULTITHREADED);
-    let mut enumerator = Com::null();
-    hr(CoCreateInstance(&CLSID_MMDEVICEENUMERATOR, null_mut(), CLSCTX_ALL, &IID_IMMDEVICEENUMERATOR, &mut enumerator.0), "MMDeviceEnumerator")?;
-    let default: unsafe extern "system" fn(*mut c_void, u32, u32, *mut *mut c_void) -> i32 = enumerator.method(slot::MMENUM_GET_DEFAULT_AUDIO_ENDPOINT);
+    let mut e = Com::null();
+    hr(CoCreateInstance(&CLSID_MMDEVICEENUMERATOR, null_mut(), CLSCTX_ALL, &IID_IMMDEVICEENUMERATOR, &mut e.0), "MMDeviceEnumerator")?;
+    Ok(e)
+}
+
+/// An IMMDevice's ID string.
+unsafe fn device_id(device: &Com) -> Option<String> {
+    let get: unsafe extern "system" fn(*mut c_void, *mut *mut u16) -> i32 = device.method(slot::MMDEV_GET_ID);
+    let mut p = null_mut();
+    if get(device.0, &mut p) < 0 || p.is_null() {
+        return None;
+    }
+    let mut n = 0;
+    while *p.add(n) != 0 {
+        n += 1;
+    }
+    let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
+    CoTaskMemFree(p.cast());
+    Some(s)
+}
+
+/// PKEY_Device_FriendlyName {a45c254e-df1c-4efd-8020-67d146a850e0}, 14
+#[repr(C)]
+struct PropertyKey(GUID, u32);
+const PKEY_DEVICE_FRIENDLY_NAME: PropertyKey = PropertyKey(GUID(0xa45c254e, 0xdf1c, 0x4efd, [0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0]), 14);
+const VT_LPWSTR: u16 = 31;
+
+unsafe fn device_name(device: &Com) -> Option<String> {
+    let open: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32 = device.method(slot::MMDEV_OPEN_PROPERTY_STORE);
+    let mut store = Com::null();
+    if open(device.0, 0, &mut store.0) < 0 || store.is_null() {
+        return None;
+    }
+    let get: unsafe extern "system" fn(*mut c_void, *const PropertyKey, *mut c_void) -> i32 = store.method(slot::PROPS_GET_VALUE);
+    // PROPVARIANT: the type in the first two octets, the string pointer at octet 8 (24 octets in all)
+    let mut pv = [0u64; 3];
+    if get(store.0, &PKEY_DEVICE_FRIENDLY_NAME, pv.as_mut_ptr().cast()) < 0 {
+        return None;
+    }
+    let vt = (pv[0] & 0xffff) as u16;
+    let p = pv[1] as *const u16;
+    let name = if vt == VT_LPWSTR && !p.is_null() {
+        let mut n = 0;
+        while *p.add(n) != 0 {
+            n += 1;
+        }
+        Some(String::from_utf16_lossy(std::slice::from_raw_parts(p, n)))
+    } else {
+        None
+    };
+    PropVariantClear(pv.as_mut_ptr().cast());
+    name
+}
+
+/// The active sound outputs, in the system's order.
+pub fn devices() -> Result<Vec<Device>, String> {
+    // SAFETY: COM calls with valid out-parameters; every interface is released when its Com drops
+    unsafe {
+        let e = enumerator()?;
+        let default: unsafe extern "system" fn(*mut c_void, u32, u32, *mut *mut c_void) -> i32 = e.method(slot::MMENUM_GET_DEFAULT_AUDIO_ENDPOINT);
+        let mut d = Com::null();
+        let default_id = if default(e.0, 0, 1, &mut d.0) >= 0 && !d.is_null() { device_id(&d) } else { None };
+        let list: unsafe extern "system" fn(*mut c_void, u32, u32, *mut *mut c_void) -> i32 = e.method(slot::MMENUM_ENUM_AUDIO_ENDPOINTS);
+        let mut col = Com::null();
+        // eRender, DEVICE_STATE_ACTIVE
+        hr(list(e.0, 0, 1, &mut col.0), "EnumAudioEndpoints")?;
+        let count: unsafe extern "system" fn(*mut c_void, *mut u32) -> i32 = col.method(slot::MMCOL_GET_COUNT);
+        let item: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32 = col.method(slot::MMCOL_ITEM);
+        let mut n = 0;
+        hr(count(col.0, &mut n), "IMMDeviceCollection::GetCount")?;
+        let mut out = Vec::new();
+        for i in 0..n.min(64) {
+            let mut dev = Com::null();
+            if item(col.0, i, &mut dev.0) < 0 || dev.is_null() {
+                continue;
+            }
+            let Some(id) = device_id(&dev) else { continue };
+            let name = device_name(&dev).unwrap_or_else(|| id.clone());
+            out.push(Device { default: default_id.as_deref() == Some(id.as_str()), id, name });
+        }
+        Ok(out)
+    }
+}
+
+/// Opens a render endpoint's IAudioClient (the default one, or the one with endpoint ID `id`) and gives its
+/// mix format (to free with CoTaskMemFree).
+unsafe fn client_on(id: Option<&str>) -> Result<(Com, *mut WAVEFORMATEX), String> {
+    let enumerator = enumerator()?;
     let mut device = Com::null();
-    hr(default(enumerator.0, 0, 1, &mut device.0), "no default sound output (GetDefaultAudioEndpoint)")?;
+    match id {
+        None => {
+            let default: unsafe extern "system" fn(*mut c_void, u32, u32, *mut *mut c_void) -> i32 = enumerator.method(slot::MMENUM_GET_DEFAULT_AUDIO_ENDPOINT);
+            hr(default(enumerator.0, 0, 1, &mut device.0), "no default sound output (GetDefaultAudioEndpoint)")?;
+        }
+        Some(id) => {
+            let get: unsafe extern "system" fn(*mut c_void, *const u16, *mut *mut c_void) -> i32 = enumerator.method(slot::MMENUM_GET_DEVICE);
+            hr(get(enumerator.0, wide(id).as_ptr(), &mut device.0), "no such sound output (IMMDeviceEnumerator::GetDevice)")?;
+        }
+    }
     let activate: unsafe extern "system" fn(*mut c_void, *const GUID, u32, *const c_void, *mut *mut c_void) -> i32 = device.method(slot::MMDEV_ACTIVATE);
     let mut client = Com::null();
     hr(activate(device.0, &IID_IAUDIOCLIENT, CLSCTX_ALL, std::ptr::null(), &mut client.0), "IAudioClient")?;
@@ -122,9 +226,14 @@ impl Sound {
     /// Opens the default output device in shared mode with its mix format. Nothing is written and the stream is
     /// not started.
     pub fn open() -> Result<Sound, String> {
+        Self::open_on(None)
+    }
+
+    /// As `open`, on the output with endpoint ID `id` (None: the default output).
+    pub fn open_on(id: Option<&str>) -> Result<Sound, String> {
         // SAFETY: COM calls with valid out-parameters; the mix format is freed with CoTaskMemFree
         unsafe {
-            let (client, format) = default_client()?;
+            let (client, format) = client_on(id)?;
             let init: unsafe extern "system" fn(*mut c_void, u32, u32, i64, i64, *const WAVEFORMATEX, *const GUID) -> i32 = client.method(slot::AC_INITIALIZE);
             let fmt = format_of(format);
             let r = init(client.0, 0, 0, BUFFER_100NS, 0, format, std::ptr::null());
@@ -501,7 +610,7 @@ impl Loopback {
     pub fn open() -> Result<Loopback, String> {
         // SAFETY: COM calls with valid out-parameters
         unsafe {
-            let (client, format) = default_client()?;
+            let (client, format) = client_on(None)?;
             let fmt = format_of(format);
             let init: unsafe extern "system" fn(*mut c_void, u32, u32, i64, i64, *const WAVEFORMATEX, *const GUID) -> i32 = client.method(slot::AC_INITIALIZE);
             let r = init(client.0, 0, AUDCLNT_STREAMFLAGS_LOOPBACK, BUFFER_100NS * 5, 0, format, std::ptr::null());

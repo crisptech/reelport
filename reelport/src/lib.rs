@@ -3,27 +3,11 @@
 //! vertical blank against the sound device's clock, which plays the file's sound (WAV, FLAC, Vorbis, Opus; see `sound`)
 //! or silence. Sound files (WAV, FLAC, Ogg, and Matroska, WebM or MP4 without video) play without a graphics device.
 //!
-//! C interface (also usable from Rust and from Python's ctypes):
+//! The C interface is in `reelport.h` (sessions, playback, speed, equalizer, volume, sound outputs, tracks,
+//! chapters, media info, snapshots, events, the window); `session` implements it, and the Python package in
+//! `python/` wraps it. Every call is safe from any thread.
 //!
-//! ```c
-//! void*    rp_quickstart(const wchar_t* video, const wchar_t* reserved, uint32_t flags); // opens and plays
-//! intptr_t rp_window(void* h);                  // the HWND (waits up to 5 s for it; 0 if there is none)
-//! int      rp_is_open(void* h);                 // 1 until the window is closed
-//! int      rp_wait(void* h, uint32_t ms);       // waits for the window to close: 1 closed, 0 still open
-//! void     rp_play(void* h);
-//! void     rp_pause(void* h);
-//! int      rp_seek(void* h, double seconds);    // keyframe at or before at once, then the exact frame
-//! double   rp_position(void* h);                // seconds, from the playback clock
-//! size_t   rp_stats(void* h, char* buf, size_t cap); // JSON: frames shown/late/dropped, decoder, seek times
-//! void     rp_mark(void* h, const char* name);  // adds a moment to the trace (UTF-8)
-//! size_t   rp_trace(void* h, char* buf, size_t cap); // the trace as text; returns its full length
-//! void     rp_close(void* h);                   // closes the window, ends the threads, frees h
-//! int      rp_decode_frames(const wchar_t* video, double start, uint32_t count, uint32_t flags,
-//!                           rp_frame_cb cb, void* ctx);  // test aid: decoded frames back as NV12 or P010
-//! size_t   rp_last_error(char* buf, size_t cap);
-//! ```
-//!
-//! `rp_quickstart` returns at once. A render thread loads Direct3D 11 and creates the device while a window
+//! `rp_open` (and `rp_quickstart`) return at once. A render thread loads Direct3D 11 and creates the device while a window
 //! thread creates and shows the window, a loader thread opens the file and reads its first sample and a sound
 //! thread opens the sound device. The render thread then makes the decoder, decodes the first keyframe,
 //! makes a flip-model swap chain and presents it, and plays on. The window answers moves, resizes, Space
@@ -45,16 +29,16 @@ pub mod mp4;
 mod mutate;
 pub mod player;
 mod render;
+pub mod session;
 pub mod soft;
 pub mod sound;
 mod sys;
 mod trace;
 pub mod vp9;
 
-use std::ffi::{c_char, c_void, CStr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Once};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use sys::*;
@@ -87,13 +71,51 @@ pub mod flags {
     /// Decode on the processor with reelport's own H.264 decoder even when the graphics card could (it is
     /// used without this flag when the graphics card cannot decode the stream).
     pub const SOFTWARE: u32 = 2048;
+    /// No window on screen (tests): the window is made but never shown.
+    pub const HIDDEN: u32 = 4096;
+    /// Start paused (the first picture shown, the sound not started).
+    pub const START_PAUSED: u32 = 8192;
+    /// Start muted.
+    pub const START_MUTED: u32 = 16384;
+    /// Take files other processes hand over (rp_handover): a HANDOVER event brings each path.
+    pub const ACCEPT_HANDOVER: u32 = 32768;
+    /// Test switch for the storm test's control: commands queued without holding the lock throughout.
+    pub const TEST_SPLIT_COMMANDS: u32 = 1 << 30;
+    /// Test switch for the fuzz's control: the render thread panics (a release build ends the process).
+    pub const TEST_PANIC: u32 = 1 << 29;
 }
 
 pub enum Command {
     Pause,
     Play,
     Toggle,
+    /// To the exact frame (the keyframe before it shown first).
     Seek(f64, Instant),
+    /// To the keyframe at or before the time only.
+    SeekFast(f64, Instant),
+    /// One frame on (1) or back (-1), paused.
+    Step(i32),
+    /// Paused at the start.
+    Stop,
+    /// The picture on screen, as BGRA.
+    Snapshot(std::sync::mpsc::Sender<Result<Snapshot, String>>),
+}
+
+/// A copy of the picture on screen: `width` x `height` pixels, four octets each (blue, green, red, 255), rows
+/// top down with no padding.
+pub struct Snapshot {
+    pub width: u32,
+    pub height: u32,
+    pub pts: f64,
+    pub bgra: Vec<u8>,
+}
+
+/// Requests for the sound thread.
+pub enum SoundCmd {
+    /// Play this sound track (MP4 track ID, Matroska TrackNumber).
+    Track(u64),
+    /// Play on this output (an endpoint ID; None: the default output).
+    Device(Option<String>),
 }
 
 /// Playback numbers for rp_stats.
@@ -102,6 +124,8 @@ pub struct Stats {
     pub shown: u64,
     pub late: u64,
     pub dropped: u64,
+    /// Pictures shown on past the time of the one after them (the decoder had not caught up).
+    pub held: u64,
     pub decoded: u64,
     pub skipped: u64,
     pub order_errors: u64,
@@ -110,6 +134,8 @@ pub struct Stats {
     pub duration: f64,
     pub paused: bool,
     pub ended: bool,
+    /// Stopped (paused at the start by a stop) until the next play or seek.
+    pub stopped: bool,
     pub seeks: u64,
     pub seek_first_ms: f64,
     pub seek_exact_ms: f64,
@@ -119,6 +145,10 @@ pub struct Stats {
     pub size: (u32, u32),
     /// The sound track and how it is played ("none (why)" when there is none reelport decodes).
     pub sound: String,
+    /// The sound output's endpoint ID ("" for the default) and the sound track played (0: the first).
+    pub device: String,
+    pub sound_track: u64,
+    pub speed: f64,
 }
 
 fn json_str(s: &str) -> String {
@@ -138,12 +168,13 @@ fn json_str(s: &str) -> String {
 impl Stats {
     pub fn json(&self) -> String {
         format!(
-            "{{\"shown\":{},\"late\":{},\"dropped\":{},\"decoded\":{},\"skipped\":{},\"order_errors\":{},\"position\":{:.4},\"shown_pts\":{:.4},\
-             \"duration\":{:.4},\"paused\":{},\"ended\":{},\"seeks\":{},\"seek_first_ms\":{:.2},\"seek_exact_ms\":{:.2},\
-             \"seek_landed\":{:.4},\"width\":{},\"height\":{},\"decoder\":{},\"clock\":{},\"sound\":{}}}",
+            "{{\"shown\":{},\"late\":{},\"dropped\":{},\"held\":{},\"decoded\":{},\"skipped\":{},\"order_errors\":{},\"position\":{:.4},\"shown_pts\":{:.4},\
+             \"duration\":{:.4},\"paused\":{},\"ended\":{},\"stopped\":{},\"seeks\":{},\"seek_first_ms\":{:.2},\"seek_exact_ms\":{:.2},\
+             \"seek_landed\":{:.4},\"width\":{},\"height\":{},\"speed\":{},\"sound_track\":{},\"device\":{},\"decoder\":{},\"clock\":{},\"sound\":{}}}",
             self.shown,
             self.late,
             self.dropped,
+            self.held,
             self.decoded,
             self.skipped,
             self.order_errors,
@@ -152,12 +183,16 @@ impl Stats {
             self.duration,
             self.paused,
             self.ended,
+            self.stopped,
             self.seeks,
             self.seek_first_ms,
             self.seek_exact_ms,
             self.seek_landed,
             self.size.0,
             self.size.1,
+            if self.speed > 0.0 { self.speed } else { 1.0 },
+            self.sound_track,
+            json_str(&self.device),
             json_str(&self.decoder),
             json_str(self.clock),
             json_str(&self.sound),
@@ -165,20 +200,45 @@ impl Stats {
     }
 }
 
+/// One file's playback: what its threads (render, loader, sound) share. A session (`session`) makes a new one
+/// for every file it loads; the window outlives it.
 pub struct Shared {
     pub trace: trace::Trace,
     pub flags: u32,
     /// A sound file (WAV, FLAC, Ogg): no render thread, the sound thread plays it and answers the commands.
     pub sound_only: bool,
+    pub path: PathBuf,
+    /// Where playback starts (seconds), and the video and sound tracks asked for (None: the first).
+    pub start: f64,
+    pub video_choice: Option<u64>,
+    pub sound_choice: Option<u64>,
     trace_file: Option<PathBuf>,
     presented: AtomicBool,
-    open: AtomicBool,
-    hwnd: AtomicIsize,
+    pub win: Arc<session::Win>,
     state: Mutex<State>,
     wake: Condvar,
     /// Set on every state change (a command, a resize, closing): wakes the render thread's waits.
     kick: Event,
     pub stats: Mutex<Stats>,
+    /// Speed, equalizer, volume and mute, and a count bumped on every change (the sound thread applies them).
+    pub controls: Mutex<sound::Controls>,
+    pub controls_gen: AtomicU64,
+    /// Why playback stopped for good (the file can't be opened or decoded, the graphics device failed).
+    pub error: Mutex<Option<String>>,
+    pub events: Arc<session::Events>,
+    /// The sound output asked for (an endpoint ID; None: the default).
+    pub device: Mutex<Option<String>>,
+    pub live: session::Live,
+    /// The state last sent as an event (-1: none yet), and whether the tracks and an error were sent.
+    pub last_state: AtomicI32,
+    pub tracks_sent: AtomicBool,
+    pub error_sent: AtomicBool,
+    /// Test switch (a control for the storm test): commands are queued with a read-modify-write split over
+    /// two lock holds, so commands from several threads can be lost.
+    pub split_commands: bool,
+    /// Commands queued and taken, for the storm test's count.
+    pub queued: AtomicU64,
+    pub taken: AtomicU64,
 }
 
 #[derive(Default)]
@@ -190,12 +250,61 @@ struct State {
     source: Option<Result<player::Source, String>>,
     /// Some(None): there is no sound device (the clock uses the performance counter).
     sound: Option<Option<Arc<clock::Sound>>>,
+    /// Bumped when the sound thread hands over another sound device.
+    sound_gen: u64,
     commands: Vec<Command>,
+    sound_cmds: Vec<SoundCmd>,
     resize: Option<(u32, u32)>,
     closing: bool,
 }
 
+/// What a file's playback starts with.
+#[derive(Clone, Debug)]
+pub struct Start {
+    pub path: PathBuf,
+    pub flags: u32,
+    pub at: f64,
+    pub video: Option<u64>,
+    pub sound: Option<u64>,
+    pub controls: sound::Controls,
+    /// The sound output (an endpoint ID; None: the default).
+    pub device: Option<String>,
+}
+
 impl Shared {
+    pub fn new(win: Arc<session::Win>, events: Arc<session::Events>, start: Start) -> Shared {
+        let sound_only = sound::is_sound_file(&start.path);
+        let c = start.controls;
+        Shared {
+            trace: trace::Trace::new(trace::process_created()),
+            flags: start.flags,
+            sound_only,
+            path: start.path,
+            start: start.at,
+            video_choice: start.video,
+            sound_choice: start.sound,
+            trace_file: std::env::var_os("REELPORT_TRACE").map(PathBuf::from),
+            presented: AtomicBool::new(false),
+            win,
+            state: Mutex::new(State::default()),
+            wake: Condvar::new(),
+            kick: Event::new(),
+            stats: Mutex::new(Stats { clock: "not started", speed: c.speed, sound_track: start.sound.unwrap_or(0), device: start.device.clone().unwrap_or_default(), ..Default::default() }),
+            controls: Mutex::new(c),
+            controls_gen: AtomicU64::new(1),
+            error: Mutex::new(None),
+            events,
+            device: Mutex::new(start.device),
+            live: session::Live::new(&session::LIVE_PLAYBACKS),
+            last_state: AtomicI32::new(-1),
+            tracks_sent: AtomicBool::new(false),
+            error_sent: AtomicBool::new(false),
+            split_commands: start.flags & flags::TEST_SPLIT_COMMANDS != 0,
+            queued: AtomicU64::new(0),
+            taken: AtomicU64::new(0),
+        }
+    }
+
     pub fn mark(&self, name: &str) {
         self.trace.mark(name);
         if self.presented.load(Ordering::Acquire) {
@@ -212,6 +321,11 @@ impl Shared {
         }
     }
 
+    /// The first picture (or, for a sound file, the first sound) is out.
+    pub fn presented(&self) -> bool {
+        self.presented.load(Ordering::Acquire)
+    }
+
     fn update(&self, f: impl FnOnce(&mut State)) {
         if let Ok(mut s) = self.state.lock() {
             f(&mut s);
@@ -220,7 +334,7 @@ impl Shared {
         self.kick.set();
     }
 
-    /// Waits until `ready` holds or the window is closing; returns the state lock.
+    /// Waits until `ready` holds or playback is closing; returns the state lock.
     fn wait_for(&self, ready: impl Fn(&State) -> bool) -> std::sync::MutexGuard<'_, State> {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         while !ready(&s) && !s.closing {
@@ -229,162 +343,126 @@ impl Shared {
         s
     }
 
-    /// Waits up to `d` for the window to close; true once it is closing.
+    /// Waits up to `d` for playback to close; true once it is closing.
     fn wait_closing(&self, d: Duration) -> bool {
         let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let (s, _) = self.wake.wait_timeout_while(s, d, |s| !s.closing).unwrap_or_else(|e| e.into_inner());
         s.closing
     }
 
-    fn command(&self, c: Command) {
-        self.update(|s| s.commands.push(c));
+    /// Waits for the graphics device (flags::WINDOW_AFTER_DEVICE); true when playback closed first.
+    pub fn wait_device(&self) -> bool {
+        self.wait_for(|s| s.device_ready).closing
     }
 
-    /// The commands waiting (the sound thread takes them for a sound-only file).
-    fn take_commands(&self) -> Vec<Command> {
-        self.state.lock().map(|mut s| std::mem::take(&mut s.commands)).unwrap_or_default()
+    /// Commands queued, taken by the playback threads, and waiting.
+    pub fn command_counts(&self) -> (u64, u64, u64) {
+        let waiting = self.state.lock().map(|s| s.commands.len() as u64).unwrap_or(0);
+        (self.queued.load(Ordering::Acquire), self.taken.load(Ordering::Acquire), waiting)
     }
-}
 
-pub struct Handle {
-    shared: Arc<Shared>,
-    threads: Vec<JoinHandle<()>>,
-}
-
-// ---- window thread -----------------------------------------------------------------------------------------------
-static CLASS: Once = Once::new();
-const CLASS_NAME: &str = "reelport-video";
-
-unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: usize, l: isize) -> isize {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Shared;
-    if ptr.is_null() {
-        return DefWindowProcW(hwnd, msg, w, l);
+    pub fn closing(&self) -> bool {
+        self.state.lock().map(|s| s.closing).unwrap_or(true)
     }
-    let shared = &*ptr;
-    match msg {
-        WM_SIZE => {
-            let (cw, ch) = ((l & 0xffff) as u32, ((l >> 16) & 0xffff) as u32);
-            shared.update(|s| s.resize = Some((cw, ch)));
-            0
-        }
-        WM_ERASEBKGND if shared.presented.load(Ordering::Acquire) => 1,
-        WM_KEYDOWN if w == VK_ESCAPE => {
-            shared.mark("esc");
-            PostMessageW(hwnd, WM_CLOSE, 0, 0);
-            0
-        }
-        WM_KEYDOWN if w == VK_SPACE => {
-            shared.mark("space");
-            shared.command(Command::Toggle);
-            0
-        }
-        render::MSG_SHOW => {
-            ShowWindow(hwnd, SW_SHOW);
-            shared.mark("window shown");
-            shared.update(|s| s.shown = true);
-            0
-        }
-        WM_CLOSE => {
-            DestroyWindow(hwnd);
-            0
-        }
-        WM_DESTROY => {
-            shared.mark("window closed");
-            shared.open.store(false, Ordering::Release);
-            shared.update(|s| s.closing = true);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            PostQuitMessage(0);
-            0
-        }
-        _ => DefWindowProcW(hwnd, msg, w, l),
-    }
-}
 
-/// Client area 1280x720 (smaller on a small screen), centred in the primary work area.
-fn placement(style: u32, ex: u32) -> (i32, i32, i32, i32) {
-    let mut work = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
-    // SAFETY: out-parameters only
-    unsafe {
-        SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut work as *mut RECT).cast(), 0);
+    /// Ends this file's playback threads (the window stays).
+    pub fn close(&self) {
+        self.update(|s| s.closing = true);
+        self.wake_sound();
     }
-    let (ww, wh) = (work.right - work.left, work.bottom - work.top);
-    let mut cw = 1280.min(ww * 5 / 6);
-    let mut ch = cw * 9 / 16;
-    if ch > wh * 5 / 6 {
-        ch = wh * 5 / 6;
-        cw = ch * 16 / 9;
-    }
-    let mut r = RECT { left: 0, top: 0, right: cw, bottom: ch };
-    // SAFETY: one in/out parameter
-    unsafe { AdjustWindowRectEx(&mut r, style, 0, ex) };
-    let (w, h) = (r.right - r.left, r.bottom - r.top);
-    (work.left + (ww - w) / 2, work.top + (wh - h) / 2, w, h)
-}
 
-fn window_thread(shared: Arc<Shared>, title: String) {
-    let f = shared.flags;
-    // SAFETY: plain Win32 calls; the window's user data points at `shared`, which this thread keeps alive until
-    // the window is destroyed (WM_DESTROY clears the pointer)
-    unsafe {
-        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        if f & flags::WINDOW_AFTER_DEVICE != 0 && shared.wait_for(|s| s.device_ready).closing {
-            return;
-        }
-        let instance = GetModuleHandleW(std::ptr::null());
-        let class = wide(CLASS_NAME);
-        CLASS.call_once(|| {
-            let wc = WNDCLASSEXW {
-                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-                style: CS_HREDRAW | CS_VREDRAW,
-                lpfnWndProc: wndproc,
-                cbClsExtra: 0,
-                cbWndExtra: 0,
-                hInstance: instance,
-                hIcon: 0,
-                hCursor: LoadCursorW(0, IDC_ARROW),
-                hbrBackground: GetStockObject(BLACK_BRUSH),
-                lpszMenuName: std::ptr::null(),
-                lpszClassName: class.as_ptr(),
-                hIconSm: 0,
-            };
-            RegisterClassExW(&wc);
-        });
-        let style = WS_OVERLAPPEDWINDOW;
-        let ex = WS_EX_APPWINDOW | if f & flags::NO_REDIRECTION != 0 { WS_EX_NOREDIRECTIONBITMAP } else { 0 };
-        let (x, y, w, h) = placement(style, ex);
-        let hwnd =
-            CreateWindowExW(ex, class.as_ptr(), wide(&title).as_ptr(), style, x, y, w, h, 0, 0, instance, std::ptr::null_mut());
-        if hwnd == 0 {
-            shared.mark("window failed");
-            shared.open.store(false, Ordering::Release);
-            shared.update(|s| {
-                s.window_done = true;
-                s.closing = true;
-            });
-            return;
-        }
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, Arc::as_ptr(&shared) as isize);
-        shared.hwnd.store(hwnd, Ordering::Release);
-        shared.mark("window created");
-        let mut closing = false;
-        shared.update(|s| {
+    /// The window is there (0: it could not be made): the render thread may go on.
+    pub fn set_window(&self, hwnd: HWND) {
+        self.update(|s| {
             s.hwnd = hwnd;
             s.window_done = true;
-            closing = s.closing;
+            if hwnd == 0 {
+                s.closing = true;
+            }
         });
-        if closing {
-            // rp_close came before the window existed (it posts WM_CLOSE only to a window it can see)
-            DestroyWindow(hwnd);
-        } else if f & flags::SHOW_AFTER_PRESENT == 0 {
-            ShowWindow(hwnd, SW_SHOW);
-            shared.mark("window shown");
-            shared.update(|s| s.shown = true);
+    }
+
+    pub fn set_shown(&self) {
+        self.update(|s| s.shown = true);
+    }
+
+    pub fn resize(&self, w: u32, h: u32) {
+        self.update(|s| s.resize = Some((w, h)));
+    }
+
+    pub fn command(&self, c: Command) {
+        self.queued.fetch_add(1, Ordering::Relaxed);
+        if self.split_commands {
+            // the control: read, then write back with the new command, as two lock holds (what came in
+            // between is overwritten)
+            let mut list = self.state.lock().map(|mut s| std::mem::take(&mut s.commands)).unwrap_or_default();
+            std::thread::yield_now();
+            list.push(c);
+            self.update(|s| s.commands = list);
+        } else {
+            self.update(|s| s.commands.push(c));
         }
-        let mut msg: MSG = std::mem::zeroed();
-        while GetMessageW(&mut msg, 0, 0, 0) > 0 {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+        self.wake_sound();
+    }
+
+    pub fn sound_command(&self, c: SoundCmd) {
+        self.update(|s| s.sound_cmds.push(c));
+        self.wake_sound();
+    }
+
+    /// Wakes the sound thread's wait (it waits on the sound device's event while a render thread plays).
+    pub fn wake_sound(&self) {
+        let snd = self.state.lock().ok().and_then(|s| s.sound.clone().flatten());
+        if let Some(snd) = snd {
+            snd.wake.set();
         }
+    }
+
+    pub fn set_controls(&self, f: impl FnOnce(&mut sound::Controls)) {
+        if let Ok(mut c) = self.controls.lock() {
+            f(&mut c);
+            if let Ok(mut s) = self.stats.lock() {
+                s.speed = c.speed;
+            }
+        }
+        self.controls_gen.fetch_add(1, Ordering::AcqRel);
+        self.kick.set();
+        self.wake_sound();
+    }
+
+    pub fn get_controls(&self) -> sound::Controls {
+        self.controls.lock().map(|c| *c).unwrap_or_default()
+    }
+
+    /// The commands waiting (the render thread takes them, or the sound thread for a sound file).
+    fn take_commands(&self) -> Vec<Command> {
+        let v = self.state.lock().map(|mut s| std::mem::take(&mut s.commands)).unwrap_or_default();
+        self.taken.fetch_add(v.len() as u64, Ordering::Relaxed);
+        v
+    }
+
+    fn take_sound_commands(&self) -> Vec<SoundCmd> {
+        self.state.lock().map(|mut s| std::mem::take(&mut s.sound_cmds)).unwrap_or_default()
+    }
+
+    /// Playback failed for good: kept for rp_state and the error event.
+    pub fn fail(&self, e: &str) {
+        if let Ok(mut x) = self.error.lock() {
+            if x.is_none() {
+                *x = Some(e.to_string());
+            }
+        }
+        session::publish(self);
+    }
+}
+
+impl Drop for Shared {
+    /// Commands queued and neither taken nor waiting were lost (the storm test's count; nothing can queue one
+    /// once the last reference is gone).
+    fn drop(&mut self) {
+        let waiting = self.state.get_mut().map(|s| s.commands.len() as u64).unwrap_or(0);
+        let lost = self.queued.load(Ordering::Acquire).saturating_sub(self.taken.load(Ordering::Acquire) + waiting);
+        session::LOST_COMMANDS.fetch_add(lost, Ordering::AcqRel);
     }
 }
 
@@ -392,247 +470,34 @@ fn window_thread(shared: Arc<Shared>, title: String) {
 fn render_thread(shared: Arc<Shared>) {
     if let Err(e) = player::run(&shared) {
         shared.mark(&format!("render failed: {e}"));
+        shared.fail(&e);
         shared.write_trace();
     }
 }
 
-fn loader_thread(shared: Arc<Shared>, video: PathBuf) {
-    let got = player::open(&video, &|m| shared.mark(m));
+fn loader_thread(shared: Arc<Shared>) {
+    let got = player::open(&shared.path, shared.video_choice, &|m| shared.mark(m));
     if let Err(e) = &got {
         shared.mark(&format!("open failed: {e}"));
     }
     shared.update(|s| s.source = Some(got));
 }
 
-/// Whether a file is a sound file (by its first octets): WAV/RF64, FLAC (with or without an ID3 tag) or Ogg.
-fn sound_file(path: &std::path::Path) -> bool {
-    sound::is_sound_file(path)
-}
-
-// ---- C interface -------------------------------------------------------------------------------------------------
-unsafe fn wstr(p: *const u16) -> Option<String> {
-    if p.is_null() {
-        return None;
-    }
-    let mut n = 0;
-    while *p.add(n) != 0 {
-        n += 1;
-    }
-    Some(String::from_utf16_lossy(std::slice::from_raw_parts(p, n)))
-}
-
-unsafe fn copy_out(text: &str, buf: *mut u8, cap: usize) -> usize {
-    if !buf.is_null() && cap > 0 {
-        let n = text.len().min(cap - 1);
-        std::ptr::copy_nonoverlapping(text.as_ptr(), buf, n);
-        *buf.add(n) = 0;
-    }
-    text.len()
-}
-
-/// Opens the video and starts playing it on the library's own threads; returns at once.
-///
-/// # Safety
-/// `video` is a NUL-terminated UTF-16 path; `reserved` is ignored (M1's raw frame path; pass null).
-#[no_mangle]
-pub unsafe extern "C" fn rp_quickstart(video: *const u16, reserved: *const u16, flags: u32) -> *mut Handle {
-    let entered = trace::now();
-    let zero = trace::process_created();
-    let _ = reserved;
-    let Some(video) = wstr(video) else { return std::ptr::null_mut() };
-    let video = PathBuf::from(video);
-    let sound_only = sound_file(&video);
-    let shared = Arc::new(Shared {
-        trace: trace::Trace::new(zero),
-        flags,
-        sound_only,
-        trace_file: std::env::var_os("REELPORT_TRACE").map(PathBuf::from),
-        presented: AtomicBool::new(false),
-        open: AtomicBool::new(true),
-        hwnd: AtomicIsize::new(0),
-        state: Mutex::new(State::default()),
-        wake: Condvar::new(),
-        kick: Event::new(),
-        stats: Mutex::new(Stats { clock: "not started", ..Default::default() }),
-    });
-    shared.trace.mark_at(entered, "dll entered");
-    let title = video.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "reelport".into());
+/// Starts a file's playback threads: the sound thread alone for a sound file (no graphics device), else the
+/// render thread first (the device is the long pole: the driver loads on its first device in a process), the
+/// loader and the sound thread.
+pub fn spawn_playback(shared: &Arc<Shared>) -> Vec<JoinHandle<()>> {
     let mut threads = Vec::new();
-    let spawn = |name: &str, f: Box<dyn FnOnce() + Send>| std::thread::Builder::new().name(name.into()).spawn(f).ok();
-    // a sound file: the sound thread first (it plays it), no graphics device
-    if sound_only {
+    let spawn = session::spawn;
+    if !shared.sound_only {
         let s = shared.clone();
-        threads.extend(spawn("reelport-sound", Box::new(move || player::sound_thread(s, video))));
+        threads.extend(spawn("reelport-render", Box::new(move || render_thread(s))));
         let s = shared.clone();
-        threads.extend(spawn("reelport-window", Box::new(move || window_thread(s, title))));
-        return Box::into_raw(Box::new(Handle { shared, threads }));
+        threads.extend(spawn("reelport-load", Box::new(move || loader_thread(s))));
     }
-    // the device first: it is the long pole (the driver loads on its first device in a process)
     let s = shared.clone();
-    threads.extend(spawn("reelport-render", Box::new(move || render_thread(s))));
-    let s = shared.clone();
-    threads.extend(spawn("reelport-window", Box::new(move || window_thread(s, title))));
-    let s = shared.clone();
-    let path = video.clone();
-    threads.extend(spawn("reelport-load", Box::new(move || loader_thread(s, path))));
-    let s = shared.clone();
-    threads.extend(spawn("reelport-sound", Box::new(move || player::sound_thread(s, video))));
-    Box::into_raw(Box::new(Handle { shared, threads }))
-}
-
-/// # Safety
-/// `h` is a handle from rp_quickstart that rp_close has not freed.
-#[no_mangle]
-pub unsafe extern "C" fn rp_window(h: *mut Handle) -> isize {
-    let Some(h) = h.as_ref() else { return 0 };
-    for _ in 0..500 {
-        let hwnd = h.shared.hwnd.load(Ordering::Acquire);
-        if hwnd != 0 || !h.shared.open.load(Ordering::Acquire) {
-            return hwnd;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    0
-}
-
-/// # Safety
-/// As rp_window.
-#[no_mangle]
-pub unsafe extern "C" fn rp_is_open(h: *mut Handle) -> i32 {
-    h.as_ref().map_or(0, |h| h.shared.open.load(Ordering::Acquire) as i32)
-}
-
-/// # Safety
-/// As rp_window.
-#[no_mangle]
-pub unsafe extern "C" fn rp_wait(h: *mut Handle, ms: u32) -> i32 {
-    let Some(h) = h.as_ref() else { return 1 };
-    h.shared.wait_closing(Duration::from_millis(ms as u64)) as i32
-}
-
-/// # Safety
-/// As rp_window.
-#[no_mangle]
-pub unsafe extern "C" fn rp_play(h: *mut Handle) {
-    if let Some(h) = h.as_ref() {
-        h.shared.command(Command::Play);
-    }
-}
-
-/// # Safety
-/// As rp_window.
-#[no_mangle]
-pub unsafe extern "C" fn rp_pause(h: *mut Handle) {
-    if let Some(h) = h.as_ref() {
-        h.shared.command(Command::Pause);
-    }
-}
-
-/// Seeks to `seconds`: the keyframe at or before it is shown at once, then the exact frame (rp_stats gives
-/// both times). Returns 0, or -1 for a bad handle or time.
-///
-/// # Safety
-/// As rp_window.
-#[no_mangle]
-pub unsafe extern "C" fn rp_seek(h: *mut Handle, seconds: f64) -> i32 {
-    match h.as_ref() {
-        Some(h) if seconds.is_finite() => {
-            h.shared.command(Command::Seek(seconds, Instant::now()));
-            0
-        }
-        _ => -1,
-    }
-}
-
-/// # Safety
-/// As rp_window.
-#[no_mangle]
-pub unsafe extern "C" fn rp_position(h: *mut Handle) -> f64 {
-    h.as_ref().and_then(|h| h.shared.stats.lock().ok().map(|s| s.position)).unwrap_or(0.0)
-}
-
-/// # Safety
-/// As rp_window; `buf` has room for `cap` bytes (or is null with cap 0).
-#[no_mangle]
-pub unsafe extern "C" fn rp_stats(h: *mut Handle, buf: *mut u8, cap: usize) -> usize {
-    let Some(h) = h.as_ref() else { return 0 };
-    let text = h.shared.stats.lock().map(|s| s.json()).unwrap_or_default();
-    copy_out(&text, buf, cap)
-}
-
-/// # Safety
-/// As rp_window; `name` is a NUL-terminated UTF-8 string.
-#[no_mangle]
-pub unsafe extern "C" fn rp_mark(h: *mut Handle, name: *const c_char) {
-    if let (Some(h), false) = (h.as_ref(), name.is_null()) {
-        h.shared.mark(&CStr::from_ptr(name).to_string_lossy());
-    }
-}
-
-/// # Safety
-/// As rp_window; `buf` has room for `cap` bytes (or is null with cap 0).
-#[no_mangle]
-pub unsafe extern "C" fn rp_trace(h: *mut Handle, buf: *mut u8, cap: usize) -> usize {
-    let Some(h) = h.as_ref() else { return 0 };
-    copy_out(&h.shared.trace.text(), buf, cap)
-}
-
-/// # Safety
-/// As rp_window; `h` is freed and must not be used again.
-#[no_mangle]
-pub unsafe extern "C" fn rp_close(h: *mut Handle) {
-    if h.is_null() {
-        return;
-    }
-    let mut h = Box::from_raw(h);
-    let mut hwnd = 0;
-    h.shared.update(|s| {
-        s.closing = true;
-        hwnd = s.hwnd;
-    });
-    if hwnd != 0 && h.shared.open.load(Ordering::Acquire) {
-        PostMessageW(hwnd, WM_CLOSE, 0, 0);
-    }
-    for t in h.threads.drain(..) {
-        let _ = t.join();
-    }
-}
-
-/// Called by rp_decode_frames for each frame: its index, presentation time, the visible picture as NV12
-/// (width x height luma bytes, then width x height / 2 interleaved chroma bytes) or, for 10-bit video, as P010
-/// (the same layout with two little-endian bytes a sample, the value in the top 10 bits). Return 0 to go on.
-pub type FrameCallback = unsafe extern "C" fn(ctx: *mut c_void, index: u32, pts: f64, data: *const u8, len: usize, w: u32, h: u32) -> i32;
-
-thread_local! {
-    static LAST_ERROR: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
-}
-
-/// Test aid: decodes `count` frames from `start` seconds on (display order, the first at or after `start`)
-/// with no window, copying each back from the graphics card. Returns the frames delivered, or -1 (then
-/// rp_last_error says why).
-///
-/// # Safety
-/// `video` is a NUL-terminated UTF-16 path; `cb` is called on this thread with a buffer valid for the call.
-#[no_mangle]
-pub unsafe extern "C" fn rp_decode_frames(video: *const u16, start: f64, count: u32, flags: u32, cb: FrameCallback, ctx: *mut c_void) -> i32 {
-    let Some(video) = wstr(video) else { return -1 };
-    let r = player::decode_frames(std::path::Path::new(&video), start, count, flags, |i, pts, data, w, h| {
-        cb(ctx, i, pts, data.as_ptr(), data.len(), w, h) == 0
-    });
-    match r {
-        Ok(n) => n as i32,
-        Err(e) => {
-            LAST_ERROR.with(|l| *l.borrow_mut() = e);
-            -1
-        }
-    }
-}
-
-/// # Safety
-/// `buf` has room for `cap` bytes (or is null with cap 0).
-#[no_mangle]
-pub unsafe extern "C" fn rp_last_error(buf: *mut u8, cap: usize) -> usize {
-    LAST_ERROR.with(|l| copy_out(&l.borrow(), buf, cap))
+    threads.extend(spawn("reelport-sound", Box::new(move || player::sound_thread(s))));
+    threads
 }
 
 #[cfg(test)]
@@ -646,5 +511,6 @@ mod tests {
         assert!(j.starts_with("{\"shown\":3,"));
         assert!(j.contains("\"decoder\":\"a \\\"b\\\" \\\\ c\""));
         assert!(j.ends_with("\"clock\":\"x\",\"sound\":\"\"}"));
+        assert!(j.contains("\"held\":0,") && j.contains("\"speed\":1,"), "{j}");
     }
 }

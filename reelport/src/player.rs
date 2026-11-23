@@ -8,7 +8,8 @@
 
 use crate::clock::{Clock, Sound};
 use crate::demux::{Codec, Demuxer, Video};
-use crate::{av1, dxva, flags, h264, hevc, mp4, render, soft, vp9, Command, Shared};
+use crate::session::{RP_E_DEVICE, RP_E_UNSUPPORTED, RP_EVENT_DEVICE, RP_EVENT_TRACKS};
+use crate::{av1, dxva, flags, h264, hevc, mp4, render, soft, vp9, Command, Shared, Snapshot, SoundCmd};
 use std::collections::VecDeque;
 use std::fs::File;
 use std::path::Path;
@@ -134,11 +135,12 @@ fn vp9_book(first: &[u8]) -> Result<Book, String> {
     Ok(Book::Vp9 { vp9: Box::default(), slots: [None; 8], key: Box::new(key) })
 }
 
-pub fn open(path: &Path, mark: &dyn Fn(&str)) -> Result<Source, String> {
+/// Opens a file's video track (`choice`: its number; None: the first) and reads its first frame.
+pub fn open(path: &Path, choice: Option<u64>, mark: &dyn Fn(&str)) -> Result<Source, String> {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let mut file = File::open(path).map_err(|e| format!("can't open {name}: {e}"))?;
     mark("file opened");
-    let (mut demux, video) = Demuxer::open(&mut file).map_err(|e| format!("{name}: {e}"))?;
+    let (mut demux, video) = Demuxer::open_choice(&mut file, choice).map_err(|e| format!("{name}: {e}"))?;
     mark("movie read");
     let mut first = Vec::new();
     let packet = demux.next(&mut file, &mut first).map_err(|e| format!("{name}: {e}"))?.ok_or_else(|| format!("{name}: the video track is empty"))?;
@@ -663,6 +665,9 @@ fn ms_since(t: Instant) -> f64 {
 /// The render thread: device, decoder, first picture, then playback until the window closes.
 pub fn run(shared: &Shared) -> Result<(), String> {
     let f = shared.flags;
+    if f & flags::TEST_PANIC != 0 {
+        panic!("the fuzz's control: a panic on the render thread");
+    }
     if f & flags::SEQUENTIAL != 0 {
         drop(shared.wait_for(|s| s.shown));
     }
@@ -700,8 +705,8 @@ pub fn run(shared: &Shared) -> Result<(), String> {
         s.duration = st.duration();
         s.size = (visible.2, visible.3);
     }
-    // the first picture: the first keyframe, shown as soon as it is decoded
-    let start = st.restart_at(0.0)?;
+    // the first picture: the keyframe at or before the start, shown as soon as it is decoded
+    let start = st.restart_at(shared.start)?;
     let first = loop {
         match st.decode_next()? {
             Some(p) => break p,
@@ -718,6 +723,10 @@ pub fn run(shared: &Shared) -> Result<(), String> {
     let slice = st.dec.present(&r.device().context, first.surface)?;
     r.draw(if black { None } else { Some(slice) }, 0)?;
     shared.trace.mark("first present returned");
+    // paused or not from the first look on (the state is read as soon as the picture is up)
+    if let Ok(mut s) = shared.stats.lock() {
+        s.paused = f & flags::START_PAUSED != 0;
+    }
     shared.presented.store(true, Ordering::Release);
     shared.write_trace();
     if f & flags::SHOW_AFTER_PRESENT != 0 {
@@ -725,7 +734,7 @@ pub fn run(shared: &Shared) -> Result<(), String> {
         unsafe { crate::sys::PostMessageW(hwnd, render::MSG_SHOW, 0, 0) };
     }
     let look = (matrix, full_range, bits, (visible.2, visible.3));
-    let mut p = Playback { st, clock: Clock::new(), shown: first, black, vsync: 1.0 / 60.0, last_wait: None, timer: crate::sys::Timer::new(), look };
+    let mut p = Playback { st, clock: Clock::new(), shown: first, black, vsync: 1.0 / 60.0, last_wait: None, timer: crate::sys::Timer::new(), look, sound_gen: 0, held_counted: false };
     p.calibrate(&mut r);
     shared.mark(&format!("vertical blank every {:.2} ms", p.vsync * 1000.0));
     if let Ok(mut s) = shared.stats.lock() {
@@ -733,7 +742,8 @@ pub fn run(shared: &Shared) -> Result<(), String> {
     }
     // a sound device already open: the clock is the sound's from the first picture on (sound and picture start
     // together); else the counter's until the device is ready
-    let ready = shared.state.lock().ok().and_then(|s| s.sound.clone());
+    let (ready, gen) = shared.state.lock().map(|s| (s.sound.clone(), s.sound_gen)).unwrap_or((None, 0));
+    p.sound_gen = gen;
     let sound_pending = ready.is_none();
     if let Some(found) = ready {
         if let Some(snd) = found {
@@ -743,8 +753,63 @@ pub fn run(shared: &Shared) -> Result<(), String> {
             s.clock = p.clock.source();
         }
     }
-    p.clock.play_from(start.max(first.pts));
+    p.clock.set_speed(shared.get_controls().speed);
+    let from = start.max(first.pts);
+    if shared.flags & flags::START_PAUSED != 0 {
+        p.clock.set(from);
+    } else {
+        p.clock.play_from(from);
+    }
+    // a start after the keyframe: on to the exact frame
+    if shared.start > first.pts + p.st.frame / 2.0 {
+        p.seek(shared, &mut r, shared.start, Instant::now(), true)?;
+    }
     p.run(shared, &mut r, sound_pending)
+}
+
+/// NV12 or P010 (tightly packed, as dxva::read_back_at gives them) to BGRA with the stream's matrix and range.
+pub fn to_bgra(data: &[u8], w: u32, h: u32, p010: bool, matrix: u8, full_range: bool) -> Vec<u8> {
+    let (w, h) = (w as usize, h as usize);
+    let (kr, kb) = match matrix {
+        1 => (0.2126, 0.0722),
+        5 | 6 => (0.299, 0.114),
+        9 | 10 => (0.2627, 0.0593),
+        // unspecified: BT.709 for HD, BT.601 below
+        _ if w >= 1280 || h > 576 => (0.2126, 0.0722),
+        _ => (0.299, 0.114),
+    };
+    let kg = 1.0 - kr - kb;
+    let bytes = if p010 { 2 } else { 1 };
+    let sample = |i: usize| -> f64 {
+        if p010 {
+            let v = u16::from_le_bytes([data.get(2 * i).copied().unwrap_or(0), data.get(2 * i + 1).copied().unwrap_or(0)]);
+            (v >> 6) as f64 / 1023.0 * 255.0
+        } else {
+            data.get(i).copied().unwrap_or(0) as f64
+        }
+    };
+    let _ = bytes;
+    let (y_off, y_scale, c_scale) = if full_range { (0.0, 1.0 / 255.0, 1.0 / 255.0) } else { (16.0, 1.0 / 219.0, 1.0 / 224.0) };
+    let mut out = vec![0u8; w * h * 4];
+    let chroma = w * h;
+    for y in 0..h {
+        for x in 0..w {
+            let yy = (sample(y * w + x) - y_off) * y_scale;
+            let ci = chroma + (y / 2) * w + (x / 2) * 2;
+            let cb = (sample(ci) - 128.0) * c_scale;
+            let cr = (sample(ci + 1) - 128.0) * c_scale;
+            let r = yy + 2.0 * (1.0 - kr) * cr;
+            let b = yy + 2.0 * (1.0 - kb) * cb;
+            let g = (yy - kr * r - kb * b) / kg;
+            let o = (y * w + x) * 4;
+            let q = |v: f64| (v * 255.0).round().clamp(0.0, 255.0) as u8;
+            out[o] = q(b);
+            out[o + 1] = q(g);
+            out[o + 2] = q(r);
+            out[o + 3] = 255;
+        }
+    }
+    out
 }
 
 struct Playback {
@@ -758,6 +823,10 @@ struct Playback {
     timer: crate::sys::Timer,
     /// Matrix coefficients, full range, bits per sample and the picture size the renderer is set up for.
     look: (u8, bool, u32, (u32, u32)),
+    /// The sound device hand-over count last seen (another device: the clock moves to it).
+    sound_gen: u64,
+    /// The picture on screen was counted as held (shown on past the next one's time).
+    held_counted: bool,
 }
 
 impl Playback {
@@ -775,6 +844,56 @@ impl Playback {
         r.draw(if self.black { None } else { Some(slice) }, sync)?;
         let old = std::mem::replace(&mut self.shown, pic);
         self.st.dec.release(old.surface);
+        self.held_counted = false;
+        Ok(())
+    }
+
+    fn set_stopped(&self, shared: &Shared, stopped: bool) {
+        if let Ok(mut s) = shared.stats.lock() {
+            s.stopped = stopped;
+        }
+    }
+
+    /// Played to the end (nothing more to show).
+    fn at_end(&self) -> bool {
+        self.st.eos && self.st.queue.is_empty() && self.clock.now() >= self.st.duration() - self.st.frame
+    }
+
+    /// The picture on screen read back from the graphics card (or the software decoder) as BGRA.
+    fn snapshot(&self, r: &render::Renderer) -> Result<Snapshot, String> {
+        let pic = self.shown;
+        let (w, h) = pic.size;
+        let (data, p010) = match &self.st.dec {
+            Dec::Hw(d) => (dxva::read_back_at(&r.device().device, &r.device().context, d, pic.surface, (0, 0, w, h))?, d.format == crate::sys::DXGI_FORMAT_P010),
+            Dec::Sw(d, _) => {
+                let frame = d.frame(pic.surface).ok_or("the picture on screen is missing")?;
+                let mut v = Vec::new();
+                frame.get().ok_or("the picture on screen is missing")?.write_nv12(self.st.dec.visible(), &mut v);
+                (v, false)
+            }
+        };
+        let (matrix, full_range, _, _) = self.look;
+        Ok(Snapshot { width: w, height: h, pts: pic.pts, bgra: to_bgra(&data, w, h, p010, matrix, full_range) })
+    }
+
+    /// One frame on (paused), or back (an exact seek to the frame before).
+    fn step(&mut self, shared: &Shared, r: &mut render::Renderer, n: i32) -> Result<(), String> {
+        self.clock.pause();
+        self.set_stopped(shared, false);
+        if n < 0 {
+            let t = (self.shown.pts - self.st.frame).max(0.0);
+            return self.seek(shared, r, t, Instant::now(), true);
+        }
+        while self.st.queue.is_empty() && !self.st.eos {
+            self.st.decode_next()?;
+        }
+        if let Some(p) = self.st.queue.pop_front() {
+            self.show(r, p, 0)?;
+            self.clock.set(p.pts);
+            if let Ok(mut s) = shared.stats.lock() {
+                s.shown += 1;
+            }
+        }
         Ok(())
     }
 
@@ -782,9 +901,17 @@ impl Playback {
         loop {
             let (commands, resize, closing, sound) = {
                 let mut s = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                let sound = if sound_pending { s.sound.clone() } else { None };
+                // the sound device once it is ready, and any device the sound thread moves to later
+                let sound = if (sound_pending && s.sound.is_some()) || (!sound_pending && s.sound_gen != self.sound_gen) {
+                    self.sound_gen = s.sound_gen;
+                    s.sound.clone()
+                } else {
+                    None
+                };
                 (std::mem::take(&mut s.commands), s.resize.take(), s.closing, sound)
             };
+            shared.taken.fetch_add(commands.len() as u64, Ordering::Relaxed);
+            self.clock.set_speed(shared.get_controls().speed);
             if closing {
                 return Ok(());
             }
@@ -800,10 +927,32 @@ impl Playback {
             for c in commands {
                 match c {
                     Command::Pause => self.clock.pause(),
-                    Command::Play => self.clock.resume(),
                     Command::Toggle if self.clock.running() => self.clock.pause(),
-                    Command::Toggle => self.clock.resume(),
-                    Command::Seek(t, at) => self.seek(shared, r, t, at)?,
+                    Command::Play | Command::Toggle => {
+                        // at the end, playing again starts from the start
+                        if self.at_end() {
+                            self.seek(shared, r, 0.0, Instant::now(), true)?;
+                        }
+                        self.clock.resume();
+                        self.set_stopped(shared, false);
+                    }
+                    Command::Seek(t, at) => {
+                        self.seek(shared, r, t, at, true)?;
+                        self.set_stopped(shared, false);
+                    }
+                    Command::SeekFast(t, at) => {
+                        self.seek(shared, r, t, at, false)?;
+                        self.set_stopped(shared, false);
+                    }
+                    Command::Step(n) => self.step(shared, r, n)?,
+                    Command::Stop => {
+                        self.clock.pause();
+                        self.seek(shared, r, 0.0, Instant::now(), true)?;
+                        self.set_stopped(shared, true);
+                    }
+                    Command::Snapshot(tx) => {
+                        let _ = tx.send(self.snapshot(r));
+                    }
                 }
             }
             if let Some((w, h)) = resize {
@@ -811,6 +960,15 @@ impl Playback {
                     let slice = self.st.dec.slice(self.shown.surface);
                     r.draw(if self.black { None } else { Some(slice) }, 0)?;
                     shared.mark(&format!("redrawn {w}x{h}"));
+                }
+            }
+            // far behind the clock (a decoder slower than the speed asks for): pictures nothing refers to are
+            // not decoded on the way, and what comes out before the clock is not shown
+            if self.clock.running() && !self.st.eos {
+                let now = self.clock.now();
+                let newest = self.st.queue.back().map_or(self.shown.pts, |p| p.pts);
+                if newest < now - 3.0 * self.st.frame {
+                    self.st.skip_before = self.st.skip_before.max(now);
                 }
             }
             // decode ahead
@@ -842,7 +1000,13 @@ impl Playback {
                 }
             }
             let ended = self.st.eos && self.st.queue.is_empty();
+            // the next picture was due and the decoder has not got it out: the one on screen is held
+            let speed = shared.get_controls().speed;
+            let overdue = now - self.shown.pts > 1.5 * self.st.frame + self.vsync * speed;
+            let held = self.clock.running() && !presented && !self.held_counted && self.st.queue.is_empty() && !self.st.eos && overdue;
+            self.held_counted |= held;
             if let Ok(mut s) = shared.stats.lock() {
+                s.held += held as u64;
                 s.position = now.clamp(0.0, s.duration.max(0.0));
                 s.decoded = self.st.decoded;
                 s.skipped = self.st.skipped;
@@ -851,6 +1015,7 @@ impl Playback {
                 s.ended = ended && now >= s.duration;
                 s.shown_pts = self.shown.pts;
             }
+            crate::session::publish(shared);
             // seconds until the next picture is due
             let until_due = self.st.queue.front().map(|p| p.pts - (now + self.vsync * 0.5));
             if presented {
@@ -894,11 +1059,11 @@ impl Playback {
         }
     }
 
-    /// Shows the keyframe at or before `t` at once, then decodes on to the frame for `t` and shows that.
-    fn seek(&mut self, shared: &Shared, r: &mut render::Renderer, t: f64, at: Instant) -> Result<(), String> {
+    /// Shows the keyframe at or before `t` at once, then (`exact`) decodes on to the frame for `t` and shows that.
+    fn seek(&mut self, shared: &Shared, r: &mut render::Renderer, t: f64, at: Instant, exact: bool) -> Result<(), String> {
         let t = t.clamp(0.0, (self.st.duration() - self.st.frame).max(0.0));
         let key = self.st.restart_at(t)?;
-        self.st.skip_before = t - self.st.frame / 2.0;
+        self.st.skip_before = if exact { t } else { key } - self.st.frame / 2.0;
         let preview = loop {
             match self.st.decode_next()? {
                 Some(p) => break p,
@@ -910,10 +1075,10 @@ impl Playback {
         self.show(r, Pic { surface: preview.surface, pts: key, size: preview.size }, 0)?;
         let first_ms = ms_since(at);
         // on to the exact frame: earlier pictures are decoded but not shown
-        while self.st.queue.is_empty() && !(self.st.eos) {
+        while exact && self.st.queue.is_empty() && !(self.st.eos) {
             self.st.decode_next()?;
         }
-        let exact = self.st.queue.pop_front();
+        let exact = if exact { self.st.queue.pop_front() } else { None };
         let exact_ms = match exact {
             Some(p) if p.surface == preview.surface && p.pts == key => {
                 self.st.dec.release(p.surface);
@@ -948,7 +1113,7 @@ pub fn decode_frames(path: &Path, start: f64, count: u32, f: u32, mut each: impl
     // SAFETY: joins this thread to the multithreaded apartment
     unsafe { crate::sys::CoInitializeEx(std::ptr::null_mut(), crate::sys::COINIT_MULTITHREADED) };
     let dev = render::create_device(f, &|_| {})?;
-    let src = open(path, &|_| {})?;
+    let src = open(path, None, &|_| {})?;
     let mut st = stream_for(&dev, src, f)?;
     st.restart_at(start)?;
     st.skip_before = start - 1e-6;
@@ -981,26 +1146,29 @@ pub fn decode_frames(path: &Path, start: f64, count: u32, f: u32, mut each: impl
 }
 
 /// The sound thread: opens the file's sound track and the sound device, hands the device to the clock and keeps
-/// it fed with the decoded sound (silence when the file has none reelport decodes). For a sound-only file it
-/// also owns the clock and answers the commands (there is no render thread).
-pub fn sound_thread(shared: Arc<Shared>, path: std::path::PathBuf) {
+/// it fed with the decoded sound (silence when the file has none reelport decodes), applying the speed, the
+/// equalizer and the volume. It changes the sound track and the sound device when asked. For a sound-only
+/// file it also owns the clock and answers the commands (there is no render thread).
+pub fn sound_thread(shared: Arc<Shared>) {
     let sound_only = shared.sound_only;
-    let track = match File::open(&path) {
-        Ok(f) => match crate::sound::Track::open(Box::new(std::io::BufReader::with_capacity(1 << 16, f))) {
-            Ok(t) => {
-                shared.mark("sound track opened");
-                Some(t)
-            }
-            Err(e) => {
-                shared.mark(&format!("no sound played: {e}"));
-                if let Ok(mut s) = shared.stats.lock() {
-                    s.sound = format!("none ({e})");
-                }
-                None
-            }
-        },
+    let path = shared.path.clone();
+    let open_track = |choice: Option<u64>| -> Result<crate::sound::Track, String> {
+        let f = File::open(&path).map_err(|e| format!("can't open the file for sound: {e}"))?;
+        crate::sound::Track::open_choice(Box::new(std::io::BufReader::with_capacity(1 << 16, f)), choice)
+    };
+    let track = match open_track(shared.sound_choice) {
+        Ok(t) => {
+            shared.mark("sound track opened");
+            Some(t)
+        }
         Err(e) => {
-            shared.mark(&format!("can't open the file for sound: {e}"));
+            shared.mark(&format!("no sound played: {e}"));
+            if let Ok(mut s) = shared.stats.lock() {
+                s.sound = format!("none ({e})");
+            }
+            if sound_only {
+                shared.fail(&e);
+            }
             None
         }
     };
@@ -1011,17 +1179,23 @@ pub fn sound_thread(shared: Arc<Shared>, path: std::path::PathBuf) {
             s.duration = t.info.duration;
         }
     }
-    let snd = match Sound::open() {
+    let device = shared.device.lock().ok().and_then(|d| d.clone());
+    let mut snd = match Sound::open_on(device.as_deref()) {
         Ok(s) => Arc::new(s),
         Err(e) => {
             shared.mark(&format!("no sound device, using the performance counter ({})", e.replace("failed", "gave")));
             shared.update(|st| st.sound = Some(None));
+            if sound_only {
+                shared.fail(&format!("no sound device ({e})"));
+            }
             return;
         }
     };
-    let f = snd.format;
+    let mut f = snd.format;
     shared.mark(&format!("sound device ready ({} Hz, {} channels, {})", f.rate, f.channels, if f.float { "float" } else { "integer" }));
     let mut pipe = crate::sound::Pipeline::new(track, f.rate, f.channels, f.mask);
+    let mut gen = shared.controls_gen.load(Ordering::Acquire);
+    pipe.start_controls(shared.get_controls());
     if let Ok(mut s) = shared.stats.lock() {
         if let Some(t) = &pipe.track {
             if t.info.rate != f.rate || t.info.channels != f.channels {
@@ -1030,17 +1204,24 @@ pub fn sound_thread(shared: Arc<Shared>, path: std::path::PathBuf) {
         }
     }
     let mut clock = Clock::new();
+    let paused = shared.flags & flags::START_PAUSED != 0;
     if sound_only {
         clock.use_sound(snd.clone());
-        clock.play_from(0.0);
+        if paused {
+            clock.set(shared.start);
+        } else {
+            clock.play_from(shared.start);
+        }
         if let Ok(mut s) = shared.stats.lock() {
             s.clock = clock.source();
         }
     } else {
         shared.update(|st| st.sound = Some(Some(snd.clone())));
     }
+    if let Ok(mut s) = shared.stats.lock() {
+        s.paused = paused;
+    }
     let timer = crate::sys::Timer::new();
-    let wake = &snd.wake;
     let mut epoch = u64::MAX;
     let mut buf = Vec::new();
     let mut segs = Vec::new();
@@ -1048,22 +1229,111 @@ pub fn sound_thread(shared: Arc<Shared>, path: std::path::PathBuf) {
     let mut first_sound: Option<(u64, u64)> = None;
     let mut heard = false;
     let mut seek_at: Option<(Instant, f64)> = None;
+    let mut ended = false;
     loop {
         if shared.wait_closing(Duration::ZERO) {
             break;
         }
+        // speed, equalizer, volume, mute
+        let g = shared.controls_gen.load(Ordering::Acquire);
+        if g != gen {
+            gen = g;
+            pipe.set_controls(shared.get_controls());
+        }
+        for c in shared.take_sound_commands() {
+            match c {
+                SoundCmd::Track(id) => match open_track(Some(id)) {
+                    Ok(t) => {
+                        let desc = t.describe();
+                        let c = pipe.controls();
+                        pipe = crate::sound::Pipeline::new(Some(t), f.rate, f.channels, f.mask);
+                        pipe.start_controls(c);
+                        // the new track from where the clock is (the device buffer starts again)
+                        if sound_only {
+                            clock.set(clock.now());
+                        } else {
+                            snd.seek(snd.now());
+                        }
+                        epoch = u64::MAX;
+                        shared.mark(&format!("sound track {id}: {desc}"));
+                        if let Ok(mut s) = shared.stats.lock() {
+                            s.sound = desc;
+                            s.sound_track = id;
+                        }
+                        shared.events.emit(RP_EVENT_TRACKS, 0, 0.0, 0.0, "");
+                    }
+                    Err(e) => shared.events.emit(crate::session::RP_EVENT_ERROR, RP_E_UNSUPPORTED, 0.0, 0.0, &format!("sound track {id}: {e}")),
+                },
+                SoundCmd::Device(id) => match Sound::open_on(id.as_deref()) {
+                    Ok(new) => {
+                        let new = Arc::new(new);
+                        let t = snd.now();
+                        let running = snd.running();
+                        snd.pause();
+                        f = new.format;
+                        let track = pipe.track.take();
+                        let c = pipe.controls();
+                        pipe = crate::sound::Pipeline::new(track, f.rate, f.channels, f.mask);
+                        pipe.start_controls(c);
+                        if sound_only {
+                            clock.use_sound(new.clone());
+                        } else {
+                            if running {
+                                new.play_from(t);
+                            } else {
+                                new.seek(t);
+                            }
+                            shared.update(|st| {
+                                st.sound = Some(Some(new.clone()));
+                                st.sound_gen += 1;
+                            });
+                        }
+                        snd = new;
+                        epoch = u64::MAX;
+                        let name = id.clone().unwrap_or_default();
+                        shared.mark(&format!("sound device {} ({} Hz, {} channels)", if name.is_empty() { "default" } else { &name }, f.rate, f.channels));
+                        if let Ok(mut s) = shared.stats.lock() {
+                            s.device = name.clone();
+                        }
+                        shared.events.emit(RP_EVENT_DEVICE, 0, 0.0, 0.0, &name);
+                    }
+                    Err(e) => shared.events.emit(crate::session::RP_EVENT_ERROR, RP_E_DEVICE, 0.0, 0.0, &e),
+                },
+            }
+        }
         if sound_only {
             let commands = shared.take_commands();
+            let set_stopped = |v: bool| {
+                if let Ok(mut s) = shared.stats.lock() {
+                    s.stopped = v;
+                }
+            };
             for c in commands {
                 match c {
                     Command::Pause => clock.pause(),
-                    Command::Play => clock.resume(),
                     Command::Toggle if clock.running() => clock.pause(),
-                    Command::Toggle => clock.resume(),
-                    Command::Seek(t, at) => {
+                    Command::Play | Command::Toggle => {
+                        if ended {
+                            clock.set(0.0);
+                            ended = false;
+                        }
+                        clock.resume();
+                        set_stopped(false);
+                    }
+                    Command::Seek(t, at) | Command::SeekFast(t, at) => {
                         let t = t.clamp(0.0, pipe.track.as_ref().map_or(0.0, |tr| tr.info.duration).max(0.0));
                         clock.set(t);
                         seek_at = Some((at, t));
+                        set_stopped(false);
+                    }
+                    Command::Stop => {
+                        clock.pause();
+                        clock.set(0.0);
+                        set_stopped(true);
+                    }
+                    Command::Step(_) => {}
+                    Command::Snapshot(tx) => {
+                        let _ = tx.send(Err("a sound file has no picture".into()));
                     }
                 }
             }
@@ -1084,9 +1354,13 @@ pub fn sound_thread(shared: Arc<Shared>, path: std::path::PathBuf) {
                 if let Some(i) = buf.iter().position(|&v| v != 0.0) {
                     first_sound = Some((e, written_before + (i / f.channels as usize) as u64));
                     shared.mark("first sound written");
-                    shared.presented.store(true, std::sync::atomic::Ordering::Release);
-                    shared.write_trace();
                 }
+            }
+            if sound_only && !shared.presented() && (n > 0 || !snd.running()) {
+                // a sound file is up once its first sound (silence too: a muted start) is written, or paused, at once
+                shared.presented.store(true, Ordering::Release);
+                shared.write_trace();
+                crate::session::publish(&shared);
             }
             if let Some((at, t)) = seek_at.take() {
                 let ms = ms_since(at);
@@ -1117,7 +1391,9 @@ pub fn sound_thread(shared: Arc<Shared>, path: std::path::PathBuf) {
                 let played = snd.position().unwrap_or(0.0) * f.rate as f64;
                 s.ended = pipe.done() && played + 1.0 >= written as f64 - free as f64;
                 s.ended = s.ended && now >= s.duration - 0.05;
+                ended = s.ended;
             }
+            crate::session::publish(&shared);
         }
         // sleep until the buffer is down to about 60 ms (a command or seek wakes it at once)
         let (_, free2, _) = snd.room();
@@ -1126,7 +1402,7 @@ pub fn sound_thread(shared: Arc<Shared>, path: std::path::PathBuf) {
         if sound_only {
             timer.wait_or(wait, &shared.kick);
         } else {
-            timer.wait_or(wait, wake);
+            timer.wait_or(wait, &snd.wake);
         }
     }
     clock.pause();

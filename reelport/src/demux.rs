@@ -83,14 +83,23 @@ fn fourcc(k: &[u8; 4]) -> String {
 impl Demuxer {
     /// Opens the first video track of a file, MP4 or Matroska/WebM by its first octets.
     pub fn open<R: Read + Seek>(r: &mut R) -> Result<(Demuxer, Video)> {
+        Self::open_choice(r, None)
+    }
+
+    /// As open, with the video track chosen by its number (MP4 track ID, Matroska TrackNumber; None: the first).
+    pub fn open_choice<R: Read + Seek>(r: &mut R, choice: Option<u64>) -> Result<(Demuxer, Video)> {
         let mut magic = [0u8; 4];
         r.seek(SeekFrom::Start(0)).map_err(|e| format!("can't read the file: {e}"))?;
         let n = r.read(&mut magic).map_err(|e| format!("can't read the file: {e}"))?;
         if n == 4 && u32::from_be_bytes(magic) == mkv::id::EBML {
-            return Self::open_mkv(r);
+            return Self::open_mkv(r, choice);
         }
         let movie = mp4::read(r)?;
-        let Some(track) = movie.video_track().cloned() else {
+        let pick = match choice {
+            Some(c) => movie.tracks.iter().find(|t| &t.handler == b"vide" && t.config.is_some() && !t.samples.is_empty() && t.id as u64 == c),
+            None => movie.video_track(),
+        };
+        let Some(track) = pick.cloned() else {
             let what = movie.tracks.iter().filter(|t| &t.handler == b"vide").map(|t| fourcc(&t.codec)).collect::<Vec<_>>();
             return Err(if what.is_empty() { "no video track".into() } else { format!("no video track in a codec reelport plays ({} found)", what.join(", ")) });
         };
@@ -110,9 +119,13 @@ impl Demuxer {
         Ok((Demuxer::Mp4 { track: Box::new(track), next: 0 }, video))
     }
 
-    fn open_mkv<R: Read + Seek>(r: &mut R) -> Result<(Demuxer, Video)> {
+    fn open_mkv<R: Read + Seek>(r: &mut R, choice: Option<u64>) -> Result<(Demuxer, Video)> {
         let m = mkv::read(r)?;
-        let t = m.video_track().ok_or("no video track")?.clone();
+        let pick = match choice {
+            Some(c) => m.tracks.iter().find(|t| t.kind == 1 && t.enabled && t.number == c),
+            None => m.video_track(),
+        };
+        let t = pick.ok_or("no video track")?.clone();
         let codec = mkv_codec(&t.codec_id).ok_or_else(|| format!("no video track in a codec reelport plays ({} found)", t.codec_id))?;
         if t.encoded {
             return Err("the video track is compressed or encrypted inside the file (Matroska ContentEncoding is not supported)".into());

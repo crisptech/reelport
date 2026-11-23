@@ -411,6 +411,12 @@ impl Gain {
         }
     }
 
+    /// To the volume set at once (no ramp).
+    pub fn jump(&mut self) {
+        self.now = self.goal;
+        self.step = 0.0;
+    }
+
     pub fn run(&mut self, buf: &mut [f32], boosting: bool) {
         let ch = self.ch;
         let gliding = self.now != self.goal;
