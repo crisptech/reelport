@@ -1,7 +1,9 @@
 //! Speed and equalizer measuring tool: runs a sound file through the player's own sound pipeline (decoding,
 //! mixing, resampling, time stretch, equalizer, volume and limiter: sound::Pipeline, the code the sound thread
 //! runs) in 10 ms pieces, as the device writer takes them, and writes what the device would get as a 32-bit
-//! float WAV. Prints one line of JSON (frames, seconds of CPU, x real time, the stretcher's and limiter's counts).
+//! float WAV. Prints one line of JSON (frames, seconds of CPU and of wall time, x real time by the wall clock
+//! (one thread; Windows' CPU times count in 15.6 ms ticks, too coarse for a short file), the stretcher's and
+//! limiter's counts).
 //!
 //!   dsp IN.wav OUT.wav [--rate 48000] [--channels 2] [--speed S] [--eq PRESET | --bands b1,...,b10]
 //!       [--preamp DB] [--volume V] [--changes T:S,T:S,...] [--eq-changes T:PRESET,...]
@@ -144,6 +146,7 @@ fn run() -> Result<String, String> {
     // the media time line of the output (what the sound clock follows): "output frame,media seconds,speed"
     let mut timeline = String::new();
     let cpu0 = cpu_seconds();
+    let wall0 = std::time::Instant::now();
     let limit = ((duration.max(1.0) / 0.25 + 10.0) * rate as f64) as usize;
     while !pipe.done() && frames < limit {
         let t = frames as f64 / rate as f64;
@@ -173,12 +176,13 @@ fn run() -> Result<String, String> {
         std::fs::write(path, &timeline).map_err(|e| format!("{path}: {e}"))?;
     }
     let cpu = cpu_seconds() - cpu0;
+    let wall = wall0.elapsed().as_secs_f64();
     write_wav(&args[2], &out, rate, ch as u16).map_err(|e| e.to_string())?;
     let st = pipe.stretch.stats;
     let out_s = frames as f64 / rate as f64;
     Ok(format!(
-        "{{\"frames\":{frames},\"seconds\":{out_s:.4},\"media_end\":{last_media:.5},\"cpu_s\":{cpu:.4},\"x_real_time\":{:.1},\"hops\":{},\"contiguous\":{},\"onsets\":{},\"kept\":{},\"given_up\":{},\"limited\":{},\"eq_miss_db\":{:.6}}}",
-        if cpu > 0.0 { out_s / cpu } else { 0.0 },
+        "{{\"frames\":{frames},\"seconds\":{out_s:.4},\"media_end\":{last_media:.5},\"cpu_s\":{cpu:.4},\"wall_s\":{wall:.4},\"x_real_time\":{:.1},\"hops\":{},\"contiguous\":{},\"onsets\":{},\"kept\":{},\"given_up\":{},\"limited\":{},\"eq_miss_db\":{:.6}}}",
+        if wall > 0.0 { out_s / wall } else { 0.0 },
         st.hops,
         st.contiguous,
         st.onsets,
