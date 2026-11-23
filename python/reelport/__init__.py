@@ -35,11 +35,11 @@ from pathlib import Path
 from typing import Any, final
 
 __all__ = [
-    "Chapter", "Event", "EventKind", "Flag", "Player", "ReelportError", "State", "Track", "TrackKind",
+    "Chapter", "Event", "EventKind", "Flag", "Input", "Player", "ReelportError", "State", "Track", "TrackKind",
     "api_version", "debug_live", "devices", "dll_path", "eq_bands", "eq_presets", "handover",
 ]
 
-API_VERSION = 2
+API_VERSION = 3
 
 
 class Code(IntEnum):
@@ -75,6 +75,18 @@ class EventKind(IntEnum):
     TRACKS = 5
     HANDOVER = 6
     DEVICE = 7
+    INPUT = 8
+
+
+class Input(IntEnum):
+    """What an INPUT event is (its code): see reelport.h."""
+    KEY = 1
+    DOUBLE_CLICK = 2
+    MOUSE_MOVE = 3
+    WHEEL = 4
+    DROP = 5
+    FULLSCREEN = 6
+    MENU = 7
 
 
 class TrackKind(IntEnum):
@@ -87,6 +99,7 @@ class Flag(IntEnum):
     START_PAUSED = 8192
     START_MUTED = 16384
     ACCEPT_HANDOVER = 32768
+    HOST_INPUT = 65536
 
 
 EVENT_TEXT = 4096
@@ -334,11 +347,12 @@ class Player:
         paused: bool = False,
         muted: bool = False,
         accept_handover: bool = False,
+        host_input: bool = False,
         flags: int = 0,
     ) -> None:
         d = lib()
         flags |= (Flag.HIDDEN if hidden else 0) | (Flag.START_PAUSED if paused else 0) | (Flag.START_MUTED if muted else 0)
-        flags |= Flag.ACCEPT_HANDOVER if accept_handover else 0
+        flags |= (Flag.ACCEPT_HANDOVER if accept_handover else 0) | (Flag.HOST_INPUT if host_input else 0)
         o = _Options(size=ctypes.sizeof(_Options), flags=flags, parent=parent or None, start=start, video_track=video_track,
                      sound_track=sound_track, volume=volume, speed=speed)
         if rect:
@@ -351,6 +365,21 @@ class Player:
         self._pump: threading.Thread | None = None
         self._handler: Callable[[Event], None] | None = None
         _open_players.add(self)
+
+    @classmethod
+    def adopt(cls, handle: int) -> Player:
+        """Takes over a session made by a direct call into the DLL (rp_quickstart or rp_open, say from the first
+        line of a program, before this package was imported). It must be a live handle of the same DLL."""
+        d = lib()
+        if not handle or d.rp_state(handle) == Code.HANDLE:
+            raise ReelportError(Code.HANDLE, "not a live handle")
+        self = cls.__new__(cls)
+        self._h = handle
+        self._lock = threading.Lock()
+        self._pump = None
+        self._handler = None
+        _open_players.add(self)
+        return self
 
     # ---- life ----
     @property

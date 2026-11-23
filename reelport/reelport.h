@@ -24,7 +24,10 @@
  *     rp_handover    up to the time given per receiving session.
  *   The window has its own thread, which answers it (moves, resizes, paints, Space, Esc) whatever the host's
  *   threads are doing. A child window's parent must keep its own message loop running (Windows joins the
- *   input of the two threads).
+ *   input of the two threads). With RP_HOST_INPUT the window's other input goes to the host as INPUT events.
+ *   A window of its own takes the program's first icon and a title bar in Windows' app theme (dark or light);
+ *   a sound file's window is painted in that theme's grey (never black). In full screen the pointer hides
+ *   after 3 s without moving over the window.
  *
  * EVENTS
  *   State changes, ticks (4 a second while playing), the end, errors, track changes, device changes and
@@ -56,7 +59,7 @@
 extern "C" {
 #endif
 
-#define RP_API_VERSION 2
+#define RP_API_VERSION 3
 
 /* ---- codes ---- */
 #define RP_OK              0
@@ -89,6 +92,18 @@ extern "C" {
 #define RP_EVENT_TRACKS   5 /* the track list or the tracks played changed (also once a file is up) */
 #define RP_EVENT_HANDOVER 6 /* text: a path another process handed over (rp_handover); the host decides */
 #define RP_EVENT_DEVICE   7 /* text: the sound output now played on ("" for the default) */
+#define RP_EVENT_INPUT    8 /* code: an RP_INPUT_ kind (windows opened with RP_HOST_INPUT only) */
+
+/* ---- input (RP_EVENT_INPUT codes) ---- */
+#define RP_INPUT_KEY          1 /* a: the virtual-key code; b: modifiers held (1 Shift, 2 Ctrl, 4 Alt). Not sent
+                                   for Space (the window pauses by itself) or Esc in full screen (it leaves it);
+                                   a held key repeats */
+#define RP_INPUT_DOUBLE_CLICK 2 /* a, b: client coordinates (left button) */
+#define RP_INPUT_MOUSE_MOVE   3 /* a, b: client coordinates; at most every 50 ms, only when the mouse moved */
+#define RP_INPUT_WHEEL        4 /* a: notches (positive: away from the user); b: modifiers */
+#define RP_INPUT_DROP         5 /* text: a file dropped on the window (one event per file, in order) */
+#define RP_INPUT_FULLSCREEN   6 /* a: 1 full screen came on, 0 it went off (rp_set_fullscreen or Esc) */
+#define RP_INPUT_MENU         7 /* a, b: screen coordinates for a context menu (-1, -1: from the keyboard) */
 
 #define RP_EVENT_TEXT 4096
 typedef struct rp_event {
@@ -106,6 +121,8 @@ typedef void (*rp_event_cb)(void* ctx, const rp_event* ev);
 #define RP_START_PAUSED    8192u  /* the first picture shown, paused */
 #define RP_START_MUTED     16384u
 #define RP_ACCEPT_HANDOVER 32768u /* take paths other processes hand over (rp_handover) */
+#define RP_HOST_INPUT      65536u /* keys, double-clicks, mouse moves, the wheel, context menus and dropped files
+                                     go to the host as INPUT events; Esc leaves full screen but never closes */
 #define RP_SOFTWARE        2048u  /* decode H.264 on the processor even when the graphics card could */
 /* 1 to 1024: start-up experiments kept from the first milestones (see the README) */
 
@@ -190,7 +207,8 @@ int32_t rp_is_open(void* h);                    /* 1 until the window is closed 
 int32_t rp_wait(void* h, uint32_t ms);          /* 1 once the window is closed (or a dead handle), 0 still open */
 int32_t rp_set_rect(void* h, int32_t x, int32_t y, int32_t width, int32_t height); /* a child: in its parent's
                                                    client area; a window of its own: its outer rectangle */
-int32_t rp_set_fullscreen(void* h, int32_t on); /* windows of their own (a child: RP_E_UNSUPPORTED); Esc leaves */
+int32_t rp_set_fullscreen(void* h, int32_t on); /* windows of their own (a child: RP_E_UNSUPPORTED); Esc leaves
+                                                   (without RP_HOST_INPUT, Esc outside full screen closes) */
 int32_t rp_fullscreen(void* h);                 /* 1 when full screen was asked for */
 /* A window of reelport's kept over a rectangle of the video window (client coordinates; width or height 0
    hides it) for the host's controls: the host puts its own window into it (rp_overlay_window). It follows a

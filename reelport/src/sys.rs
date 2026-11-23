@@ -34,6 +34,13 @@ pub struct RECT {
 }
 
 #[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct POINT {
+    pub x: i32,
+    pub y: i32,
+}
+
+#[repr(C)]
 pub struct MSG {
     pub hwnd: HWND,
     pub message: u32,
@@ -86,6 +93,32 @@ pub const SWP_ASYNCWINDOWPOS: u32 = 0x4000;
 pub const MONITOR_DEFAULTTONEAREST: u32 = 2;
 pub const SMTO_BLOCK: u32 = 0x0001;
 pub const SMTO_ABORTIFHUNG: u32 = 0x0002;
+pub const CS_DBLCLKS: u32 = 0x0008;
+pub const WS_EX_ACCEPTFILES: u32 = 0x0000_0010;
+pub const WM_SETCURSOR: u32 = 0x0020;
+pub const WM_SETTINGCHANGE: u32 = 0x001A;
+pub const WM_CONTEXTMENU: u32 = 0x007B;
+pub const WM_SYSKEYDOWN: u32 = 0x0104;
+pub const WM_TIMER: u32 = 0x0113;
+pub const WM_MOUSEMOVE: u32 = 0x0200;
+pub const WM_LBUTTONDBLCLK: u32 = 0x0203;
+pub const WM_MOUSEWHEEL: u32 = 0x020A;
+pub const WM_DROPFILES: u32 = 0x0233;
+pub const VK_SHIFT: i32 = 0x10;
+pub const VK_CONTROL: i32 = 0x11;
+pub const VK_MENU: i32 = 0x12;
+pub const HTCLIENT: isize = 1;
+pub const IMAGE_ICON: u32 = 1;
+pub const SM_CXICON: i32 = 11;
+pub const SM_CYICON: i32 = 12;
+pub const SM_CXSMICON: i32 = 49;
+pub const SM_CYSMICON: i32 = 50;
+/// RT_GROUP_ICON (MAKEINTRESOURCE(14)).
+pub const RT_GROUP_ICON: usize = 14;
+pub const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
+pub const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
+/// DWMWA_USE_IMMERSIVE_DARK_MODE (Windows 10 20H1 and later).
+pub const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
 
 #[repr(C)]
 pub struct COPYDATASTRUCT {
@@ -144,11 +177,28 @@ extern "system" {
     pub fn SendMessageTimeoutW(hwnd: HWND, msg: u32, w: usize, l: isize, flags: u32, ms: u32, result: *mut usize) -> isize;
     pub fn SetWindowTextW(hwnd: HWND, text: *const u16) -> i32;
     pub fn SetThreadDpiAwarenessContext(context: isize) -> isize;
+    pub fn GetKeyState(key: i32) -> i16;
+    pub fn SetCursor(cursor: isize) -> isize;
+    pub fn GetCursorPos(point: *mut POINT) -> i32;
+    pub fn WindowFromPoint(point: POINT) -> HWND;
+    pub fn SetTimer(hwnd: HWND, id: usize, ms: u32, f: *const c_void) -> usize;
+    pub fn KillTimer(hwnd: HWND, id: usize) -> i32;
+    pub fn FillRect(dc: isize, rect: *const RECT, brush: isize) -> i32;
+    pub fn InvalidateRect(hwnd: HWND, rect: *const RECT, erase: i32) -> i32;
+    pub fn LoadImageW(instance: isize, name: *const u16, kind: u32, cx: i32, cy: i32, flags: u32) -> isize;
+    pub fn GetSystemMetrics(index: i32) -> i32;
 }
 
 #[link(name = "gdi32")]
 extern "system" {
     pub fn GetStockObject(kind: i32) -> isize;
+    pub fn CreateSolidBrush(color: u32) -> isize;
+    pub fn DeleteObject(object: isize) -> i32;
+}
+
+#[link(name = "advapi32")]
+extern "system" {
+    pub fn RegGetValueW(key: isize, sub: *const u16, value: *const u16, flags: u32, kind: *mut u32, data: *mut c_void, size: *mut u32) -> i32;
 }
 
 #[link(name = "kernel32")]
@@ -164,6 +214,7 @@ extern "system" {
     pub fn SetWaitableTimer(timer: isize, due: *const i64, period: i32, routine: *const c_void, arg: *const c_void, resume: i32) -> i32;
     pub fn WaitForMultipleObjects(count: u32, handles: *const isize, all: i32, ms: u32) -> u32;
     pub fn CloseHandle(handle: isize) -> i32;
+    pub fn EnumResourceNamesW(module: isize, kind: *const u16, f: unsafe extern "system" fn(isize, *const u16, *const u16, isize) -> i32, param: isize) -> i32;
 }
 
 pub const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x2;

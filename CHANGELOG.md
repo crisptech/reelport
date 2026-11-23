@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- New flag `RP_HOST_INPUT` (65536): the window's keys, double-clicks, mouse moves (at most every 50 ms), wheel, context menu and dropped files reach the host as `RP_EVENT_INPUT` events, and full screen coming on or off is reported too. The window still answers Space by itself and Esc leaves full screen; with the flag, Esc no longer closes the window. Interface version 3.
+- The video window takes the program's own icon, its title bar follows Windows' dark or light app theme, and a sound file's window is painted in that theme's grey instead of black.
+- In full screen the pointer hides after 3 s without moving over the picture.
+- A held Space pauses or plays once instead of on every key repeat.
+- Python: `Player.adopt(handle)` takes over a session opened by a direct call into the DLL (a program's first line); `host_input=True`, `Flag.HOST_INPUT`, `EventKind.INPUT` and `Input`.
 - Sound is decoded and played: WAV and RF64 (PCM 8 to 32 bits, floats), FLAC (native, in Ogg, Matroska and MP4), and Vorbis (in Ogg, Matroska and WebM). PCM and FLAC are bit-exact with FFmpeg and Vorbis is within 3.6e-7 of full scale over 118 test files.
 - Sound files play without a graphics device; the sound starts about 30 to 40 ms after `rp_quickstart`.
 - Sound is mixed to the sound device's channels and resampled to its rate (flat to 0.01 dB up to 20 kHz, aliases below -90 dB); the device's format is never changed.

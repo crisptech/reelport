@@ -11,7 +11,8 @@
 //! thread creates and shows the window, a loader thread opens the file and reads its first sample and a sound
 //! thread opens the sound device. The render thread then makes the decoder, decodes the first keyframe,
 //! makes a flip-model swap chain and presents it, and plays on. The window answers moves, resizes, Space
-//! (pause) and Esc (close) whatever the calling thread is doing.
+//! (pause) and Esc (leave full screen, or close) whatever the calling thread is doing; with HOST_INPUT the rest of
+//! its input goes to the host as events.
 //!
 //! With the environment variable REELPORT_TRACE set to a file path, the trace is written there once the first
 //! frame is up and again on every later moment.
@@ -82,6 +83,10 @@ pub mod flags {
     pub const START_MUTED: u32 = 16384;
     /// Take files other processes hand over (rp_handover): a HANDOVER event brings each path.
     pub const ACCEPT_HANDOVER: u32 = 32768;
+    /// The host takes the window's input: keys, double-clicks, mouse moves, the wheel, the context menu and
+    /// dropped files come as INPUT events; the window still answers Space (pause) and Esc in full screen (leave
+    /// it) by itself, and Esc no longer closes it.
+    pub const HOST_INPUT: u32 = 65536;
     /// Test switch for the storm test's control: commands queued without holding the lock throughout.
     pub const TEST_SPLIT_COMMANDS: u32 = 1 << 30;
     /// Test switch for the fuzz's control: the render thread panics (a release build ends the process).

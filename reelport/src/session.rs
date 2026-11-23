@@ -51,12 +51,31 @@ pub const RP_EVENT_ERROR: i32 = 4;
 pub const RP_EVENT_TRACKS: i32 = 5;
 pub const RP_EVENT_HANDOVER: i32 = 6;
 pub const RP_EVENT_DEVICE: i32 = 7;
+pub const RP_EVENT_INPUT: i32 = 8;
+
+/// What an INPUT event is (its code), with RP_HOST_INPUT.
+pub const RP_INPUT_KEY: i32 = 1;
+pub const RP_INPUT_DOUBLE_CLICK: i32 = 2;
+pub const RP_INPUT_MOUSE_MOVE: i32 = 3;
+pub const RP_INPUT_WHEEL: i32 = 4;
+pub const RP_INPUT_DROP: i32 = 5;
+pub const RP_INPUT_FULLSCREEN: i32 = 6;
+pub const RP_INPUT_MENU: i32 = 7;
 
 pub const RP_TRACK_VIDEO: i32 = 1;
 pub const RP_TRACK_SOUND: i32 = 2;
 
 /// Bumped when a call is added or changes.
-pub const RP_API_VERSION: i32 = 2;
+pub const RP_API_VERSION: i32 = 3;
+
+/// Mouse moves are sent at most this often (a moving mouse makes hundreds of them a second).
+const MOVE_EVERY: Duration = Duration::from_millis(50);
+/// In full screen the pointer hides after this long without moving over the picture.
+const CURSOR_IDLE: Duration = Duration::from_millis(3000);
+const CURSOR_TIMER: usize = 1;
+/// A sound file's window before the host covers it: Windows' app theme, dark or light (0x00BBGGRR).
+const SOUND_DARK: u32 = 0x001b_1818;
+const SOUND_LIGHT: u32 = 0x00f8_f7f7;
 
 const TICK: Duration = Duration::from_millis(250);
 const WATCH: Duration = Duration::from_millis(50);
@@ -408,7 +427,17 @@ pub struct Win {
     pub overlay: AtomicIsize,
     handover: AtomicIsize,
     events: Arc<Events>,
+    /// The window thread's own input bookkeeping (only it touches this).
+    input: Mutex<InputState>,
     _live: Live,
+}
+
+/// Where the mouse was last seen and sent, and whether the pointer is hidden (full screen, idle).
+struct InputState {
+    seen: (i32, i32),
+    moved: Instant,
+    sent: Option<Instant>,
+    cursor_hidden: bool,
 }
 
 impl Win {
@@ -429,8 +458,24 @@ impl Win {
             overlay: AtomicIsize::new(0),
             handover: AtomicIsize::new(0),
             events,
+            input: Mutex::new(InputState { seen: (i32::MIN, i32::MIN), moved: Instant::now(), sent: None, cursor_hidden: false }),
             _live: Live::new(&LIVE_WINDOWS),
         }
+    }
+
+    fn host_input(&self) -> bool {
+        self.flags & flags::HOST_INPUT != 0
+    }
+
+    /// An INPUT event for the host (nothing without RP_HOST_INPUT).
+    fn input_event(&self, code: i32, a: f64, b: f64, text: &str) {
+        if self.host_input() {
+            self.events.push(RP_EVENT_INPUT, code, a, b, text);
+        }
+    }
+
+    fn lock_input(&self) -> MutexGuard<'_, InputState> {
+        self.input.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn lock_st(&self) -> MutexGuard<'_, WinState> {
@@ -541,25 +586,142 @@ static CLASSES: Once = Once::new();
 
 unsafe fn register_classes(instance: isize) {
     CLASSES.call_once(|| {
+        // the video window takes the program's own icon (its first icon group), when it has one
+        let (big, small) = program_icons(instance);
         for (name, proc_) in [(CLASS_NAME, wndproc as unsafe extern "system" fn(HWND, u32, usize, isize) -> isize), (OVERLAY_CLASS, DefWindowProcW), (HANDOVER_CLASS, handover_proc)] {
             let class = wide(name);
+            let video = name == CLASS_NAME;
             let wc = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-                style: CS_HREDRAW | CS_VREDRAW,
+                style: CS_HREDRAW | CS_VREDRAW | if video { CS_DBLCLKS } else { 0 },
                 lpfnWndProc: proc_,
                 cbClsExtra: 0,
                 cbWndExtra: 0,
                 hInstance: instance,
-                hIcon: 0,
+                hIcon: if video { big } else { 0 },
                 hCursor: LoadCursorW(0, IDC_ARROW),
                 hbrBackground: GetStockObject(BLACK_BRUSH),
                 lpszMenuName: std::ptr::null(),
                 lpszClassName: class.as_ptr(),
-                hIconSm: 0,
+                hIconSm: if video { small } else { 0 },
             };
             RegisterClassExW(&wc);
         }
     });
+}
+
+/// The first icon group of the program (the .exe), large and small; 0 where there is none.
+unsafe fn program_icons(instance: isize) -> (isize, isize) {
+    /// The first resource name: an integer id, or a copied string.
+    enum Name {
+        None,
+        Id(usize),
+        Text(Vec<u16>),
+    }
+    unsafe extern "system" fn first(_module: isize, _kind: *const u16, name: *const u16, out: isize) -> i32 {
+        let out = &mut *(out as *mut Name);
+        if (name as usize) >> 16 == 0 {
+            *out = Name::Id(name as usize);
+        } else {
+            let mut n = 0;
+            while *name.add(n) != 0 && n < 256 {
+                n += 1;
+            }
+            let mut v = std::slice::from_raw_parts(name, n).to_vec();
+            v.push(0);
+            *out = Name::Text(v);
+        }
+        0 // the first is enough
+    }
+    let mut found = Name::None;
+    EnumResourceNamesW(instance, RT_GROUP_ICON as *const u16, first, &mut found as *mut Name as isize);
+    let name: *const u16 = match &found {
+        Name::None => return (0, 0),
+        Name::Id(id) => *id as *const u16,
+        Name::Text(v) => v.as_ptr(),
+    };
+    let big = LoadImageW(instance, name, IMAGE_ICON, GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), 0);
+    let small = LoadImageW(instance, name, IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
+    (big, small)
+}
+
+/// Whether Windows' apps are set to the dark theme (Settings, Personalisation, Colours).
+fn apps_dark() -> bool {
+    let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+    let value = wide("AppsUseLightTheme");
+    let mut data = 1u32;
+    let mut size = 4u32;
+    // SAFETY: a DWORD read into a local
+    let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), value.as_ptr(), RRF_RT_REG_DWORD, std::ptr::null_mut(), (&mut data as *mut u32).cast(), &mut size) };
+    r == 0 && data == 0
+}
+
+/// The title bar follows the app theme (DWM's dark mode attribute; nothing on Windows that lacks it).
+unsafe fn theme_title_bar(hwnd: HWND) {
+    type SetAttribute = unsafe extern "system" fn(HWND, u32, *const c_void, u32) -> i32;
+    static DWM: OnceLock<usize> = OnceLock::new();
+    let f = *DWM.get_or_init(|| {
+        let m = LoadLibraryW(wide("dwmapi.dll").as_ptr());
+        if m == 0 { 0 } else { GetProcAddress(m, c"DwmSetWindowAttribute".as_ptr().cast()) as usize }
+    });
+    if f != 0 {
+        let f: SetAttribute = std::mem::transmute(f);
+        let on: i32 = apps_dark() as i32;
+        f(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, (&on as *const i32).cast(), 4);
+    }
+}
+
+/// The files dropped on the window, in order (shell32 is loaded on the first drop only).
+unsafe fn dropped_files(drop: isize) -> Vec<String> {
+    type Query = unsafe extern "system" fn(isize, u32, *mut u16, u32) -> u32;
+    type Finish = unsafe extern "system" fn(isize);
+    static SHELL: OnceLock<(usize, usize)> = OnceLock::new();
+    let (q, fin) = *SHELL.get_or_init(|| {
+        let m = LoadLibraryW(wide("shell32.dll").as_ptr());
+        if m == 0 {
+            return (0, 0);
+        }
+        (GetProcAddress(m, c"DragQueryFileW".as_ptr().cast()) as usize, GetProcAddress(m, c"DragFinish".as_ptr().cast()) as usize)
+    });
+    let mut out = Vec::new();
+    if q != 0 {
+        let q: Query = std::mem::transmute(q);
+        let n = q(drop, u32::MAX, std::ptr::null_mut(), 0);
+        for i in 0..n.min(4096) {
+            let len = q(drop, i, std::ptr::null_mut(), 0);
+            let mut buf = vec![0u16; len as usize + 1];
+            let got = q(drop, i, buf.as_mut_ptr(), len + 1);
+            out.push(String::from_utf16_lossy(&buf[..got as usize]));
+        }
+    }
+    if fin != 0 {
+        let fin: Finish = std::mem::transmute(fin);
+        fin(drop);
+    }
+    out
+}
+
+/// Shift 1, Ctrl 2, Alt 4: the modifier keys held now.
+unsafe fn modifiers() -> f64 {
+    let held = |k| (GetKeyState(k) as u16 & 0x8000) != 0;
+    (held(VK_SHIFT) as u32 | (held(VK_CONTROL) as u32) << 1 | (held(VK_MENU) as u32) << 2) as f64
+}
+
+/// Client coordinates packed in a mouse message's lParam (signed 16-bit each).
+fn point_of(l: isize) -> (i32, i32) {
+    ((l & 0xffff) as u16 as i16 as i32, ((l >> 16) & 0xffff) as u16 as i16 as i32)
+}
+
+/// Hides or shows the pointer over the window (full screen, idle).
+unsafe fn set_cursor_hidden(win: &Win, hwnd: HWND, hidden: bool) {
+    let was = std::mem::replace(&mut win.lock_input().cursor_hidden, hidden);
+    if was == hidden {
+        return;
+    }
+    let mut p = POINT::default();
+    if GetCursorPos(&mut p) != 0 && WindowFromPoint(p) == hwnd {
+        SetCursor(if hidden { 0 } else { LoadCursorW(0, IDC_ARROW) });
+    }
 }
 
 /// Puts the overlay window over its rectangle of the video window (client coordinates), or hides it.
@@ -593,6 +755,16 @@ unsafe fn apply_fullscreen(win: &Win, hwnd: HWND, on: bool) {
     }
     let mut saved = win.saved.lock().unwrap_or_else(|e| e.into_inner());
     let visible = if win.flags & flags::HIDDEN == 0 { WS_VISIBLE } else { 0 };
+    if on != saved.is_some() {
+        win.input_event(RP_INPUT_FULLSCREEN, on as i32 as f64, 0.0, "");
+        if on {
+            win.lock_input().moved = Instant::now();
+            SetTimer(hwnd, CURSOR_TIMER, 500, std::ptr::null());
+        } else {
+            KillTimer(hwnd, CURSOR_TIMER);
+            set_cursor_hidden(win, hwnd, false);
+        }
+    }
     if on && saved.is_none() {
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
         let mut r = RECT::default();
@@ -632,8 +804,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: usize, l: isize) -> i
             place_overlay(win, hwnd);
             0
         }
-        WM_ERASEBKGND if win.shared().is_some_and(|s| s.presented()) => 1,
-        WM_KEYDOWN if w == VK_ESCAPE && win.top_level() => {
+        WM_ERASEBKGND => {
+            match win.shared() {
+                // a sound file has no picture: its window is the app theme's grey, never black
+                Some(s) if s.sound_only => {
+                    let mut r = RECT::default();
+                    GetClientRect(hwnd, &mut r);
+                    let brush = CreateSolidBrush(if apps_dark() { SOUND_DARK } else { SOUND_LIGHT });
+                    FillRect(w as isize, &r, brush);
+                    DeleteObject(brush);
+                    1
+                }
+                Some(s) if s.presented() => 1,
+                _ => DefWindowProcW(hwnd, msg, w, l),
+            }
+        }
+        WM_KEYDOWN if w == VK_ESCAPE && win.top_level() && (win.fullscreen.load(Ordering::Acquire) || !win.host_input()) => {
             if win.fullscreen.swap(false, Ordering::AcqRel) {
                 apply_fullscreen(win, hwnd, false);
             } else {
@@ -645,11 +831,95 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: usize, l: isize) -> i
             0
         }
         WM_KEYDOWN if w == VK_SPACE && win.top_level() => {
-            if let Some(s) = win.shared() {
-                s.mark("space");
-                s.command(Command::Toggle);
+            // a held Space toggles once, not on every repeat
+            if (l >> 30) & 1 == 0 {
+                if let Some(s) = win.shared() {
+                    s.mark("space");
+                    s.command(Command::Toggle);
+                }
             }
             0
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN if win.host_input() => {
+            win.input_event(RP_INPUT_KEY, w as f64, modifiers(), "");
+            if msg == WM_SYSKEYDOWN {
+                DefWindowProcW(hwnd, msg, w, l) // Alt+F4 and the window menu still work
+            } else {
+                0
+            }
+        }
+        WM_LBUTTONDBLCLK if win.host_input() => {
+            let (x, y) = point_of(l);
+            win.input_event(RP_INPUT_DOUBLE_CLICK, x as f64, y as f64, "");
+            0
+        }
+        WM_MOUSEMOVE => {
+            let p = point_of(l);
+            let now = Instant::now();
+            let (send, was_hidden) = {
+                let mut st = win.lock_input();
+                if st.seen == p {
+                    // Windows also sends a move when a window appears under a still mouse
+                    (false, false)
+                } else {
+                    st.seen = p;
+                    st.moved = now;
+                    let send = st.sent.is_none_or(|t| now.duration_since(t) >= MOVE_EVERY);
+                    if send {
+                        st.sent = Some(now);
+                    }
+                    (send, st.cursor_hidden)
+                }
+            };
+            if was_hidden {
+                set_cursor_hidden(win, hwnd, false);
+            }
+            if send {
+                win.input_event(RP_INPUT_MOUSE_MOVE, p.0 as f64, p.1 as f64, "");
+            }
+            0
+        }
+        WM_MOUSEWHEEL if win.host_input() => {
+            let delta = ((w >> 16) & 0xffff) as u16 as i16;
+            win.input_event(RP_INPUT_WHEEL, delta as f64 / 120.0, modifiers(), "");
+            0
+        }
+        WM_CONTEXTMENU if win.host_input() => {
+            let (x, y) = point_of(l);
+            win.input_event(RP_INPUT_MENU, x as f64, y as f64, "");
+            0
+        }
+        WM_DROPFILES => {
+            for path in dropped_files(w as isize) {
+                win.input_event(RP_INPUT_DROP, 0.0, 0.0, &path);
+            }
+            0
+        }
+        WM_SETCURSOR if (l & 0xffff) == HTCLIENT && win.lock_input().cursor_hidden => {
+            SetCursor(0);
+            1
+        }
+        WM_TIMER if w == CURSOR_TIMER => {
+            let idle = win.lock_input().moved.elapsed() >= CURSOR_IDLE;
+            if idle && win.fullscreen.load(Ordering::Acquire) {
+                set_cursor_hidden(win, hwnd, true);
+            }
+            0
+        }
+        WM_SETTINGCHANGE => {
+            // the app theme changed: the title bar and a sound file's grey follow it
+            if l != 0 && win.top_level() {
+                let mut n = 0;
+                let p = l as *const u16;
+                while *p.add(n) != 0 && n < 64 {
+                    n += 1;
+                }
+                if String::from_utf16_lossy(std::slice::from_raw_parts(p, n)) == "ImmersiveColorSet" {
+                    theme_title_bar(hwnd);
+                    InvalidateRect(hwnd, std::ptr::null(), 1);
+                }
+            }
+            DefWindowProcW(hwnd, msg, w, l)
         }
         crate::render::MSG_SHOW => {
             if win.flags & flags::HIDDEN == 0 {
@@ -753,6 +1023,7 @@ fn window_thread(win: Arc<Win>) {
         let title = win.title.lock().map(|t| t.clone()).unwrap_or_default();
         let hidden = f & flags::HIDDEN != 0;
         let redirect = if f & flags::NO_REDIRECTION != 0 { WS_EX_NOREDIRECTIONBITMAP } else { 0 };
+        let redirect = redirect | if f & flags::HOST_INPUT != 0 { WS_EX_ACCEPTFILES } else { 0 };
         let hwnd = if win.parent != 0 {
             let style = WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN | if hidden { 0 } else { WS_VISIBLE };
             let (x, y, w, h) = win.rect.unwrap_or_else(|| {
@@ -775,6 +1046,9 @@ fn window_thread(win: Arc<Win>) {
             return;
         }
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Arc::as_ptr(&win) as isize);
+        if win.parent == 0 {
+            theme_title_bar(hwnd);
+        }
         let mut handover = 0;
         if f & flags::ACCEPT_HANDOVER != 0 {
             handover = CreateWindowExW(0, wide(HANDOVER_CLASS).as_ptr(), std::ptr::null(), 0, 0, 0, 0, 0, HWND_MESSAGE, 0, instance, std::ptr::null_mut());

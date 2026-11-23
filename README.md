@@ -904,26 +904,32 @@ contract: every function, code, flag, structure and thread rule is written there
   restarts at the same position), `rp_chapter_count`, `rp_chapter_get`, `rp_media_json` (container, duration,
   title, tags, chapters and tracks with their languages and names).
 - **Pictures**: `rp_snapshot` copies the picture on screen to the caller's buffer (BGRA, 8 bits a channel).
-- **Events**: state changes, ticks (4 a second while playing), the end, errors, track, device and handover
+- **Events**: state changes, ticks (4 a second while playing), the end, errors, track, device, handover and input
   events, either from a queue (`rp_next_event`, waiting up to a time given) or through a callback on the
   session's own event thread (`rp_set_callback`). The callback is never called while reelport holds a lock and
   may call anything, `rp_close` of its own session included.
 - **The window**: `rp_window` (the HWND), `rp_set_rect` (a child window's place in its parent),
   `rp_set_fullscreen` (windows of their own; Esc leaves), `rp_set_overlay` (an owned, borderless window kept over
-  a region of the video, for a host's controls), `rp_is_open`, `rp_wait`.
+  a region of the video, for a host's controls), `rp_is_open`, `rp_wait`. With the flag `RP_HOST_INPUT` the
+  window's keys, double-clicks, mouse moves, wheel, context menu and dropped files come to the host as INPUT events
+  (the window still pauses on Space by itself, and Esc only leaves full screen). The window takes the program's icon,
+  its title bar follows Windows' dark or light app theme, a sound file's window is that theme's grey (never black),
+  and in full screen the pointer hides after 3 s without moving.
 - **Errors**: functions return `RP_OK` (0) or a negative `RP_E_` code, and `rp_last_error` gives the reason as
   text for the calling thread. A handle is a number from a registry, not a pointer: after `rp_close`, or for a
   value that was never a handle, every call returns `RP_E_HANDLE` and does nothing.
 
 Every function may be called from any thread at any time. Calls that change playback queue the change and return
 at once; the header lists the few calls that wait and for how long at most. The window has its own thread and
-answers moves, resizes, Space (pause) and Esc (close) whatever the calling thread is doing. With
+answers moves, resizes, Space (pause) and Esc (leave full screen; close, without `RP_HOST_INPUT`) whatever the
+calling thread is doing. With
 `REELPORT_TRACE` set to a file path, the start-up trace is also written there.
 
 `rp_quickstart` takes the same `flags` as before: 0 for normal playback (the graphics card decodes; the software
 decoder takes over by itself when it cannot); 2048 decodes with the software decoder, 1024 decodes and draws on
 the Intel graphics adapter, 1 presents black frames (a control for measuring). `rp_open` and `rp_load` add
-4096 (a hidden window), 8192 (start paused), 16384 (start muted) and 32768 (accept handovers).
+4096 (a hidden window), 8192 (start paused), 16384 (start muted), 32768 (accept handovers) and 65536 (the host takes
+the window's input).
 `rp_decode_frames` (a test aid) gives decoded frames as NV12, or P010 for 10-bit video (two little-endian bytes a
 sample, the value in the top 10 bits).
 

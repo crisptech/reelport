@@ -76,7 +76,7 @@ def test_every_function_in_the_header_is_exported_and_the_structs_match():
     missing = [n for n in names if not hasattr(rp.lib(), n)]
     assert not missing and len(names) >= 50, missing
     assert ctypes.sizeof(rp._Options) == 72 and ctypes.sizeof(rp._Event) == 24 + rp.EVENT_TEXT
-    assert rp.api_version() == 2
+    assert rp.api_version() == 3
     # the control: a name that is not there is reported missing
     assert not hasattr(rp.lib(), "rp_not_a_function")
 
@@ -350,6 +350,92 @@ def test_handover_reaches_a_session_that_takes_them():
         assert rp.handover(T64, 2000)
         evs = [e for e in p.events(timeout=0.5) if e.kind == rp.EventKind.HANDOVER]
         assert [e.text for e in evs] == [str(T64)]
+
+
+WM_KEYDOWN, WM_MOUSEMOVE, WM_LBUTTONDBLCLK, WM_MOUSEWHEEL, WM_CONTEXTMENU, WM_DROPFILES = 0x100, 0x200, 0x203, 0x20A, 0x7B, 0x233
+user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+user32.IsWindow.argtypes = [wintypes.HWND]
+kernel32 = ctypes.windll.kernel32
+kernel32.GlobalAlloc.restype = ctypes.c_void_p
+kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+kernel32.GlobalLock.restype = ctypes.c_void_p
+kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+
+
+def post_input(hwnd: int, files: list[str]) -> None:
+    """A key (F), a right arrow, a double-click, a wheel notch, the same mouse move twice, a context menu and a
+    drop of `files`: what a user does to the window."""
+    def lp(x: int, y: int) -> int:
+        return (y & 0xFFFF) << 16 | (x & 0xFFFF)
+    user32.PostMessageW(hwnd, WM_KEYDOWN, 0x46, 1)
+    user32.PostMessageW(hwnd, WM_KEYDOWN, 0x27, 1)
+    user32.PostMessageW(hwnd, WM_LBUTTONDBLCLK, 1, lp(10, 12))
+    user32.PostMessageW(hwnd, WM_MOUSEWHEEL, (120 << 16), lp(10, 12))
+    user32.PostMessageW(hwnd, WM_MOUSEMOVE, 0, lp(30, 20))
+    user32.PostMessageW(hwnd, WM_MOUSEMOVE, 0, lp(30, 20))  # not moved: no second event
+    user32.PostMessageW(hwnd, WM_CONTEXTMENU, hwnd, lp(-1, -1))
+    head = 20  # DROPFILES: pFiles, pt (2 LONGs), fNC, fWide
+    names = ("\0".join(files) + "\0\0").encode("utf-16-le")
+    h = kernel32.GlobalAlloc(0x0042, head + len(names))  # GHND: moveable, zeroed
+    p = kernel32.GlobalLock(h)
+    ctypes.memmove(p, (ctypes.c_uint32 * 5)(head, 0, 0, 0, 1), head)
+    ctypes.memmove(p + head, names, len(names))
+    kernel32.GlobalUnlock(h)
+    user32.PostMessageW(hwnd, WM_DROPFILES, h, 0)  # the window's DragFinish frees it
+
+
+def inputs(p: rp.Player, timeout: float = 0.6) -> list[tuple]:
+    return [(rp.Input(e.code).name, e.a, e.b, e.text) for e in p.events(timeout=timeout) if e.kind == rp.EventKind.INPUT]
+
+
+def test_host_input_comes_as_events_and_esc_leaves_full_screen_only():
+    files = [str(T64), str(SOUND)]
+    with player(paused=True, host_input=True) as p:
+        hwnd = p.window
+        assert p.wait_state(rp.State.PAUSED) == rp.State.PAUSED
+        list(p.events(timeout=0.2))
+        post_input(hwnd, files)
+        got = inputs(p)
+        assert got == [("KEY", 0x46, 0, ""), ("KEY", 0x27, 0, ""), ("DOUBLE_CLICK", 10, 12, ""), ("WHEEL", 1.0, 0, ""),
+                       ("MOUSE_MOVE", 30, 20, ""), ("MENU", -1, -1, ""), ("DROP", 0, 0, files[0]), ("DROP", 0, 0, files[1])], got
+        # Esc outside full screen is a key for the host, and the window stays open
+        user32.PostMessageW(hwnd, WM_KEYDOWN, 0x1B, 1)
+        assert inputs(p) == [("KEY", 0x1B, 0, "")]
+        assert p.is_open
+        # full screen on, then Esc: the window leaves it by itself and says so; no key event
+        p.fullscreen = True
+        assert inputs(p) == [("FULLSCREEN", 1, 0, "")]
+        user32.PostMessageW(hwnd, WM_KEYDOWN, 0x1B, 1)
+        assert inputs(p) == [("FULLSCREEN", 0, 0, "")]
+        assert not p.fullscreen and p.is_open
+        # Space: the window plays by itself, no key event
+        user32.PostMessageW(hwnd, WM_KEYDOWN, 0x20, 1)
+        assert p.wait_state(rp.State.PLAYING, rp.State.ENDED) in (rp.State.PLAYING, rp.State.ENDED)
+        assert not [i for i in inputs(p) if i[0] == "KEY"]
+
+
+def test_without_host_input_no_input_events_and_esc_closes():
+    # the control for the test above: the same input on a window without the flag gives no INPUT event
+    with player(paused=True) as p:
+        hwnd = p.window
+        assert p.wait_state(rp.State.PAUSED) == rp.State.PAUSED
+        post_input(hwnd, [str(T64)])
+        assert inputs(p) == []
+        user32.PostMessageW(hwnd, WM_KEYDOWN, 0x1B, 1)
+        assert p.wait(5.0) and not p.is_open  # Esc closes, as before
+
+
+def test_adopt_takes_over_a_session_opened_through_the_dll():
+    o = rp._Options(size=ctypes.sizeof(rp._Options), flags=rp.Flag.HIDDEN | rp.Flag.START_MUTED | rp.Flag.START_PAUSED, volume=1.0)
+    h = rp.lib().rp_open(str(T64), ctypes.byref(o))
+    p = rp.Player.adopt(h)
+    try:
+        assert p.wait_state(rp.State.PAUSED) == rp.State.PAUSED and p.muted
+    finally:
+        p.close()
+    with pytest.raises(rp.ReelportError):
+        rp.Player.adopt(h)  # the control: a closed handle is refused
 
 
 def test_sound_outputs_and_switching():
