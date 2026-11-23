@@ -22,6 +22,7 @@ pub mod mpeg;
 pub mod clock;
 pub mod demux;
 pub mod dxva;
+pub mod flv;
 pub mod h264;
 pub mod hevc;
 pub mod media;

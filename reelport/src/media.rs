@@ -3,7 +3,7 @@
 //! are opened to find out, so the rate and channels are the decoder's). The session API's track, chapter and
 //! media-info calls read this. Portable: no Windows types.
 
-use crate::{avi, demux, mkv, mp4, mpeg, sound};
+use crate::{avi, demux, flv, mkv, mp4, mpeg, sound};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
@@ -138,6 +138,9 @@ pub fn probe(path: &Path) -> Result<Media> {
         }
         io(f.seek(SeekFrom::Start(0)))?;
     }
+    if flv::sniff(&head[..n]) {
+        return probe_flv(path, &mut f);
+    }
     if !(n == 8 && &head[4..8] == b"ftyp") && demux::is_mpeg(&mut f)? {
         return probe_mpeg(path, &mut f);
     }
@@ -270,6 +273,40 @@ fn probe_mpeg<R: Read + Seek>(path: &Path, r: &mut R) -> Result<Media> {
             t.default = mine && !sound_seen && t.playable;
             sound_seen |= t.default;
         }
+        out.tracks.push(t);
+    }
+    Ok(out)
+}
+
+fn probe_flv<R: Read + Seek>(path: &Path, r: &mut R) -> Result<Media> {
+    let f = flv::read(r)?;
+    let mut out = Media { container: "FLV".into(), duration: f.duration(), tags: f.meta.tags.clone(), note: f.note(), ..Default::default() };
+    out.title = f.meta.tags.iter().find(|(k, _)| k == "TITLE").map(|(_, v)| v.clone()).unwrap_or_default();
+    if let Some(v) = &f.video {
+        let mut t = TrackInfo::new(Kind::Video, flv::VIDEO_ID);
+        t.codec = v.codec.name();
+        t.width = f.meta.width.unwrap_or(0.0).round() as u32;
+        t.height = f.meta.height.unwrap_or(0.0).round() as u32;
+        let fr = f.frame();
+        t.fps = if fr > 0.0 { 1.0 / fr } else { 0.0 };
+        match f.video_refusal() {
+            Some(why) => t.why = why,
+            None => {
+                // the size the decoder will see (the parameter sets'), as the player opens the track
+                if let Ok((_, vi)) = demux::Demuxer::open_choice(&mut open(path)?, Some(flv::VIDEO_ID)) {
+                    (t.width, t.height) = (vi.width, vi.height);
+                }
+                t.playable = true;
+            }
+        }
+        t.default = t.playable;
+        out.tracks.push(t);
+    }
+    if let Some(a) = &f.audio {
+        let mut t = TrackInfo::new(Kind::Sound, flv::SOUND_ID);
+        t.codec = flv::sound_name(a.head.format);
+        sound_track(path, Some(flv::SOUND_ID), &mut t);
+        t.default = t.playable;
         out.tracks.push(t);
     }
     Ok(out)

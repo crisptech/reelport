@@ -1,8 +1,9 @@
-//! One video track of an MP4, Matroska/WebM, AVI or MPEG (transport stream, program stream) file, read in
-//! decoding order: the codec and its decoder configuration, then each frame's data with its presentation time
-//! (nanoseconds) and keyframe flag, and seeking to the keyframe at or before a time. Portable: no Windows types.
+//! One video track of an MP4 (F4V included), Matroska/WebM, AVI, MPEG (transport stream, program stream) or FLV
+//! file, read in decoding order: the codec and its decoder configuration, then each frame's data with its
+//! presentation time (nanoseconds) and keyframe flag, and seeking to the keyframe at or before a time. Portable:
+//! no Windows types.
 
-use crate::{avi, mkv, mp4, mpeg};
+use crate::{avi, flv, mkv, mp4, mpeg};
 use std::io::{Read, Seek, SeekFrom};
 
 pub type Result<T> = std::result::Result<T, String>;
@@ -73,6 +74,7 @@ pub enum Demuxer {
     Avi { avi: Box<avi::Avi>, stream: usize, next: usize, lengths: bool, frame_ns: f64 },
     /// `pending`: the first keyframe, read at open for its parameter sets.
     Mpeg { m: Box<mpeg::Mpeg>, v: Box<mpeg::VideoTrack>, pending: Option<mpeg::VideoAu> },
+    Flv { f: Box<flv::Flv>, v: Box<flv::VideoTrack> },
 }
 
 /// Matroska codec IDs of the video codecs played, as the files carry them.
@@ -115,6 +117,9 @@ impl Demuxer {
         }
         if n >= 4 && &magic[..4] == b"RIFF" {
             return Self::open_avi(r, choice);
+        }
+        if flv::sniff(&magic[..n]) {
+            return Self::open_flv(r, choice);
         }
         if !(n == 8 && &magic[4..8] == b"ftyp") && is_mpeg(r)? {
             return Self::open_mpeg(r, choice);
@@ -201,6 +206,52 @@ impl Demuxer {
             chunk: frame,
         };
         Ok((Demuxer::Mpeg { m: Box::new(m), v: Box::new(v), pending: Some(first) }, video))
+    }
+
+    fn open_flv<R: Read + Seek>(r: &mut R, choice: Option<u64>) -> Result<(Demuxer, Video)> {
+        let f = flv::read(r)?;
+        if choice.is_some_and(|c| c != flv::VIDEO_ID) {
+            return Err("no such video track".into());
+        }
+        let Some(vi) = f.video.as_ref() else { return Err("no video track".into()) };
+        if let Some(why) = f.video_refusal() {
+            return Err(why);
+        }
+        let codec = vi.codec.codec().ok_or("no video track in a codec reelport plays")?;
+        let config = vi.config.clone().unwrap_or_default();
+        // the size from the parameter sets, else as onMetaData gives it
+        let from_sps = match codec {
+            Codec::H264 => mp4::parse_avcc(&config).ok().and_then(|c| crate::h264::parse_sps(c.sps.first()?).ok()).map(|p| {
+                let (_, _, w, h) = p.visible();
+                (w, h)
+            }),
+            Codec::Hevc => crate::hevc::parse_hvcc(&config).ok().and_then(|c| {
+                let sps = c.nals.iter().find(|n| n.first().is_some_and(|b| (b >> 1) & 0x3F == 33))?;
+                let p = crate::hevc::parse_sps(sps).ok()?;
+                let (l, r, t, b) = p.crop;
+                Some((p.width.saturating_sub(l + r), p.height.saturating_sub(t + b)))
+            }),
+            _ => None,
+        };
+        let meta = (f.meta.width.unwrap_or(0.0).round() as u32, f.meta.height.unwrap_or(0.0).round() as u32);
+        let (width, height) = from_sps.unwrap_or(meta);
+        let frame = f.frame();
+        let video = Video {
+            codec,
+            tag: vi.codec.tag(),
+            config,
+            width,
+            height,
+            frame,
+            duration: f.duration(),
+            matrix: None,
+            full_range: None,
+            container: "FLV",
+            derive_pts: false,
+            chunk: frame,
+        };
+        let v = flv::VideoTrack::open(&f);
+        Ok((Demuxer::Flv { f: Box::new(f), v: Box::new(v) }, video))
     }
 
     fn open_mkv<R: Read + Seek>(r: &mut R, choice: Option<u64>) -> Result<(Demuxer, Video)> {
@@ -390,6 +441,7 @@ impl Demuxer {
                 avi::annexb_to_lengths(&a.au.data, buf);
                 Ok(Some(Packet { pts: (a.pts as i128 * 1_000_000_000 / mpeg::TICKS as i128) as i64, key: a.au.key, exact: a.exact }))
             }
+            Demuxer::Flv { v, .. } => Ok(v.next(r, buf)?.map(|x| Packet { pts: x.pts * 1_000_000, key: x.key, exact: true })),
         }
     }
 
@@ -427,14 +479,20 @@ impl Demuxer {
                     None => Err("the video track has no keyframe".into()),
                 }
             }
+            Demuxer::Flv { v, .. } => match v.seek(r, (seconds * 1000.0 + 1e-6).floor() as i64)? {
+                Some(t) => Ok(t as f64 / 1000.0),
+                None => Err("the video track has no keyframe".into()),
+            },
         }
     }
 
-    /// The playback check's control (flags::TEST_MPEG_DTS): an MPEG file's pictures timed by their decoding
-    /// times (out of order where there are B-pictures, so pictures are dropped).
+    /// The playback check's control (flags::TEST_MPEG_DTS): an MPEG or FLV file's pictures timed by their
+    /// decoding times (out of order where there are B-pictures, so pictures are dropped).
     pub fn test_decode_times(&mut self) {
-        if let Demuxer::Mpeg { v, .. } = self {
-            v.decode_times = true;
+        match self {
+            Demuxer::Mpeg { v, .. } => v.decode_times = true,
+            Demuxer::Flv { v, .. } => v.decode_times = true,
+            _ => {}
         }
     }
 
@@ -457,6 +515,19 @@ impl Demuxer {
             Demuxer::Mpeg { m, .. } => {
                 let note = m.note();
                 let base = format!("{}, seeking by bisection on the time stamps (no index)", m.container());
+                if note.is_empty() {
+                    base
+                } else {
+                    format!("{base}; {note}")
+                }
+            }
+            Demuxer::Flv { f, v } => {
+                let base = match &f.index {
+                    flv::Index::Keyframes(ix) if !v.index_failed => format!("FLV, seeking by its keyframes index ({} entries)", ix.len()),
+                    flv::Index::Keyframes(_) => "FLV, seeking by bisection on the tag times (the keyframes index stopped matching the file)".into(),
+                    _ => "FLV, seeking by bisection on the tag times (no keyframes index)".into(),
+                };
+                let note = f.note();
                 if note.is_empty() {
                     base
                 } else {
