@@ -1,17 +1,21 @@
 //! Sound: the readers (WAV, native FLAC, Ogg, MP3, ADTS AAC, and the sound tracks of MP4 and Matroska/WebM), the
-//! decoders (PCM, FLAC, Vorbis, Opus; AAC and MP3 through Windows Media Foundation, `mf.rs`), the channel mix
+//! decoders (PCM, FLAC, Vorbis, Opus, AC-3 and E-AC-3, DTS core; AAC and MP3 through Windows Media Foundation,
+//! `mf.rs`), raw AC-3/E-AC-3/DTS files (`raw.rs`), the channel mix
 //! and the resampler. A `Track` hands out decoded blocks with the
 //! number of their first sample; seeking lands at or before the time asked for, and the caller drops what
 //! comes before it. Portable: no Windows types.
 
 pub mod aac;
+pub mod ac3;
 pub mod bits;
+pub mod dts;
 pub mod flac;
 pub mod mf;
 pub mod mix;
 pub mod mpa;
 pub mod ogg;
 pub mod opus;
+pub mod raw;
 pub mod resample;
 pub mod vorbis;
 pub mod wav;
@@ -70,6 +74,8 @@ enum Dec {
     Opus(Box<opus::Decoder>),
     /// AAC or MP3 through Media Foundation.
     Mf(Box<mf::Decoder>),
+    Ac3(Box<ac3::Decoder>),
+    Dts(Box<dts::Decoder>),
 }
 
 enum Reader {
@@ -82,6 +88,8 @@ enum Reader {
     Mp4 { track: Box<mp4::Track>, next: usize },
     /// MP3 and ADTS AAC files.
     Frames(Box<mpa::Frames>),
+    /// Raw AC-3, E-AC-3 and DTS files.
+    Raw(Box<raw::Raw>),
 }
 
 /// The sound track of a file, read and decoded.
@@ -124,11 +132,18 @@ pub fn is_sound_file(path: &std::path::Path) -> bool {
     if f.read_exact(&mut head).is_err() {
         return false;
     }
-    if matches!(&head[..4], b"RIFF" | b"RF64" | b"BW64" | b"fLaC" | b"OggS") || head[..3] == *b"ID3" || mpa::Frames::sniff(&head).is_some() {
+    if matches!(&head[..4], b"RIFF" | b"RF64" | b"BW64" | b"fLaC" | b"OggS") || head[..3] == *b"ID3" || mpa::Frames::sniff(&head).is_some() || raw::Raw::sniff(&head).is_some() {
         return true;
     }
     // an MP3 or ADTS file with junk before its first frame: by its name
     let ext = path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase());
+    if let Some(kind) = match ext.as_deref() {
+        Some("ac3" | "eac3" | "ec3") => Some(raw::Kind::Ac3),
+        Some("dts") => Some(raw::Kind::Dts),
+        _ => None,
+    } {
+        return raw::Raw::open(&mut f, kind).is_ok();
+    }
     if let Some(kind) = match ext.as_deref() {
         Some("mp3") => Some(mpa::Kind::Mp3),
         Some("aac" | "adts") => Some(mpa::Kind::Adts),
@@ -272,6 +287,33 @@ fn id3_len(h: &[u8]) -> u64 {
     }
 }
 
+/// An AC-3 or E-AC-3 decoder for a stream whose first packet is `first`.
+fn sync_dec(first: &[u8]) -> Result<(Dec, Info)> {
+    let d = ac3::Decoder::new(first)?;
+    let info = Info { codec: d.codec, rate: d.rate, channels: d.out_channels() as u32, mask: d.out_mask(), float: true, ..Default::default() };
+    Ok((Dec::Ac3(Box::new(d)), info))
+}
+
+/// A DTS core decoder for a stream whose first packet is `first`.
+fn dts_dec(first: &[u8]) -> Result<(Dec, Info)> {
+    let d = dts::Decoder::new(first)?;
+    let info = Info { codec: "DTS", rate: d.rate, channels: d.out_channels() as u32, mask: d.out_mask(), float: true, ..Default::default() };
+    Ok((Dec::Dts(Box::new(d)), info))
+}
+
+/// AC-3 or DTS in a WAV file's PCM (the S/PDIF form of IEC 61937, or DTS frames in place of PCM): refused.
+fn spdif_in_wav(file: &mut Box<dyn Source>, w: &wav::Wav) -> bool {
+    let mut d = vec![0u8; (w.len.min(1 << 14)) as usize];
+    if file.seek(SeekFrom::Start(w.data)).is_err() || file.read_exact(&mut d).is_err() {
+        return false;
+    }
+    (0..d.len().saturating_sub(16)).step_by(2).any(|i| {
+        let q = &d[i..];
+        // IEC 61937 burst preamble Pa Pb (0xF872, 0x4E1F) as 16-bit little-endian words; DTS sync words in any form
+        q[..4] == [0x72, 0xF8, 0x1F, 0x4E] || q[..4] == [0xF8, 0x72, 0x4E, 0x1F] || dts::sync(q).is_some()
+    })
+}
+
 impl Track {
     /// Opens the sound track of a file: WAV, FLAC, Ogg, or the first decodable sound track of an MP4 or
     /// Matroska/WebM file (chosen by the first octets).
@@ -300,11 +342,19 @@ impl Track {
             Some(b"OggS") => Self::open_ogg(file),
             Some(m) if u32::from_be_bytes(m.try_into().unwrap()) == mkv::id::EBML => Self::open_mkv(file),
             _ if head.len() >= 8 && &head[4..8] == b"ftyp" => Self::open_mp4(file),
+            _ if raw::Raw::sniff(head).is_some() => Self::open_raw(file, raw::Raw::sniff(head).unwrap()),
             _ => match mpa::Frames::sniff(head) {
                 Some(kind) => Self::open_frames(file, kind),
                 // not MP4 by its first box: MP4 still (a file without ftyp), else MP3 after junk
                 None => {
                     let as_mp4 = mp4::read(&mut file);
+                    io(file.seek(SeekFrom::Start(0)))?;
+                    // AC-3 or DTS after junk
+                    for kind in [raw::Kind::Ac3, raw::Kind::Dts] {
+                        if as_mp4.is_err() && raw::Raw::open(&mut file, kind).is_ok() {
+                            return Self::open_raw(file, kind);
+                        }
+                    }
                     io(file.seek(SeekFrom::Start(0)))?;
                     match as_mp4 {
                         Err(e) if mpa::Frames::open(&mut file, mpa::Kind::Mp3).is_err() => Err(e),
@@ -318,6 +368,86 @@ impl Track {
 
     fn new(file: Option<Box<dyn Source>>, reader: Reader, dec: Dec, info: Info) -> Track {
         Track { file, reader, dec, info, unplaced: VecDeque::new(), ready: VecDeque::new(), known_end: None, from_start: true, granule_offset: 0, restart: false, buf: Vec::new(), drained: false, limit: None, mf_spf: 0, mf_back: 0, mf_in: None }
+    }
+
+    /// A raw AC-3, E-AC-3 or DTS file.
+    fn open_raw(mut file: Box<dyn Source>, kind: raw::Kind) -> Result<Track> {
+        let mut r = raw::Raw::open(&mut file, kind)?;
+        let mut first = Vec::new();
+        r.read(&mut file, &mut first)?.ok_or("damaged file: no complete first frame")?;
+        r.next = 0;
+        let (dec, mut info) = match kind {
+            raw::Kind::Ac3 => sync_dec(&first)?,
+            raw::Kind::Dts => dts_dec(&first)?,
+        };
+        info.container = match (kind, info.codec) {
+            (raw::Kind::Dts, _) => "DTS",
+            (_, "E-AC-3") => "E-AC-3",
+            _ => "AC-3",
+        };
+        info.duration = r.duration();
+        Ok(Track::new(Some(file), Reader::Raw(Box::new(r)), dec, info))
+    }
+
+    /// The output layout for a sound device of `mask`/`channels` (AC-3, E-AC-3 and DTS mix down as their
+    /// standards say for a mono or stereo device; other decoders leave it to the mixer). Call before decoding.
+    pub fn prefer_layout(&mut self, mask: u32, channels: u32) {
+        match &mut self.dec {
+            Dec::Ac3(d) => {
+                d.set_output(mask, channels as usize);
+                self.info.channels = d.out_channels() as u32;
+                self.info.mask = d.out_mask();
+            }
+            Dec::Dts(d) => {
+                d.set_output(mask, channels as usize);
+                self.info.channels = d.out_channels() as u32;
+                self.info.mask = d.out_mask();
+            }
+            _ => {}
+        }
+    }
+
+    /// Test switches for AC-3, E-AC-3 and DTS: the share of dynamic range control applied (1 by default, 0 off)
+    /// and dialogue normalization on or off.
+    pub fn set_options(&mut self, drc: f32, dialnorm: bool) {
+        match &mut self.dec {
+            Dec::Ac3(d) => {
+                d.drc = drc;
+                d.dialnorm = dialnorm;
+            }
+            Dec::Dts(d) => {
+                d.drc = drc;
+                d.dialnorm = dialnorm;
+            }
+            _ => {}
+        }
+    }
+
+    /// Tools: AC-3/E-AC-3 dither off (deterministic output for comparisons).
+    pub fn set_dither(&mut self, on: bool) {
+        if let Dec::Ac3(d) = &mut self.dec {
+            d.set_dither(on);
+        }
+    }
+
+    /// Tools: DTS coding tools met so far, as JSON members (empty for other codecs).
+    pub fn tool_counts(&self) -> String {
+        match &self.dec {
+            Dec::Dts(d) => {
+                let v: Vec<String> = dts::TOOL_NAMES.iter().zip(d.tools).map(|(n, c)| format!("\"{n}\":{c}")).collect();
+                format!(",\"unsupported_frames\":{},\"dts_tools\":{{{}}}", d.unsupported_frames, v.join(","))
+            }
+            _ => String::new(),
+        }
+    }
+
+    /// Frames decoded and frames concealed (AC-3, E-AC-3, DTS), for the tools.
+    pub fn frame_counts(&self) -> Option<(u64, u64)> {
+        match &self.dec {
+            Dec::Ac3(d) => Some((d.frames, d.bad_frames)),
+            Dec::Dts(d) => Some((d.frames, d.bad_frames)),
+            _ => None,
+        }
     }
 
     /// An MP3 or ADTS AAC file.
@@ -369,6 +499,9 @@ impl Track {
 
     fn open_wav(mut file: Box<dyn Source>) -> Result<Track> {
         let w = wav::read(&mut file)?;
+        if !w.pcm.float && w.pcm.bits == 16 && spdif_in_wav(&mut file, &w) {
+            return Err("AC-3 or DTS carried in a WAV file (the S/PDIF form) is not supported".into());
+        }
         let mask = if w.mask != 0 { w.mask } else if w.channels <= 8 { flac::default_mask(w.channels) } else { 0 };
         let duration = w.len as f64 / w.frame_bytes() as f64 / w.rate as f64;
         let info = Info { codec: if w.pcm.float { "PCM float" } else { "PCM" }, container: if w.rf64 { "RF64" } else { "WAV" }, rate: w.rate, channels: w.channels, mask, bits: w.pcm.bits, float: w.pcm.float, duration };
@@ -520,6 +653,13 @@ impl Track {
                     let asc = ((aot as u16) << 11) | (ri << 7) | (cc << 3);
                     Some((aac_dec(&asc.to_be_bytes())?, mf_info("AAC")))
                 }
+                "A_AC3" | "A_EAC3" | "A_DTS" | "A_AC3/BSID9" | "A_AC3/BSID10" => {
+                    // no CodecPrivate: the decoder is set up from the first block
+                    let mut w = mkv::Walker::new(&m, t.number);
+                    let mut b = Vec::new();
+                    w.read(&mut file, &m, &mut b)?.ok_or("no sound blocks")?;
+                    Some(if t.codec_id == "A_DTS" { dts_dec(&b)? } else { sync_dec(&b)? })
+                }
                 "A_MPEG/L3" => {
                     let (ch, rate) = (a.channels as u32, a.rate.round() as u32);
                     Some((Dec::Mf(Box::new(mf::Decoder::new(mf::Input::Mp3 { rate, channels: ch })?)), mf_info("MP3")))
@@ -541,6 +681,9 @@ impl Track {
                         preroll = preroll.max(80_000_000);
                     } else if matches!(dec, Dec::Vorbis(_)) {
                         preroll = preroll.max(100_000_000);
+                    } else if matches!(dec, Dec::Ac3(_) | Dec::Dts(_)) {
+                        // one frame before the target fills the transform's (filter bank's) overlap
+                        preroll = preroll.max(64_000_000);
                     }
                     let mf = match &dec {
                         Dec::Mf(_) => {
@@ -571,7 +714,16 @@ impl Track {
         };
         let (kind, config) = t.config.clone().unwrap_or_default();
         let mut mf = None;
-        let (dec, mut info) = if &kind == b"dOps" {
+        let (dec, mut info) = if matches!(&kind, b"dac3" | b"dec3" | b"ddts") {
+            let s = *t.samples.first().ok_or("no sound samples")?;
+            let mut b = Vec::new();
+            mp4::read_sample(&mut file, &s, &mut b)?;
+            if &kind == b"ddts" {
+                dts_dec(&b)?
+            } else {
+                sync_dec(&b)?
+            }
+        } else if &kind == b"dOps" {
             opus_dec(&dops_head(&config)?)?
         } else if &kind == b"esds" {
             let (oti, dsi) = aac::esds(&config)?;
@@ -630,6 +782,8 @@ impl Track {
                 d.lose_release = what == 4;
                 d.swap_channels = what == 3;
             }
+            Dec::Ac3(d) => d.set_fault(what),
+            Dec::Dts(d) => d.fault = what,
             _ => {}
         }
     }
@@ -690,6 +844,8 @@ impl Track {
             Dec::Vorbis(d) => Ok((d.decode(data, &mut out.float), None)),
             Dec::Opus(d) => Ok((d.decode(Some(data), 0, &mut out.float)?, None)),
             Dec::Mf(d) => Ok((d.decode(data, &mut out.float)?, None)),
+            Dec::Ac3(d) => Ok((d.decode(data, &mut out.float)?, None)),
+            Dec::Dts(d) => Ok((d.decode(data, &mut out.float)?, None)),
         }
     }
 
@@ -913,7 +1069,7 @@ impl Track {
                         }
                         Ok(Step::Again)
                     }
-                    Dec::Pcm(_) | Dec::Mf(_) => Ok(Step::End),
+                    Dec::Pcm(_) | Dec::Mf(_) | Dec::Ac3(_) | Dec::Dts(_) => Ok(Step::End),
                 }
             }
             Reader::Mkv { m, walker, delay, .. } => {
@@ -971,9 +1127,21 @@ impl Track {
                         self.known_end = Some(pos + frames as i64);
                         Ok(Step::Block(Block { pos, frames }))
                     }
+                    Err(e) if matches!(self.dec, Dec::Dts(_)) => Err(e),
                     Err(_) => Ok(Step::Again),
                 }
             }
+            Reader::Raw(r) => loop {
+                let file = self.file.as_mut().unwrap();
+                self.buf.clear();
+                let Some(pos) = r.read(file, &mut self.buf)? else { return Ok(Step::End) };
+                match Self::decode_packet(&mut self.dec, &self.buf, out, ch) {
+                    Ok((frames, _)) if frames > 0 => return Ok(Step::Block(Block { pos, frames })),
+                    // a DTS frame that needs code books the standard does not print: stop, said plainly
+                    Err(e) if matches!(self.dec, Dec::Dts(_)) => return Err(e),
+                    _ => continue,
+                }
+            },
             Reader::Frames(_) => unreachable!(),
         }
     }
@@ -993,11 +1161,26 @@ impl Track {
         } else {
             0
         };
+        let sync_back = match &mut self.dec {
+            Dec::Ac3(d) => {
+                d.reset();
+                1
+            }
+            Dec::Dts(d) => {
+                d.reset();
+                1
+            }
+            _ => 0,
+        };
         match &mut self.reader {
             Reader::Frames(f) => {
                 let file = self.file.as_mut().unwrap();
                 let t = (seconds.max(0.0) * f.rate as f64) as i64;
                 f.seek(file, t, mf_back)?;
+            }
+            Reader::Raw(r) => {
+                let file = self.file.as_mut().unwrap();
+                r.seek(file, target, sync_back)?;
             }
             Reader::Wav { w, at } => {
                 let fb = w.frame_bytes();
@@ -1071,7 +1254,7 @@ impl Track {
                     t -= OPUS_PREROLL * ts / 48_000;
                 }
                 let by_time = track.samples.partition_point(|s| s.pts <= t).saturating_sub(1);
-                *next = by_time.min(at.saturating_sub(track.roll as usize)).saturating_sub(mf_back as usize);
+                *next = by_time.min(at.saturating_sub(track.roll as usize)).saturating_sub((mf_back + sync_back) as usize);
             }
         }
         self.known_end = None;
@@ -1139,7 +1322,10 @@ pub struct Pipeline {
 const MAX_GAP_SECONDS: i64 = 5;
 
 impl Pipeline {
-    pub fn new(track: Option<Track>, rate: u32, channels: u32, mask: u32) -> Pipeline {
+    pub fn new(mut track: Option<Track>, rate: u32, channels: u32, mask: u32) -> Pipeline {
+        if let Some(t) = track.as_mut() {
+            t.prefer_layout(mask, channels);
+        }
         let (src_rate, src_ch, src_mask) = track.as_ref().map_or((rate, channels, mask), |t| (t.info.rate, t.info.channels, t.info.mask));
         Pipeline {
             track,

@@ -14,10 +14,16 @@
 //!   sound seeks INPUT S1 S2 ...                        seeks one after another as a player does: per target
 //!                                                      the first block that reaches it (its position against
 //!                                                      the target in samples) and the time taken
+//!   sound undither IN.ac3 OUT.ac3                      a raw AC-3/E-AC-3 file with every dithflag cleared and its
+//!                                                      CRCs made right again (zero-bit mantissas then decode to 0
+//!                                                      in every decoder: a deterministic comparison)
 //!   sound resample FROM TO [--linear]                  pass band ripple and stop band (alias) figures
 //!                                                      (--linear: the control, linear interpolation)
 //!
-//! SOUND_FAULT=silk|celt|order (Opus) turns on a test-only control that must fail an accuracy comparison.
+//! SOUND_FAULT=silk|celt|order (Opus), exp|cpl (AC-3, E-AC-3), dts (DTS) turns on a test-only control that must
+//! fail an accuracy comparison. AC-3, E-AC-3 and DTS: SOUND_DRC=S applies share S of the dynamic range control
+//! (default 1; 0 is off), SOUND_DIALNORM=0 leaves dialogue normalization out, SOUND_DEVICE=stereo|mono gives the
+//! standards' downmix for such a device; the line adds sync_frames and bad_frames (frames concealed).
 //! Each prints one line of JSON. Samples before position 0 (Vorbis start trimming) are dropped, as are those
 //! before S after a seek. Exit code 0: done; 1: an error (printed).
 
@@ -39,6 +45,7 @@ fn main() {
         }
         Some("opusbit") if args.len() >= 4 => opusbit(&args[2], &args[3], opt("--channels").unwrap_or(2.0) as usize, if args.iter().any(|a| a == "--inv") { Some(true) } else if args.iter().any(|a| a == "--no-inv") { Some(false) } else { None }),
         Some("seeks") if args.len() >= 4 => seeks(&args[2], &args[3..]),
+        Some("undither") if args.len() >= 4 => undither(&args[2], &args[3]),
         Some("resample") if args.len() >= 4 => resample(args[2].parse().unwrap_or(44100), args[3].parse().unwrap_or(48000), args.iter().any(|a| a == "--linear")),
         _ => Err("usage: sound decode INPUT OUT [--start S] [--seconds T] | sound bench INPUT | sound probe INPUT | sound opusbit INPUT.bit OUT --channels N [--inv|--no-inv] | sound seeks INPUT S1 S2 ... | sound resample FROM TO [--linear]".into()),
     };
@@ -88,11 +95,25 @@ fn decode(path: &str, out_path: Option<&str>, start: Option<f64>, seconds: Optio
     let f = File::open(path).map_err(|e| format!("can't open {path}: {e}"))?;
     let mut t = Track::open(Box::new(BufReader::with_capacity(1 << 16, f)))?;
     let open_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    // a control that must fail the accuracy checks (Opus): SOUND_FAULT=silk, celt or order
+    // a control that must fail the accuracy checks: SOUND_FAULT=silk, celt or order (Opus), exp or cpl (AC-3,
+    // E-AC-3), dts (DTS)
     match std::env::var("SOUND_FAULT").as_deref() {
-        Ok("silk") => t.set_test_fault(1),
-        Ok("celt") => t.set_test_fault(2),
+        Ok("silk") | Ok("exp") | Ok("dts") => t.set_test_fault(1),
+        Ok("celt") | Ok("cpl") => t.set_test_fault(2),
         Ok("order") => t.set_test_fault(3),
+        _ => {}
+    }
+    // AC-3, E-AC-3, DTS: SOUND_DRC=share of dynamic range control (default 1), SOUND_DIALNORM=0 turns dialogue
+    // normalization off, SOUND_DEVICE=stereo or mono fits the output to such a device (the standards' downmix)
+    let drc = std::env::var("SOUND_DRC").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(1.0);
+    let dialnorm = std::env::var("SOUND_DIALNORM").map_or(true, |v| v != "0");
+    t.set_options(drc, dialnorm);
+    if std::env::var("SOUND_DITHER").is_ok_and(|v| v == "0") {
+        t.set_dither(false);
+    }
+    match std::env::var("SOUND_DEVICE").as_deref() {
+        Ok("stereo") => t.prefer_layout(3, 2),
+        Ok("mono") => t.prefer_layout(4, 1),
         _ => {}
     }
     let ch = t.info.channels as usize;
@@ -150,9 +171,10 @@ fn decode(path: &str, out_path: Option<&str>, start: Option<f64>, seconds: Optio
     }
     let ms = t1.elapsed().as_secs_f64() * 1000.0;
     let i = &t.info;
+    let counts = t.frame_counts().map_or(String::new(), |(f, b)| format!(",\"sync_frames\":{f},\"bad_frames\":{b}")) + &t.tool_counts();
     Ok(format!(
         "{{\"codec\":\"{}\",\"container\":\"{}\",\"rate\":{},\"channels\":{},\"mask\":{},\"bits\":{},\"float\":{},\"frames\":{frames},\"blocks\":{blocks},\
-         \"jumps\":{jumps},\"first\":{},\"open_ms\":{open_ms:.3},\"decode_ms\":{ms:.3},\"duration\":{:.4},\"x_realtime\":{:.1}}}",
+         \"jumps\":{jumps},\"first\":{},\"open_ms\":{open_ms:.3},\"decode_ms\":{ms:.3},\"duration\":{:.4},\"x_realtime\":{:.1}{counts}}}",
         i.codec,
         i.container,
         i.rate,
@@ -314,4 +336,84 @@ fn resample(from: u32, to: u32, linear: bool) -> Result<String, String> {
          \"stereo_10s_ms\":{ms:.2},\"measure_ms\":{:.0}}}",
         t0.elapsed().as_secs_f64() * 1000.0
     ))
+}
+
+/// A raw AC-3/E-AC-3 file with dither turned off in independent substream 0: every set dithflag cleared; in an
+/// E-AC-3 frame that has no dither flags (dithflage 0: dither on everywhere) dithflage set and the flags inserted
+/// as 0 (the bits come out of the unused space before the frame's last 18 bits; a frame without that much room
+/// is counted and left as it was). The CRC words are made right again (crc1 solved over GF(2) so the first 5/8
+/// checks; crc2 as the remainder of the rest).
+fn undither(path: &str, out_path: &str) -> Result<String, String> {
+    use reelport::sound::ac3;
+    let d = std::fs::read(path).map_err(|e| format!("can't read {path}: {e}"))?;
+    let start = (0..d.len().saturating_sub(1)).find(|&i| d[i] == 0x0B && d[i + 1] == 0x77).ok_or("no AC-3 sync word")?;
+    let mut dec = ac3::Decoder::new(&d[start..])?;
+    let (mut frames, mut cleared, mut inserted, mut no_room) = (0u64, 0u64, 0u64, 0u64);
+    let mut out = d[..start].to_vec();
+    let mut at = start;
+    let bit = |f: &[u8], i: usize| (f[i / 8] >> (7 - i % 8)) & 1;
+    while let Some(s) = ac3::sync(&d[at..]) {
+        if at + s.size > d.len() {
+            break;
+        }
+        let mut f = d[at..at + s.size].to_vec();
+        if s.starts_unit() {
+            let m = dec.dither_marks(&f)?;
+            frames += 1;
+            for &b in &m.set {
+                f[b / 8] &= !(0x80u8 >> (b % 8));
+            }
+            cleared += m.set.len() as u64;
+            if let (Some(flag), false) = (m.dithflage_at, m.insert_at.is_empty()) {
+                let total = s.size * 8;
+                let add = m.insert_at.len() * m.nfchans;
+                if m.end + add <= total - 18 {
+                    let mut bits: Vec<u8> = Vec::with_capacity(total);
+                    let mut ins = m.insert_at.iter().peekable();
+                    for i in 0..m.end {
+                        if ins.peek() == Some(&&i) {
+                            ins.next();
+                            bits.extend(std::iter::repeat_n(0u8, m.nfchans));
+                        }
+                        bits.push(if i == flag { 1 } else { bit(&f, i) });
+                    }
+                    bits.resize(total - 18, 0);
+                    for i in total - 18..total {
+                        bits.push(bit(&f, i));
+                    }
+                    for (k, byte) in f.iter_mut().enumerate() {
+                        *byte = bits[8 * k..8 * k + 8].iter().fold(0, |a, &b| (a << 1) | b);
+                    }
+                    inserted += 1;
+                } else {
+                    no_room += 1;
+                }
+            }
+            if !s.eac3 {
+                let words = s.size / 2;
+                let five8 = 2 * ((words >> 1) + (words >> 3));
+                f[2] = 0;
+                f[3] = 0;
+                let base = ac3::crc16(&f[2..five8]);
+                let mut cols = [0u16; 16];
+                for (k, c) in cols.iter_mut().enumerate() {
+                    let mut z = vec![0u8; five8 - 2];
+                    z[k / 8] = 0x80 >> (k % 8);
+                    *c = ac3::crc16(&z);
+                }
+                let x = (0u32..65536)
+                    .find(|&x| cols.iter().enumerate().fold(base, |v, (k, c)| if x & (0x8000 >> k) != 0 { v ^ c } else { v }) == 0)
+                    .ok_or("crc1 cannot be solved")? as u16;
+                f[2..4].copy_from_slice(&x.to_be_bytes());
+            }
+            let n = f.len();
+            let c = ac3::crc16(&f[2..n - 2]);
+            f[n - 2..].copy_from_slice(&c.to_be_bytes());
+        }
+        out.extend_from_slice(&f);
+        at += s.size;
+    }
+    out.extend_from_slice(&d[at..]);
+    std::fs::write(out_path, &out).map_err(|e| format!("can't write {out_path}: {e}"))?;
+    Ok(format!("{{\"frames\":{frames},\"dithflags_cleared\":{cleared},\"eac3_frames_given_flags\":{inserted},\"eac3_frames_without_room\":{no_room}}}"))
 }

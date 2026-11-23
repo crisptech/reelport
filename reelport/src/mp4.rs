@@ -419,6 +419,10 @@ fn parse_sound_entry(kind: [u8; 4], entry: &[u8], t: &mut Track) -> Result<()> {
         b"Opus" => b"dOps",
         // AAC and MP3 (and other MPEG-4 Systems audio): the object type in the esds box
         b"mp4a" => b"esds",
+        // AC-3 and E-AC-3 (ETSI TS 102 366 Annex F); DTS (ddts, its layout inferred from files)
+        b"ac-3" => b"dac3",
+        b"ec-3" => b"dec3",
+        b"dtsc" | b"dtsh" | b"dtsl" | b"dtse" => b"ddts",
         _ => return Ok(()),
     };
     let mut e = Cur::new(entry);
@@ -444,6 +448,11 @@ fn parse_sound_entry(kind: [u8; 4], entry: &[u8], t: &mut Track) -> Result<()> {
         },
     };
     let Some(body) = body else {
+        if matches!(config, b"dac3" | b"dec3" | b"ddts") {
+            // the stream describes itself: the box is only informative here
+            t.config = Some((*config, Vec::new()));
+            return Ok(());
+        }
         return Err(format!("damaged file: a {} track has no {} box", fourcc(&kind), fourcc(config)));
     };
     t.config = Some((*config, body.to_vec()));

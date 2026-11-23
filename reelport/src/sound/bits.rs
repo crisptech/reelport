@@ -13,6 +13,11 @@ impl<'a> Msb<'a> {
         Msb { d, pos: 0, end: d.len() * 8 }
     }
 
+    /// The data being read.
+    pub fn data(&self) -> &'a [u8] {
+        self.d
+    }
+
     /// Bits read so far.
     pub fn pos(&self) -> usize {
         self.pos
@@ -63,6 +68,17 @@ impl<'a> Msb<'a> {
 
     pub fn bit(&mut self) -> bool {
         self.u(1) != 0
+    }
+
+    /// The next `n` bits (1 to 56) without reading them.
+    #[inline(always)]
+    pub fn look(&self, n: u32) -> u64 {
+        self.peek() >> (64 - n)
+    }
+
+    #[inline(always)]
+    pub fn skip(&mut self, n: u32) {
+        self.pos += n as usize;
     }
 
     /// A unary number: the count of 0 bits before the next 1 bit. Stops (with `over` set) past the end.
