@@ -2,8 +2,8 @@
 
 A media library for playing sound and video on Windows without FFmpeg, for Latheport 2.0.
 
-**Status: M6 stage 9a, four video codecs in four containers, nine sound codecs, speed with the pitch kept, an equalizer, a session interface for hosts and a Python package.** reelport plays **H.264, HEVC, AV1 and VP9 video
-in MP4, Matroska (.mkv) and WebM, and H.264 in AVI**: its own MP4, Matroska and AVI readers, its own H.264, HEVC, AV1 and VP9 bookkeeping,
+**Status: M6 stage 9b, four video codecs in six containers, nine sound codecs, speed with the pitch kept, an equalizer, a session interface for hosts and a Python package.** reelport plays **H.264, HEVC, AV1 and VP9 video
+in MP4, Matroska (.mkv) and WebM, H.264 in AVI, and H.264 and HEVC in MPEG transport streams (.ts, .m2ts) and program streams (.mpg, .vob)**: its own MP4, Matroska, AVI and MPEG readers, its own H.264, HEVC, AV1 and VP9 bookkeeping,
 and
 
 - decoding on the graphics card through Direct3D 11 video (D3D11VA), the decoded pictures staying on the card
@@ -421,6 +421,69 @@ indexes, MPEG-4 Part 2) and two OpenDML files of 1.2 GB (2 RIFF lists) and 4.4 G
 - FFmpeg puts the first picture of these files at 66.7 ms (it adds the reorder delay); reelport puts it at 0,
   the IDR picture's own time, with the sound starting at 0 in both.
 
+## MPEG transport streams and program streams
+
+The MPEG reader is written from ITU-T H.222.0 (08/2023). It reads:
+
+- **Transport streams** (.ts, .mts, .m2ts): 188-octet packets and the 192-octet M2TS form (told apart by the
+  spacing of the sync bytes; the 4 leading octets are skipped), the PAT and every PMT (sections checked by their
+  CRC_32), PES packets put back together per PID, the PCR and the PTS and DTS with their 33-bit wrap (a file whose
+  time stamps pass 2^33, 26.5 hours, plays and seeks across it). The first program plays; the others are listed in
+  the media info as tracks named "program N". Stream types: H.264 (0x1B), HEVC (0x24), AAC in ADTS (0x0F),
+  MPEG audio (0x03, 0x04), and AC-3, E-AC-3 and DTS as broadcasters and FFmpeg mark them (0x81, 0x87, 0x82, or
+  0x06 with a registration or AC-3/E-AC-3 descriptor); the codec is checked against the data when the file opens.
+- **Program streams** (.mpg, .mpeg, .vob): pack headers, the system header, the program stream map when there is
+  one, PES packets by stream_id, and private stream 1 sub-streams by their number: AC-3 (0x80 to 0x87), DTS
+  (0x88 to 0x8F) and DVD LPCM (0xA0 to 0xA7; 16 and 24 bits, up to 8 channels, 48 and 96 kHz).
+- **Video**: H.264 and HEVC Annex B streams, cut into access units by the standards' own rules and decoded on the
+  graphics card. Pictures whose PES packet carries no PTS are placed by their picture order, and an HEVC keyframe
+  without one after its leading pictures. **Seeking** has no index to use: it bisects the file on the time stamps
+  and lands on the last keyframe at or before the target (the video's own keyframe test: an IDR picture, an HEVC
+  IRAP picture). The duration is the program's last time stamp less its first, plus a picture.
+- **Refused with a message**: MPEG-2 video and MPEG-4 Part 2 (their decoders come with milestone M12), MPEG audio
+  layers I and II (MP2: reelport decodes layer III only), AAC in LATM (stream type 0x11: LATM is defined in
+  ISO/IEC 14496-3, which reelport is not written from), LPCM in a transport stream (its header is not in
+  H.222.0), 20-bit LPCM, and MPEG-1 system streams (H.222.0 names ISO/IEC 11172-1 but does not give its syntax).
+  The rest of the file still plays when one stream is refused.
+- **Damaged files**: junk before the first packet is skipped, a lost sync is found again, continuity counter gaps,
+  packets flagged with a transport error, PES packets cut short and a file that ends inside a packet are counted,
+  and `rp_media_json`'s `note` says what was found ("damage found: 38 continuity counter gaps (packets lost);
+  damaged pictures and sound frames are skipped (the video to the next keyframe)"). A damaged picture is never
+  handed to the decoder: the video waits for the next keyframe (and an HEVC CRA picture's RASL pictures are left
+  out). A program stream's packet followed by junk is taken as cut into.
+- **DVD LPCM** keeps 24 bits in units of four sample values (the high 16 bits of each, then the low 8). FFmpeg's
+  24-bit packets do not hold whole units (2010 octets each for stereo, 1998 for 5.1); after a seek or a loss the
+  unit boundary is found again from the samples (where the high words change least from one sample to the next),
+  and with the packet starting on a sample that also settles which channel comes first. Until that is clear
+  (silence) the samples are left out. FFmpeg's LPCM time stamps run off its samples (stereo 24 bits: a 336-sample
+  step for packets of 335 samples), so LPCM plays its samples one after another and only a seek or a loss is
+  placed by the time stamp, as FFmpeg does.
+- 20000 damaged copies of 15 test files went through the reader, the video access units and the sound decoders:
+  0 crashes, at most 6.9 MB held by any one (the cap is 256 MB a case).
+
+### Checked against FFmpeg
+
+On 55 files made with FFmpeg (TS, M2TS and VOB with H.264 and HEVC at 30 and 60 pictures a second and each
+sound codec, two programs, time stamps that wrap, and damaged copies):
+
+- Video: 12000 of 12000 access units of the 36 undamaged files are FFmpeg's, octet for octet after the same
+  Annex B to length conversion, with the same sizes, keyframe flags and times (within 0.001 ms); 13360 of 13360
+  pictures decoded from the start and from 3.4 and 6.6 s are bit-exact; 680 of 680 seeks land on FFmpeg's
+  keyframe at or before the target; every duration is within one picture of ffprobe's.
+- Sound: AAC, MP3, AC-3, E-AC-3 and DTS (27 streams): the elementary stream is FFmpeg's `-c copy` octet for
+  octet and reelport's decoding of the file is identical to its decoding of that copy. DVD LPCM (6 streams, 16
+  and 24 bits, stereo and 5.1): bit-exact, 9.6 million sample values. After 66 seeks into the sound (to 2.5
+  and 6.1 s) the second decoded is the same as that stretch of a decode from the start: exact for LPCM, AAC,
+  DTS and MP3, within 1e-5 for AC-3 and E-AC-3 (their dither). LPCM starts 16 to 484 samples before the
+  target (FFmpeg's time stamps run ahead of its LPCM samples) and MP3 528 before (as it does in a plain .mp3).
+- Damaged copies (18: cut short, packets removed, counters changed, transport errors, junk, octets taken out of a
+  program stream): every one of the 2641 access units and 8569 sound frames played is the undamaged file's own
+  (none of FFmpeg's damaged data reaches the decoder), the 3238 pictures decoded are bit-exact with FFmpeg's
+  decoding of the undamaged file, every seek lands on a keyframe, and the note says what was found.
+- FFmpeg gives a PES packet's PTS to the access unit whose start code it finishes even when that unit's first
+  octet (its zero_byte) is in the packet before; H.222.0 counts an access unit from its first octet, so reelport
+  gives it to the next unit, as the standard says (1 picture of 13360, which reelport shows on its own time).
+
 ## Matroska and WebM
 
 The Matroska reader is written from IETF RFC 9559. It reads the EBML header, the Segment with its SeekHead, Info
@@ -763,7 +826,7 @@ development: `pip install -e python` and `pytest` in `python\` (the tests play t
 
 Windows 10 or 11 with Direct3D 11. 8-bit 4:2:0 H.264, 8- and 10-bit 4:2:0 HEVC, AV1 Main or VP9, frame pictures (no
 interlaced video), in MP4 files that are not fragmented or in Matroska and WebM files; H.264 in AVI files
-(classic and OpenDML). For decoding on the
+(classic and OpenDML); H.264 and HEVC in MPEG transport streams and program streams. For decoding on the
 graphics card: H.264 and HEVC decoding through Direct3D 11 with the short slice format, AV1 profile 0 decoding,
 VP9 profile 0 and 10-bit profile 2 decoding (NVIDIA and Intel tested). The software decoder needs a 64-bit x86 processor for its vector code (it has scalar
 code for anything else). Without a sound device the clock falls back to the system timer. AAC and MP3 need
@@ -805,10 +868,14 @@ quality check for Opus decoders, written in Python (NumPy). `sound.exe opusbit I
 `tools\opus_vectors.py [VECTOR_DIR]` runs all 12 vectors with their controls (default directory
 `work\specs\opus-testvectors\unpacked\opus_newvectors`, results in `work\opusvec\`). Opus's tables are generated
 from RFC 6716 by `tools\opus_tables.py`. `SOUND_TRACK=N` picks the sound track `sound.exe` decodes by its number
-(MP4 track ID, Matroska TrackNumber, AVI stream number). `avi.exe probe|packets|seeks|fuzz FILE ...` shows how
+(MP4 track ID, Matroska TrackNumber, AVI stream number, MPEG transport stream PID, program stream stream_id, times
+256 plus the sub-stream number for private stream 1). `avi.exe probe|packets|seeks|fuzz FILE ...` shows how
 an AVI file is read (its streams, index and note), its video packets in the player's order, where seeks land,
 and runs the AVI fuzz (`fuzz FILE CASES [--seed X] [--cap-mb M] [--fault alloc]`, exit 4 when a case holds more
-memory than the cap). `dsp.exe --old-clock` and `--start-onset` are the stage 8b stretcher's clock accounting
+memory than the cap). `ts.exe probe|packets|frames|es|seeks|fuzz FILE ...` does the same for MPEG transport
+and program streams (`frames` and `es` give a sound track's frames, or its elementary stream as FFmpeg's `-c copy`
+writes it, LPCM as plain big-endian samples; `--track N` takes a number as `SOUND_TRACK` does, in decimal or
+0x hex). `dsp.exe --old-clock` and `--start-onset` are the stage 8b stretcher's clock accounting
 and start, the controls of the sync and dropped-picture checks. See
 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
 
