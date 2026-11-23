@@ -1,4 +1,4 @@
-//! Playback on the render thread: frames read by the MP4 or Matroska reader (demux) go through the codec's
+﻿//! Playback on the render thread: frames read by the MP4 or Matroska reader (demux) go through the codec's
 //! bookkeeping (h264, hevc, av1, vp9) to the graphics card's decoder (dxva); decoded pictures wait in display order in
 //! a short queue and are presented on the vertical blank once the clock (the sound device's) reaches them.
 //! Pictures never leave the graphics card. When the graphics card cannot decode an H.264 stream (or software
@@ -677,6 +677,10 @@ pub fn run(shared: &Shared) -> Result<(), String> {
     let dev = render::create_device(f, &|m| shared.mark(m));
     shared.update(|s| s.device_ready = true);
     let mut r = render::Renderer::new(dev?)?;
+    if f & flags::TEST_LEAK_TEXTURE != 0 {
+        // the memory check's control: a 1 MB texture nobody releases (it keeps the device alive too)
+        std::mem::forget(render::test_texture(&r.device().device)?);
+    }
     shared.mark("device ready");
     let (hwnd, src) = {
         let mut s = shared.wait_for(|s| s.window_done && s.source.is_some());

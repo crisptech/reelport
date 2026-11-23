@@ -264,6 +264,7 @@ pub fn wide(s: &str) -> Vec<u16> {
 pub struct GUID(pub u32, pub u16, pub u16, pub [u8; 8]);
 
 pub const IID_IDXGIDEVICE: GUID = GUID(0x54ec77fa, 0x1377, 0x44e6, [0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c]);
+pub const IID_IDXGIDEVICE3: GUID = GUID(0x6007896c, 0x3244, 0x4afd, [0xbf, 0x18, 0xa6, 0xd3, 0xbe, 0xda, 0x50, 0x23]);
 pub const IID_IDXGIDEVICE1: GUID = GUID(0x77db970f, 0x6276, 0x48ba, [0xba, 0x28, 0x07, 0x01, 0x43, 0xb4, 0x39, 0x2c]);
 pub const IID_ID3D11VIDEODEVICE: GUID = GUID(0x10ec4d5b, 0x975a, 0x4689, [0xb9, 0xe4, 0xd0, 0xaa, 0xc3, 0x0f, 0xe3, 0x33]);
 pub const IID_ID3D11VIDEOCONTEXT: GUID = GUID(0x61f21c45, 0x3c0e, 0x4a74, [0x9c, 0xea, 0x67, 0x10, 0x0d, 0x9a, 0xd5, 0xe4]);
@@ -596,6 +597,8 @@ pub mod slot {
     pub const DEV_CREATE_VERTEX_SHADER: usize = 12;
     pub const DEV_CREATE_PIXEL_SHADER: usize = 15;
     pub const DEV_CREATE_SAMPLER_STATE: usize = 23;
+    pub const DEV_GET_DEVICE_REMOVED_REASON: usize = 39;
+    pub const DXGIDEV3_TRIM: usize = 17;
     // ID3D11DeviceContext
     pub const CTX_PS_SET_SHADER_RESOURCES: usize = 8;
     pub const CTX_PS_SET_SHADER: usize = 9;

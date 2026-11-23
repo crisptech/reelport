@@ -18,6 +18,75 @@ pub struct Device {
     pub context: Com,
     /// The adapter's name, as the driver reports it.
     pub adapter: String,
+    /// Back to the pool when dropped (the creation flags that matter), or freed (None).
+    pool: Option<u32>,
+}
+
+/// Devices of closed sessions, kept for the next ones. Measured in stage 8b: the RTX 4060's driver (32.0.16.1714)
+/// leaves a mutex and a section handle and about 0.4 MB behind for every device that made a video decoder, so a
+/// player stepping through a playlist grew by 2 handles and 0.2 to 0.3 MB a file without end; a device kept and
+/// cleared between files grows by nothing (dxvaprobe2.py, 20 decoders: +0.0 MB, no handles). Each entry: the
+/// creation flags that matter, the device.
+static POOL: std::sync::Mutex<Vec<(u32, Device)>> = std::sync::Mutex::new(Vec::new());
+/// Idle devices kept at most (beyond it the oldest is freed).
+const POOL_MAX: usize = 2;
+const POOL_FLAGS: u32 = flags::WARP | flags::NO_VIDEO_SUPPORT | flags::DRIVER_THREADS | flags::LEVEL_11_0 | flags::EXPLICIT_ADAPTER | flags::INTEGRATED_GPU;
+
+/// Whether the device still works (not removed by a driver reset or update).
+unsafe fn alive(device: &Com) -> bool {
+    let reason: unsafe extern "system" fn(*mut c_void) -> i32 = device.method(slot::DEV_GET_DEVICE_REMOVED_REASON);
+    reason(device.0) == 0
+}
+
+/// A kept device made with the same flags, when one is there and still works.
+fn pooled(key: u32) -> Option<Device> {
+    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    while let Some(i) = pool.iter().position(|(k, _)| *k == key) {
+        let (_, mut d) = pool.remove(i);
+        // SAFETY: a device made by create_device, idle in the pool
+        if unsafe { alive(&d.device) } {
+            return Some(d);
+        }
+        d.pool = None;
+    }
+    None
+}
+
+impl Drop for Device {
+    fn drop(&mut self) {
+        let Some(key) = self.pool.take() else { return };
+        if self.device.0.is_null() || self.context.0.is_null() {
+            return;
+        }
+        // SAFETY: the immediate context of a device whose users have all gone (sessions drop their decoder,
+        // views, swap chain and shaders before the device): what they released is destroyed now
+        unsafe {
+            let clear: unsafe extern "system" fn(*mut c_void) = self.context.method(slot::CTX_CLEAR_STATE);
+            clear(self.context.0);
+            let flush: unsafe extern "system" fn(*mut c_void) = self.context.method(slot::CTX_FLUSH);
+            flush(self.context.0);
+            if !alive(&self.device) {
+                return;
+            }
+            // the driver's working memory for the device, given back while it waits (IDXGIDevice3::Trim)
+            if let Ok(d3) = self.device.query(&IID_IDXGIDEVICE3) {
+                let trim: unsafe extern "system" fn(*mut c_void) = d3.method(slot::DXGIDEV3_TRIM);
+                trim(d3.0);
+            }
+        }
+        let d = Device {
+            device: std::mem::replace(&mut self.device, Com::null()),
+            context: std::mem::replace(&mut self.context, Com::null()),
+            adapter: std::mem::take(&mut self.adapter),
+            pool: Some(key),
+        };
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        pool.push((key, d));
+        while pool.len() > POOL_MAX {
+            let (_, mut old) = pool.remove(0);
+            old.pool = None;
+        }
+    }
 }
 
 /// Picks the first adapter whose vendor is Intel (0x8086), for flags::INTEGRATED_GPU.
@@ -52,6 +121,13 @@ unsafe fn adapter_desc(adapter: &Com) -> Option<DXGI_ADAPTER_DESC1> {
 /// Loads d3d11.dll (here, on this thread, so the driver load runs beside the window's creation) and creates
 /// the device the flags ask for. `mark` adds moments to the trace.
 pub fn create_device(f: u32, mark: &dyn Fn(&str)) -> Result<Device, String> {
+    let key = f & POOL_FLAGS;
+    if f & flags::TEST_NO_DEVICE_POOL == 0 {
+        if let Some(d) = pooled(key) {
+            mark("device reused");
+            return Ok(d);
+        }
+    }
     // SAFETY: system DLLs loaded by name; the function pointers are the documented exports
     unsafe {
         let d3d11 = LoadLibraryW(wide("d3d11.dll").as_ptr());
@@ -121,8 +197,32 @@ pub fn create_device(f: u32, mark: &dyn Fn(&str)) -> Result<Device, String> {
                 }
             }
         }
-        Ok(Device { device, context, adapter: name })
+        Ok(Device { device, context, adapter: name, pool: (f & flags::TEST_NO_DEVICE_POOL == 0).then_some(key) })
     }
+}
+
+/// A 512 x 512 BGRA texture (the session memory check's planted leak).
+pub fn test_texture(device: &Com) -> Result<Com, String> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: 512,
+        Height: 512,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let mut texture = Com::null();
+    // SAFETY: CreateTexture2D on a live device with a valid description and no initial data
+    unsafe {
+        let make: unsafe extern "system" fn(*mut c_void, *const D3D11_TEXTURE2D_DESC, *const c_void, *mut *mut c_void) -> i32 =
+            device.method(slot::DEV_CREATE_TEXTURE2D);
+        check(make(device.0, &desc, null(), &mut texture.0), "CreateTexture2D (test)")?;
+    }
+    Ok(texture)
 }
 
 /// Colour conversion and where the picture sits in the texture, as the pixel shader's constant buffer.
@@ -181,7 +281,6 @@ pub fn colour_bits(matrix: u8, full_range: bool, visible: (u32, u32, u32, u32), 
 }
 
 pub struct Renderer {
-    pub dev: Device,
     vs: Com,
     ps: Com,
     sampler: Com,
@@ -192,6 +291,8 @@ pub struct Renderer {
     swap: Com,
     output: Com,
     size: (u32, u32),
+    /// Last, so it is dropped after everything made on it (it goes back to the pool).
+    pub dev: Device,
 }
 
 impl Renderer {

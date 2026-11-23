@@ -83,6 +83,12 @@ pub mod flags {
     pub const TEST_SPLIT_COMMANDS: u32 = 1 << 30;
     /// Test switch for the fuzz's control: the render thread panics (a release build ends the process).
     pub const TEST_PANIC: u32 = 1 << 29;
+    /// Test switch for the session memory check's control: each session leaves one texture (and so its device)
+    /// behind.
+    pub const TEST_LEAK_TEXTURE: u32 = 1 << 28;
+    /// Test switch for the session memory check: every session makes and frees its own graphics device (the
+    /// stage 8 way) instead of taking one kept from a closed session.
+    pub const TEST_NO_DEVICE_POOL: u32 = 1 << 27;
 }
 
 pub enum Command {
