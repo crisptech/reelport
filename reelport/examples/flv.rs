@@ -19,7 +19,7 @@
 //!
 //! Exit codes: 0 done; 1 an error (printed); 4 the fuzz's memory cap exceeded. A panic in a release build ends
 //! the process (exit code 0xc0000409): the fuzz runs in batches so each crash shows. Control: --fault alloc
-//! makes every case allocate 4 MB for each tag the scan read at the start, unchecked (up to 1 GB, never
+//! makes every case allocate 64 MB for each video time the scan read at the start, unchecked (up to 1 GB, never
 //! written): the cap must catch it.
 
 use reelport::{demux, flv, media, sound};
@@ -393,7 +393,7 @@ fn one_case(d: &[u8], fault: bool, said: &mut Vec<String>) -> (bool, bool, bool)
         if fault {
             // the control: an allocation sized by the file, unchecked (held to 1 GB and never written)
             let n = x.video.as_ref().map_or(0, |v| v.times.len()) + 1;
-            let v: Vec<u8> = Vec::with_capacity(n.saturating_mul(4 << 20).min(1 << 30));
+            let v: Vec<u8> = Vec::with_capacity(n.saturating_mul(64 << 20).min(1 << 30));
             std::hint::black_box(&v);
         }
     }
