@@ -26,8 +26,9 @@
 //! fail an accuracy comparison. AC-3, E-AC-3 and DTS: SOUND_DRC=S applies share S of the dynamic range control
 //! (default 1; 0 is off), SOUND_DIALNORM=0 leaves dialogue normalization out, SOUND_DEVICE=stereo|mono gives the
 //! standards' downmix for such a device; the line adds sync_frames and bad_frames (frames concealed).
-//! SOUND_TRACK=N picks the sound track by its number (MP4 track ID, Matroska TrackNumber, AVI stream number) for
-//! decode and seeks. Each prints one line of JSON. Samples before position 0 (Vorbis start trimming) are dropped, as are those
+//! SOUND_TRACK=N picks the sound track by its number (MP4 track ID, Matroska TrackNumber, AVI stream number, MPEG
+//! transport stream PID, program stream stream_id, or for private stream 1 its stream_id times 256 plus the
+//! sub-stream number) for decode and seeks. Each prints one line of JSON. Samples before position 0 (Vorbis start trimming) are dropped, as are those
 //! before S after a seek. Exit code 0: done; 1: an error (printed).
 
 use reelport::sound::{resample::Resampler, Out, Track};
