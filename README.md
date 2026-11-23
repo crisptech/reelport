@@ -2,7 +2,7 @@
 
 A media library for playing sound and video on Windows without FFmpeg, for Latheport 2.0.
 
-**Status: M6 stage 7, four video codecs in three containers, and nine sound codecs.** reelport plays **H.264, HEVC, AV1 and VP9 video
+**Status: M6 stage 8, four video codecs in three containers, nine sound codecs, speed with the pitch kept, an equalizer, a session interface for hosts and a Python package.** reelport plays **H.264, HEVC, AV1 and VP9 video
 in MP4, Matroska (.mkv) and WebM**: its own MP4 and Matroska readers, its own H.264, HEVC, AV1 and VP9 bookkeeping,
 and
 
@@ -281,6 +281,61 @@ decoders; reelport uses a third to a half of VLC's CPU on each, memory is within
 Matroska and DTS seeks are a tie (within 2 ms). The DTS file starts 40 to 45 ms later than the AC-3 files (not
 looked into yet).
 
+## Speed and equalizer
+
+- **Speed** from 0.25x to 4x in steps of 0.05 with the pitch kept, by reelport's own time stretch: WSOLA
+  (Verhelst and Roelands, ICASSP 1993) with 16 ms hops, a 10 ms search for the best join on a 4:1 decimated copy
+  refined at full rate, and an onset rule of its own: a frame that would cut through an onset is kept
+  contiguous, so each onset is laid down once at full strength instead of doubled or smeared. The speed can be
+  changed while playing without a gap or a click; at exactly 1x the sound is passed through untouched. The
+  picture follows the sound clock, which follows the stretched sound: at 4x a 30 fps film has frames dropped
+  (599 media frames in 5 s: 424 shown, 175 dropped, all counted in `rp_stats`), at 0.25x each frame stays on
+  screen for its time (37 of 37 shown). A picture the decoder could not deliver in time is counted as held.
+- **Equalizer**: 10 bands at VLC's centres (60, 170, 310, 600 Hz, 1, 3, 6, 12, 14, 16 kHz), a preamp and 14
+  named presets, from peaking filters after the RBJ Audio EQ Cookbook's equations, in 64-bit floats. The filter
+  gains are solved so that the whole cascade is on target at every band centre (the bands' overlap is taken
+  into account), between the centres it ripples (all bands +6 dB: 4.5 to 6.1 dB). Changes glide over 30 ms.
+  A limiter at -0.01 dBFS (instant attack, smooth release) keeps boosts and volumes above 1 from clipping.
+
+### Measured (M6 stage 8: against VLC 3.0.24)
+
+reelport's sound pipeline (the decoder, mixer, resampler, stretcher, equalizer and limiter code the sound thread
+runs, through `dsp.exe`) against VLC 3.0.24 through its command line (`--rate`, `--audio-filter=equalizer`)
+writing what it would play to a file, on test signals at 48 kHz stereo
+(`benchmarks/scorecard/m6dsp.py` in ConvertAll; marks set before measuring). Judged at 0.5x, 1.5x and 2x:
+
+| Speed | Pitch, 440 Hz / 1 kHz | Length error | Clicks (of 22) | Onset smear | Spectral distance |
+|---|---|---|---|---|---|
+| 0.25x (reported) | 0.00 / 0.00 cents (VLC 0.00 / 0.00) | +0.009 % (VLC +0.001) | 22 (VLC 22, all doubled) | 0.0 ms (VLC 0.13) | 2.60 dB (VLC 4.49) |
+| 0.5x | 0.00 / 0.00 cents (VLC 0.00 / 0.00) | +0.023 % (VLC -0.002) | 22 (VLC 22, all doubled) | 0.0 ms (VLC 0.13) | 2.35 dB (VLC 4.45) |
+| 1.5x | -0.13 / 0.00 cents (VLC -0.05 / 0.00) | -0.003 % (VLC -0.101) | 22 (VLC 21) | 0.0 ms (VLC 0.13) | 2.31 dB (VLC 4.20) |
+| 2x | 0.00 / 0.00 cents (VLC 0.00 / 0.00) | -0.028 % (VLC -0.370) | 22 (VLC 13) | 0.0 ms (VLC 0.13) | 2.83 dB (VLC 4.81) |
+| 4x (reported) | 0.00 / 0.00 cents (VLC 0.00 / 0.00) | -0.160 % (VLC -9.56) | 16 (VLC 4) | 0.0 ms (VLC 0.10) | 3.68 dB (VLC 4.83) |
+
+Pitch is within 1 cent and the length within 0.1 % at every judged speed, every click is found once, and the
+onset smear is 0 ms (each click is copied whole). The spectral distance (a 3-note chord against its ideal
+synthesis at the new length) misses its mark of 2.0 dB at 2.31 to 2.83 dB, about 2 dB better than VLC's. A speed
+change every 0.5 s (1, 1.5, 0.75, 2, 1x) leaves no gap and no click (energy above 3 kHz at -129.7 dB). Controls
+that must fail do: plain resampling moves the pitch by 1200 log2(speed) cents and scores 10.5 to 13.4 dB, the
+stretcher at 1.01 times the speed misses the length by 0.96 to 1.10 %, the onset rule off doubles 21 of 22 clicks
+at 0.5x, and a stretcher restarted at each speed change clicks (-2.6 dB).
+
+The equalizer, measured with stepped sines at the 10 centres for all 14 presets, each band alone at +12 and -12
+dB and alternating +-12 dB (35 cases): within 0.001 dB of the target everywhere (VLC, with the same gains: off
+by 0.04 to 20.9 dB, since its bands overlap and are not compensated). One band set 1 dB wrong is caught (1.0 dB).
+Pink noise and a full-scale sweep through the bass, rock and loudness presets: 0 samples above full scale (peak
+-0.01 dBFS), where the limiter turned off gives 89231 to 106217 and VLC 108616 to 143610 (peaks +7.4 to +9.2
+dBFS). Switching presets and turning the equalizer on and off while a tone plays: energy above 3 kHz at -72.3 dB
+below the tone (an instant switch with the filters reset: -13.3 dB). VLC's preamp has its unity at 12 dB (flat
+bands with preamp 0 come out 12.04 dB down), so reelport's preamp p was given to VLC as p + 12.
+
+CPU: offline, on one thread, the pipeline runs at 475 times real time stretching to 2x, 558 at 0.5x, 633 with the
+rock preset and 289 with both. Playing a FLAC file in real time (whole process, % of one core, 4 turns each,
+taking turns): 0.15 % at 1x (VLC 2.39), 0.39 % at 2x (VLC 3.69), 0.27 % with the rock preset (VLC 2.36) and
+0.51 % at 2x with it (VLC 3.70); a 1080p30 H.264 file at 2x: 3.3 % (VLC 9.1), 642 of 642 frames shown. VLC's
+figures include its Qt interface; reelport's are a Python process playing through the package, with no window
+for the sound file.
+
 ## Matroska and WebM
 
 The Matroska reader is written from IETF RFC 9559. It reads the EBML header, the Segment with its SeekHead, Info
@@ -298,6 +353,13 @@ damaged copies of the test files went through the readers and the HEVC bookkeepi
 0 hangs, 0 lost surfaces.
 
 MP4 files now give their HEVC (`hvc1`, `hev1`), VP9 (`vp09`) and AV1 (`av01`) tracks as well.
+
+Chapters, tags and track names: from Matroska, the default edition's Chapters (hidden and disabled chapters left
+out), the segment's Tags, Info's Title and each track's Name and language (LanguageBCP47, or Language); from MP4,
+the movie's duration, each track's `mdhd` language and `udta/name`, iTunes-style `ilst` tags, and chapters from a
+`tref/chap` text track or else a Nero `chpl` box; from FLAC, Vorbis and Opus, their comments. A damaged Chapters or
+Tags element is left out and the file still plays (4000 damaged copies aimed at these parts: 0 panics).
+`rp_media_json` gives all of it, with every track's codec, format and whether it plays (and why not).
 
 ## HEVC on the graphics card
 
@@ -522,34 +584,84 @@ UHD 770: first frame 460 ms, 2.7 % of a core, 0 dropped on 1080p30.
 
 ## Interface
 
-A plain C interface, usable from C, Rust and Python's ctypes:
+A plain C interface, usable from C, Rust and Python's ctypes. [reelport/reelport.h](reelport/reelport.h) is the
+contract: every function, code, flag, structure and thread rule is written there. In short:
 
-```c
-void*    rp_quickstart(const wchar_t* video, const wchar_t* reserved, uint32_t flags); // opens and plays; returns at once
-intptr_t rp_window(void* h);                       // the window (HWND)
-int      rp_is_open(void* h);                      // 1 until the window is closed
-int      rp_wait(void* h, uint32_t ms);            // 1 once the window is closed
-void     rp_play(void* h);
-void     rp_pause(void* h);
-int      rp_seek(void* h, double seconds);         // keyframe at or before at once, then the exact frame
-double   rp_position(void* h);                     // seconds, from the playback clock
-size_t   rp_stats(void* h, char* buf, size_t cap); // JSON: frames shown, late, dropped; decoder; clock; seek times
-void     rp_mark(void* h, const char* name);       // adds a moment to the start-up trace
-size_t   rp_trace(void* h, char* buf, size_t cap); // the trace as text (ms since process creation)
-void     rp_close(void* h);
-int      rp_decode_frames(const wchar_t* video, double start, uint32_t count, uint32_t flags,
-                          rp_frame_cb cb, void* ctx); // test aid: decoded frames copied back as NV12 or P010
-size_t   rp_last_error(char* buf, size_t cap);
+- **Sessions**: `rp_open(path, options)` makes a session (a window of its own, or a child of a host window,
+  playing a file or empty); `rp_load` plays another file in the same window; `rp_close` ends it;
+  `rp_handover(path)` passes a file to a running session that accepts handovers (a second launch of a player
+  hands its file to the first). `rp_quickstart` (open and play at once) is kept as it was.
+- **Playback**: `rp_play`, `rp_pause`, `rp_stop`, `rp_seek` (the exact frame), `rp_seek_fast` (the keyframe at
+  or before, for dragging a slider), `rp_frame_step` (one frame on or back, paused), `rp_state`,
+  `rp_get_times` (position and duration), `rp_position`, `rp_stats` (JSON).
+- **Sound**: `rp_set_volume` (0 to 2), `rp_set_mute`, `rp_set_speed` (0.25 to 4, pitch kept), the equalizer
+  (`rp_eq_set`, `rp_eq_get`, `rp_eq_bands`, `rp_eq_preset_count`, `rp_eq_preset`) and the sound outputs
+  (`rp_devices_json`, `rp_set_device`, `rp_device`), switched while playing.
+- **Tracks and media**: `rp_tracks_json`, `rp_select_track` (sound tracks change in place, a video track change
+  restarts at the same position), `rp_chapter_count`, `rp_chapter_get`, `rp_media_json` (container, duration,
+  title, tags, chapters and tracks with their languages and names).
+- **Pictures**: `rp_snapshot` copies the picture on screen to the caller's buffer (BGRA, 8 bits a channel).
+- **Events**: state changes, ticks (4 a second while playing), the end, errors, track, device and handover
+  events, either from a queue (`rp_next_event`, waiting up to a time given) or through a callback on the
+  session's own event thread (`rp_set_callback`). The callback is never called while reelport holds a lock and
+  may call anything, `rp_close` of its own session included.
+- **The window**: `rp_window` (the HWND), `rp_set_rect` (a child window's place in its parent),
+  `rp_set_fullscreen` (windows of their own; Esc leaves), `rp_set_overlay` (an owned, borderless window kept over
+  a region of the video, for a host's controls), `rp_is_open`, `rp_wait`.
+- **Errors**: functions return `RP_OK` (0) or a negative `RP_E_` code, and `rp_last_error` gives the reason as
+  text for the calling thread. A handle is a number from a registry, not a pointer: after `rp_close`, or for a
+  value that was never a handle, every call returns `RP_E_HANDLE` and does nothing.
+
+Every function may be called from any thread at any time. Calls that change playback queue the change and return
+at once; the header lists the few calls that wait and for how long at most. The window has its own thread and
+answers moves, resizes, Space (pause) and Esc (close) whatever the calling thread is doing. With
+`REELPORT_TRACE` set to a file path, the start-up trace is also written there.
+
+`rp_quickstart` takes the same `flags` as before: 0 for normal playback (the graphics card decodes; the software
+decoder takes over by itself when it cannot); 2048 decodes with the software decoder, 1024 decodes and draws on
+the Intel graphics adapter, 1 presents black frames (a control for measuring). `rp_open` and `rp_load` add
+4096 (a hidden window), 8192 (start paused), 16384 (start muted) and 32768 (accept handovers).
+`rp_decode_frames` (a test aid) gives decoded frames as NV12, or P010 for 10-bit video (two little-endian bytes a
+sample, the value in the top 10 bits).
+
+### Python
+
+[python/](python/) is the `reelport` package for Python 3.10 and later: a thin, typed ctypes wrapper. `Player`
+wraps a session; events are read by a Python thread of the player's own that waits in `rp_next_event` (with the
+GIL let go), so reelport never calls into Python and closing a player cannot deadlock on the GIL.
+`Player.on_event(fn)` runs `fn` on that thread. Players still open when the interpreter exits are closed.
+
+```python
+import reelport
+
+with reelport.Player("film.mkv") as p:
+    p.speed = 1.5
+    p.eq_preset("rock")
+    p.wait_state(reelport.State.ENDED, timeout=600)
 ```
 
-Pass null for `reserved`. `flags` is 0 for normal playback (the graphics card decodes; the software decoder takes
-over by itself when it cannot); 2048 decodes with the software decoder, 1024 decodes and draws on the Intel
-graphics adapter, 1 presents black frames (a control for measuring); the rest are start-up experiments (see
-`flags` in `reelport/src/lib.rs`). `rp_stats` names the decoder in use, the codec and how the file is seeked.
-`rp_decode_frames` gives 10-bit video as P010 (two little-endian bytes a sample, the value in the top 10 bits).
-The window answers moves, resizes, Space
-(pause) and Esc (close) whatever the calling thread is doing. With `REELPORT_TRACE` set to a file path, the trace
-is also written there.
+The DLL is found through `REELPORT_DLL`, next to the package, or in the repository's `target\release`. For
+development: `pip install -e python` and `pytest` in `python\` (the tests play the small files in
+`reelport\fixtures`, muted and in hidden windows).
+
+### Checked
+
+- **Calls from many threads**: `storm.exe` (examples) has 8 threads make 3000 random calls each against 3
+  sessions that are opened and closed under them, 5 rounds: no call stuck (a 20 s watchdog), no crash, every
+  command accounted for (0 lost) and no object left alive (sessions, playbacks, threads and windows all 0).
+  Its controls are caught: a build switch that splits the command queue's lock loses 1555 commands, and a
+  session kept alive on purpose is reported as a leak in every round. Not yet met: with video files the
+  process's private memory moves up and down between 140 and 253 MB from round to round (12 MB higher after the
+  last round than after the first, against a mark of 4 MB); with sound files only it stays between 4.5 and 5.5 MB.
+- **Damaged files with random calls**: `fuzz.exe` plays 600 damaged copies of 10 test files with 300 ms of random
+  calls each, then closes them: no crash, no call stuck, nothing left alive, the slowest close 53 ms (250 played,
+  350 ended in an error state). A panic put in on purpose ends the process with 0xc0000409 and a kept session
+  is reported.
+- **The Python package**: 25 tests on real playback, all passing (and all failing, as they must, against the
+  previous DLL).
+- **Start-up** is unchanged by the new interface: in host B, taking turns with the previous build 6 times each,
+  the first frame of a 1080p30 H.264 file came at 231.8 ms (before 231.2), its sound at 272.2 ms (270.3), and a
+  FLAC file's sound at 53.6 ms (54.7).
 
 ## Requirements
 
@@ -559,6 +671,7 @@ graphics card: H.264 and HEVC decoding through Direct3D 11 with the short slice 
 VP9 profile 0 and 10-bit profile 2 decoding (NVIDIA and Intel tested). The software decoder needs a 64-bit x86 processor for its vector code (it has scalar
 code for anything else). Without a sound device the clock falls back to the system timer. AAC and MP3 need
 Windows Media Foundation (part of Windows; the N editions need the Media Feature Pack); nothing else does.
+The Python package needs Python 3.10 or later (64-bit) and nothing else.
 
 ## Build
 
@@ -573,7 +686,11 @@ cargo test --release
 `spike\build.py` also builds the Python host with PyInstaller (`hostA.exe [--flags N] [--control PORT] VIDEO`;
 `--control` takes line commands for measuring: `seek S`, `pause`, `play`, `position`, `stats`, `quit`).
 
-`cargo build --release --examples` builds `h264soft.exe`, the software decoder on the command line:
+`cargo build --release --examples` also builds `storm.exe` (`storm [--threads N] [--calls N] [--sessions N]
+[--rounds N] [--seed X] [--fault split|leak] FILE...`, exit 2 for a stuck call, 3 for lost commands, 4 for
+leaks), `fuzz.exe` (`fuzz OUT_DIR CASES [--seed X] [--ms M] [--fault panic|leak] FILE...`) and `dsp.exe` (the
+sound thread's decoder, mixer, resampler, stretcher, equalizer and limiter run offline on a file, for measuring
+speed and the equalizer). It builds `h264soft.exe`, the software decoder on the command line:
 `h264soft decode|compare|bench INPUT [OUT.yuv|REF.yuv] [--frames N] [--threads N] [--scalar]`, where INPUT is an
 MP4 file or a raw H.264 byte stream. `tools\matrix.py` makes the libx264 feature streams and compares every frame
 with FFmpeg's (FFmpeg on PATH); `tools\conformance.py` runs the JVT conformance bitstreams when their zip files

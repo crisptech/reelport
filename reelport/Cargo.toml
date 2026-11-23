@@ -1,6 +1,6 @@
 [package]
 name = "reelport"
-description = "Plays sound and video without FFmpeg (H.264, HEVC, AV1 and VP9 on the graphics card; WAV, FLAC and Vorbis sound; MP4, Matroska, WebM and Ogg)"
+description = "Plays sound and video without FFmpeg (H.264, HEVC, AV1 and VP9 on the graphics card; nine sound codecs; MP4, Matroska, WebM and Ogg; speed with the pitch kept, an equalizer; C and Python interfaces)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

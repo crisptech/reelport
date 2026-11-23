@@ -40,6 +40,22 @@
 - AC-3 and E-AC-3 decode at about 330 times real time on one core, DTS at 223 (FFmpeg: 711 and 325).
 - Playing 5.1 AC-3 (raw and in Matroska), E-AC-3 in MP4 and DTS files in host A against VLC 3.0.24: sound starts in 150 to 196 ms (VLC 335 to 343), with 0.7 to 0.9 % of one core (VLC 1.4 to 2.3), the same memory (within 0.8 MB) and seeks heard in 18 to 28 ms (VLC 22 to 64).
 - DTS in MP4 written as `mp4a` with object type 0xA9 (as FFmpeg writes it) plays.
+- Playback speed from 0.25x to 4x in steps of 0.05 with the pitch kept (`rp_set_speed`), by reelport's own time stretch, changed while playing without a gap or a click. Against VLC 3.0.24 at 0.5x, 1.5x and 2x: pitch within 0.14 cents (VLC 0.05), length within 0.03 % (VLC 0.37 %), every click kept once with 0 ms of smear (VLC loses up to 9 of 22 at 2x and doubles every one at 0.5x), and a spectral distance of 2.31 to 2.83 dB (VLC 4.20 to 4.81; the mark of 2.0 dB is not met yet).
+- The picture follows the stretched sound: frames are dropped when the speed is too high for the screen and every one is counted (at 4x on a 30 fps film: 424 shown, 175 dropped of 599).
+- A 10-band equalizer at VLC's band centres with a preamp and 14 named presets (`rp_eq_set`, `rp_eq_preset`): within 0.001 dB of the target at every centre in all 35 cases measured (VLC: off by up to 20.9 dB), changes glide without a click, and a limiter keeps boosts from clipping (0 samples over full scale; VLC: up to 143610 in the same test).
+- Speed and the equalizer cost little: playing a FLAC file at 2x with the rock preset takes 0.51 % of one CPU core (VLC 3.0.24: 3.70 %); a 1080p30 H.264 film at 2x 3.3 % (VLC 9.1 %).
+- A new session interface, written down in `reelport.h`: `rp_open` (a window of its own or a child of a host window, playing a file or empty), `rp_load` (another file in the same window), `rp_close` and `rp_handover` (a second launch passes its file to the running player). `rp_quickstart` and the other earlier functions work as before.
+- Playback controls: `rp_stop`, `rp_seek_fast` (the keyframe only, for dragging a slider), `rp_frame_step` (one frame on or back), `rp_state` and `rp_get_times`.
+- Volume from 0 to 2 (a limiter keeps peaks under full scale above 1) and mute, changed without a click.
+- The sound outputs are listed (`rp_devices_json`) and playback moves to another one while playing (`rp_set_device`).
+- Tracks, chapters and media info: `rp_tracks_json`, `rp_select_track` (a sound track changes in place; a video track change restarts at the same position), `rp_chapter_count`, `rp_chapter_get` and `rp_media_json` (container, duration, title, tags, chapters, and every track with its codec, language, name and whether it plays).
+- Chapters, tags, titles, track names and languages are read from Matroska, WebM and MP4 (chapter tracks and Nero chapters), and FLAC, Vorbis and Opus comments become tags.
+- `rp_snapshot` copies the picture on screen to the caller's buffer as BGRA.
+- Events: state changes, ticks, the end, errors, track, device and handover changes, read from a queue (`rp_next_event`) or delivered to a callback on the session's own event thread (`rp_set_callback`), which may call anything, closing its own session included.
+- The window: `rp_set_rect` for a child window, `rp_set_fullscreen`, and `rp_set_overlay`, a borderless window kept over part of the video for a host's controls.
+- Every function may be called from any thread; failures return a code and `rp_last_error` says why; a closed or made-up handle is refused with `RP_E_HANDLE` instead of crashing.
+- New Python package `reelport` (in `python/`): a typed ctypes wrapper with a `Player` class; events are read on a Python thread of its own, so closing never deadlocks on the GIL.
+- Start-up is unchanged by all of this: the first picture 0.6 ms and the first sound 1.9 ms later than before (within the noise), a FLAC file's sound 1.1 ms earlier.
 - New library: reelport.dll with a plain C interface, usable from C, Rust and Python's ctypes.
 - Plays H.264 video in MP4: its own MP4 reader (sample tables, edit lists), H.264 parameter sets, slice headers, picture order count, reference marking and output order, and decoding on the graphics card through Direct3D 11 video.
 - Decoded pictures stay on the graphics card: the renderer samples the decoder's surfaces directly, with the colour matrix and range the stream asks for (BT.709 or BT.601 by picture size when it does not say).
