@@ -7,6 +7,7 @@
 //! device plays (for measuring when sound starts).
 
 use crate::sys::*;
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ptr::null_mut;
 use std::sync::{Mutex, MutexGuard};
@@ -85,6 +86,16 @@ pub struct Line {
     pub start_pending: bool,
     /// Frames written since the last reset.
     pub written: u64,
+    /// Where written frames stand on the media time line (frame since the reset, media seconds, speed), oldest
+    /// first: the writer's segments (a speed other than 1 plays media faster or slower than the device).
+    marks: VecDeque<Mark>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Mark {
+    frame: u64,
+    media: f64,
+    speed: f64,
 }
 
 /// A shared-mode output stream in the device's mix format.
@@ -186,17 +197,29 @@ impl Sound {
         }
     }
 
-    fn now_locked(&self, l: &Line) -> f64 {
+    fn now_locked(&self, l: &mut Line) -> f64 {
         if !l.running {
             return l.paused_at;
         }
-        l.base + self.position().unwrap_or(0.0)
+        let played = self.position().unwrap_or(0.0) * self.rate as f64;
+        Self::media_at(l, played, self.rate as f64)
+    }
+
+    /// Media time of device frame `played` (since the reset) by the writer's marks.
+    fn media_at(l: &mut Line, played: f64, rate: f64) -> f64 {
+        while l.marks.len() > 1 && l.marks[1].frame as f64 <= played {
+            l.marks.pop_front();
+        }
+        match l.marks.front() {
+            Some(m) => m.media + (played - m.frame as f64).max(0.0) / rate * m.speed,
+            None => l.base + played / rate,
+        }
     }
 
     /// Media time of the sample the device is playing now.
     pub fn now(&self) -> f64 {
-        let l = self.lock();
-        self.now_locked(&l)
+        let mut l = self.lock();
+        self.now_locked(&mut l)
     }
 
     pub fn running(&self) -> bool {
@@ -209,6 +232,7 @@ impl Sound {
         l.base = t;
         l.paused_at = t;
         l.written = 0;
+        l.marks.clear();
         l.epoch += 1;
         l.start_pending = l.running;
         self.wake.set();
@@ -235,7 +259,7 @@ impl Sound {
     pub fn pause(&self) {
         let mut l = self.lock();
         if l.running {
-            l.paused_at = self.now_locked(&l);
+            l.paused_at = self.now_locked(&mut l);
             l.running = false;
             l.start_pending = false;
             self.call(slot::AC_STOP);
@@ -266,13 +290,33 @@ impl Sound {
     /// the device's sample format; starts the stream when a play or seek waits for it. Returns the frames
     /// written (0 when the epoch moved on).
     pub fn write(&self, epoch: u64, data: &[f32]) -> u32 {
+        self.write_timed(epoch, data, &[])
+    }
+
+    /// As `write`, with the media time line of the frames (`segs`, in order; none: media time runs with the
+    /// device from the reset's time).
+    pub fn write_timed(&self, epoch: u64, data: &[f32], segs: &[crate::sound::Seg]) -> u32 {
         let mut l = self.lock();
         if l.epoch != epoch {
             return 0;
         }
-        let ch = self.format.channels as usize;
+        let ch = self.format.channels.max(1) as usize;
         let free = self.frames.saturating_sub(self.padding()) as usize;
         let n = (data.len() / ch).min(free);
+        let first = l.written;
+        let mut at = 0u64;
+        for s in segs {
+            if at >= n as u64 {
+                break;
+            }
+            let continues = l.marks.back().is_some_and(|m| {
+                m.speed == s.speed && (m.media + (first + at - m.frame) as f64 / self.rate as f64 * m.speed - s.media).abs() < 1e-7
+            });
+            if !continues {
+                l.marks.push_back(Mark { frame: first + at, media: s.media, speed: s.speed });
+            }
+            at += s.frames as u64;
+        }
         if n == 0 {
             return 0;
         }
@@ -338,6 +382,9 @@ pub struct Clock {
     base_media: f64,
     base_ref: f64,
     running: bool,
+    /// Media seconds per second (the performance counter's; the sound device's clock follows the writer's
+    /// segments instead).
+    speed: f64,
 }
 
 impl Default for Clock {
@@ -348,7 +395,20 @@ impl Default for Clock {
 
 impl Clock {
     pub fn new() -> Self {
-        Clock { sound: None, base_media: 0.0, base_ref: 0.0, running: false }
+        Clock { sound: None, base_media: 0.0, base_ref: 0.0, running: false, speed: 1.0 }
+    }
+
+    /// The speed of the performance counter's media time (no effect while the sound device is the clock: the
+    /// sound written at that speed carries it).
+    pub fn set_speed(&mut self, s: f64) {
+        if s == self.speed {
+            return;
+        }
+        if self.sound.is_none() && self.running {
+            self.base_media = self.now();
+            self.base_ref = qpc_seconds();
+        }
+        self.speed = s;
     }
 
     pub fn source(&self) -> &'static str {
@@ -377,7 +437,7 @@ impl Clock {
     pub fn now(&self) -> f64 {
         match &self.sound {
             Some(s) => s.now(),
-            None if self.running => self.base_media + (qpc_seconds() - self.base_ref).max(0.0),
+            None if self.running => self.base_media + (qpc_seconds() - self.base_ref).max(0.0) * self.speed,
             None => self.base_media,
         }
     }

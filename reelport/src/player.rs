@@ -1043,6 +1043,7 @@ pub fn sound_thread(shared: Arc<Shared>, path: std::path::PathBuf) {
     let wake = &snd.wake;
     let mut epoch = u64::MAX;
     let mut buf = Vec::new();
+    let mut segs = Vec::new();
     // the first sound: written, then played (the frame index of its first sample in its epoch)
     let mut first_sound: Option<(u64, u64)> = None;
     let mut heard = false;
@@ -1075,9 +1076,10 @@ pub fn sound_thread(shared: Arc<Shared>, path: std::path::PathBuf) {
         }
         if free > 0 {
             buf.clear();
-            pipe.take(free as usize, &mut buf);
+            segs.clear();
+            pipe.take_timed(free as usize, &mut buf, &mut segs);
             let written_before = snd.line().0;
-            let n = snd.write(e, &buf);
+            let n = snd.write_timed(e, &buf, &segs);
             if n > 0 && first_sound.is_none() && snd.running() {
                 if let Some(i) = buf.iter().position(|&v| v != 0.0) {
                     first_sound = Some((e, written_before + (i / f.channels as usize) as u64));

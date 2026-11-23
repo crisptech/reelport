@@ -17,6 +17,8 @@ pub mod ogg;
 pub mod opus;
 pub mod raw;
 pub mod resample;
+pub mod stretch;
+pub mod eq;
 pub mod vorbis;
 pub mod wav;
 
@@ -317,7 +319,13 @@ fn spdif_in_wav(file: &mut Box<dyn Source>, w: &wav::Wav) -> bool {
 impl Track {
     /// Opens the sound track of a file: WAV, FLAC, Ogg, or the first decodable sound track of an MP4 or
     /// Matroska/WebM file (chosen by the first octets).
-    pub fn open(mut file: Box<dyn Source>) -> Result<Track> {
+    pub fn open(file: Box<dyn Source>) -> Result<Track> {
+        Self::open_choice(file, None)
+    }
+
+    /// As open, with the sound track of an MP4 or Matroska file chosen by its track number (MP4 track ID,
+    /// Matroska TrackNumber; None: the first one reelport decodes).
+    pub fn open_choice(mut file: Box<dyn Source>, choice: Option<u64>) -> Result<Track> {
         let mut head = [0u8; 16];
         io(file.seek(SeekFrom::Start(0)))?;
         let n = io(file.read(&mut head))?;
@@ -340,8 +348,8 @@ impl Track {
             Some(b"RIFF") | Some(b"RF64") | Some(b"BW64") => Self::open_wav(file),
             Some(b"fLaC") => Self::open_flac(file, 4),
             Some(b"OggS") => Self::open_ogg(file),
-            Some(m) if u32::from_be_bytes(m.try_into().unwrap()) == mkv::id::EBML => Self::open_mkv(file),
-            _ if head.len() >= 8 && &head[4..8] == b"ftyp" => Self::open_mp4(file),
+            Some(m) if u32::from_be_bytes(m.try_into().unwrap()) == mkv::id::EBML => Self::open_mkv(file, choice),
+            _ if head.len() >= 8 && &head[4..8] == b"ftyp" => Self::open_mp4(file, choice),
             _ if raw::Raw::sniff(head).is_some() => Self::open_raw(file, raw::Raw::sniff(head).unwrap()),
             _ => match mpa::Frames::sniff(head) {
                 Some(kind) => Self::open_frames(file, kind),
@@ -359,7 +367,7 @@ impl Track {
                     match as_mp4 {
                         Err(e) if mpa::Frames::open(&mut file, mpa::Kind::Mp3).is_err() => Err(e),
                         Err(_) => Self::open_frames(file, mpa::Kind::Mp3),
-                        Ok(_) => Self::open_mp4(file),
+                        Ok(_) => Self::open_mp4(file, choice),
                     }
                 }
             },
@@ -605,10 +613,10 @@ impl Track {
         g.map_or(0.0, |g| (g - self.granule_offset).max(0) as f64 / self.info.rate.max(1) as f64)
     }
 
-    fn open_mkv(mut file: Box<dyn Source>) -> Result<Track> {
+    fn open_mkv(mut file: Box<dyn Source>, choice: Option<u64>) -> Result<Track> {
         let m = mkv::read(&mut file)?;
         let mut names = Vec::new();
-        for t in m.sound_tracks() {
+        for t in m.sound_tracks().filter(|t| choice.is_none_or(|c| c == t.number)) {
             if t.encoded {
                 names.push(format!("{} (compressed inside the file)", t.codec_id));
                 continue;
@@ -706,9 +714,13 @@ impl Track {
         Err(if names.is_empty() { "no sound track".into() } else { format!("no sound track in a codec reelport decodes ({} found)", names.join(", ")) })
     }
 
-    fn open_mp4(mut file: Box<dyn Source>) -> Result<Track> {
+    fn open_mp4(mut file: Box<dyn Source>, choice: Option<u64>) -> Result<Track> {
         let movie = mp4::read(&mut file)?;
-        let Some(t) = movie.sound_track().cloned() else {
+        let pick = match choice {
+            Some(c) => movie.tracks.iter().find(|t| &t.handler == b"soun" && t.config.is_some() && !t.samples.is_empty() && t.id as u64 == c),
+            None => movie.sound_track(),
+        };
+        let Some(t) = pick.cloned() else {
             let what: Vec<String> = movie.tracks.iter().filter(|t| &t.handler == b"soun").map(|t| t.codec.iter().map(|&c| if c.is_ascii_graphic() { c as char } else { '?' }).collect()).collect();
             return Err(if what.is_empty() { "no sound track".into() } else { format!("no sound track in a codec reelport decodes ({} found)", what.join(", ")) });
         };
@@ -1306,15 +1318,44 @@ fn flac_bisect(file: &mut Box<dyn Source>, first: u64, len: u64, target: u64, in
     Ok(lo)
 }
 
+/// A stretch of the output queue: its frames, the input position (device-rate frames from the seek) its first
+/// frame stands for, and the speed over it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Seg {
+    pub frames: usize,
+    pub media: f64,
+    pub speed: f64,
+}
+
+/// What the player asks of the sound: speed, equalizer, volume, mute.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Controls {
+    pub speed: f64,
+    pub eq: eq::Settings,
+    pub volume: f64,
+    pub mute: bool,
+}
+
+impl Default for Controls {
+    fn default() -> Self {
+        Controls { speed: 1.0, eq: eq::Settings::default(), volume: 1.0, mute: false }
+    }
+}
+
 /// From a track to the sound device: decoded blocks placed by their sample numbers (gaps filled with silence,
-/// samples before a seek's time dropped), mixed to the device's channels and resampled to its rate. Silence
-/// when there is no track, after its end, or after a decoding error.
+/// samples before a seek's time dropped), mixed to the device's channels and resampled to its rate, then
+/// time-stretched when the speed is not 1 (stretch.rs), equalized (eq.rs), turned up or down and kept within
+/// full scale. Silence when there is no track, after its end, or after a decoding error. Every frame handed out
+/// comes with the media time it stands for (`take`'s segments), which the sound clock follows.
 pub struct Pipeline {
     pub track: Option<Track>,
     mix: mix::Mix,
     rs: resample::Resampler,
     out_channels: usize,
+    rate: u32,
     queue: VecDeque<f32>,
+    /// The queue's frames as segments of the time line.
+    segs: VecDeque<Seg>,
     /// The next source sample number wanted (the seek target, then the end of the last block taken).
     next: i64,
     ended: bool,
@@ -1324,6 +1365,20 @@ pub struct Pipeline {
     f32s: Vec<f32>,
     mixed: Vec<f32>,
     resampled: Vec<f32>,
+    hopped: Vec<f32>,
+    /// Media time of input frame 0 (the last seek's target) and the device-rate input frames copied straight
+    /// to the queue so far (while the stretcher is out).
+    t0: f64,
+    in_pos: i64,
+    /// Past the end: the input position the silence stands for.
+    silent_at: Option<f64>,
+    pub stretch: stretch::Stretch,
+    stretching: bool,
+    controls: Controls,
+    pub eq: eq::Eq,
+    pub gain: eq::Gain,
+    /// Test switch (a control): a speed change restarts the stretcher instead of carrying on.
+    pub restart_on_change: bool,
 }
 
 /// Silence inserted for a gap is capped (a damaged time stamp must not stall the sound).
@@ -1340,7 +1395,9 @@ impl Pipeline {
             mix: mix::Mix::new(src_mask, src_ch as usize, mask, channels as usize),
             rs: resample::Resampler::new(src_rate, rate, channels as usize),
             out_channels: channels as usize,
+            rate,
             queue: VecDeque::new(),
+            segs: VecDeque::new(),
             next: 0,
             ended: false,
             flushed: false,
@@ -1349,20 +1406,50 @@ impl Pipeline {
             f32s: Vec::new(),
             mixed: Vec::new(),
             resampled: Vec::new(),
+            hopped: Vec::new(),
+            t0: 0.0,
+            in_pos: 0,
+            silent_at: None,
+            stretch: stretch::Stretch::new(rate, channels as usize),
+            stretching: false,
+            controls: Controls::default(),
+            eq: eq::Eq::new(rate, channels as usize),
+            gain: eq::Gain::new(rate, channels as usize),
+            restart_on_change: false,
         }
+    }
+
+    /// New speed, equalizer, volume or mute: the speed from the next hop on, the rest from the next frame
+    /// taken (gliding).
+    pub fn set_controls(&mut self, c: Controls) {
+        self.controls = c;
+        self.eq.set(c.eq);
+        self.gain.set(if c.mute { 0.0 } else { c.volume });
+    }
+
+    pub fn controls(&self) -> Controls {
+        self.controls
     }
 
     /// Whether the track has been decoded to its end (or there is none) and everything queued was taken.
     pub fn done(&self) -> bool {
-        (self.track.is_none() || self.ended) && self.queue.is_empty()
+        self.queue.is_empty() && (self.silent_at.is_some() || ((self.track.is_none() || self.ended) && !self.stretching))
     }
 
     /// Starts again at media time `t` (seconds).
     pub fn seek(&mut self, t: f64) {
         self.queue.clear();
+        self.segs.clear();
         self.rs.reset();
         self.ended = false;
         self.flushed = false;
+        self.t0 = t.max(0.0);
+        self.in_pos = 0;
+        self.silent_at = None;
+        self.stretching = self.controls.speed != 1.0;
+        if self.stretching {
+            self.stretch.start(0, self.controls.speed);
+        }
         if let Some(tr) = self.track.as_mut() {
             self.next = (t.max(0.0) * tr.info.rate as f64).round() as i64;
             if let Err(e) = tr.seek(t) {
@@ -1372,7 +1459,32 @@ impl Pipeline {
         }
     }
 
-    /// Decodes one block onto the queue; false at the end.
+    /// Device-rate input on its way out: into the stretcher, or straight onto the queue.
+    fn route(&mut self) {
+        if self.stretching {
+            self.stretch.push(&self.resampled);
+        } else {
+            let frames = self.resampled.len() / self.out_channels;
+            self.queue.extend(self.resampled.iter());
+            self.push_seg(Seg { frames, media: self.in_pos as f64, speed: 1.0 });
+            self.in_pos += frames as i64;
+        }
+    }
+
+    fn push_seg(&mut self, s: Seg) {
+        if s.frames == 0 {
+            return;
+        }
+        if let Some(last) = self.segs.back_mut() {
+            if last.speed == s.speed && (last.media + last.frames as f64 * last.speed - s.media).abs() < 1e-6 {
+                last.frames += s.frames;
+                return;
+            }
+        }
+        self.segs.push_back(s);
+    }
+
+    /// Decodes one block onto its way out; false at the end.
     fn pump(&mut self) -> bool {
         let Some(tr) = self.track.as_mut() else { return false };
         if self.ended {
@@ -1380,7 +1492,7 @@ impl Pipeline {
                 self.flushed = true;
                 self.resampled.clear();
                 self.rs.flush(&mut self.resampled);
-                self.queue.extend(self.resampled.iter());
+                self.route();
                 return true;
             }
             return false;
@@ -1421,17 +1533,109 @@ impl Pipeline {
         self.mix.run(&self.f32s, &mut self.mixed);
         self.resampled.clear();
         self.rs.run(&self.mixed, &mut self.resampled);
-        self.queue.extend(self.resampled.iter());
+        self.route();
         true
+    }
+
+    /// Fills the queue to `want` samples; false when nothing more will come (the end, or no track).
+    fn fill(&mut self, want: usize) -> bool {
+        let ch = self.out_channels;
+        while self.queue.len() < want {
+            let speed = self.controls.speed;
+            if self.restart_on_change && self.stretching && speed != self.stretch.speed() {
+                // the control: a speed change that starts the stretcher afresh (what was buffered is lost)
+                let at = self.stretch.fed();
+                self.stretch.start(at, speed);
+            }
+            if !self.stretching && speed != 1.0 {
+                // the stretcher takes over where the copied input ends
+                self.stretch.start(self.in_pos, speed);
+                self.stretching = true;
+            }
+            if !self.stretching {
+                if !self.pump() {
+                    return false;
+                }
+                continue;
+            }
+            self.stretch.set_speed(speed);
+            if speed == 1.0 && self.stretch.in_step() {
+                // back at 1x: the input from here on is copied again
+                self.hopped.clear();
+                let at = self.stretch.hand_back(&mut self.hopped);
+                self.stretching = false;
+                let frames = self.hopped.len() / ch;
+                self.queue.extend(self.hopped.iter());
+                self.push_seg(Seg { frames, media: at as f64, speed: 1.0 });
+                self.in_pos = at + frames as i64;
+                continue;
+            }
+            if self.stretch.wanted() > 0 && !self.stretch.ended() && !self.pump() {
+                self.stretch.finish();
+            }
+            if self.stretch.wanted() > 0 {
+                continue;
+            }
+            if self.stretch.ended() && self.stretch.reached() >= self.stretch.fed() as f64 {
+                return false;
+            }
+            self.hopped.clear();
+            if let Some(h) = self.stretch.hop(&mut self.hopped) {
+                self.queue.extend(self.hopped.iter());
+                self.push_seg(Seg { frames: h.frames, media: h.at, speed: h.speed });
+            }
+        }
+        true
+    }
+
+    /// Appends `frames` frames for the device to `out` (decoding as needed; silence past the end), and the
+    /// segments of the time line they stand for (media time in seconds) to `segs`.
+    pub fn take_timed(&mut self, frames: usize, out: &mut Vec<f32>, segs: &mut Vec<Seg>) {
+        let ch = self.out_channels;
+        let want = frames * ch;
+        if self.silent_at.is_none() && !self.fill(want) && self.queue.len() < want {
+            // nothing more will come: what is queued, then silence from where the input ended
+            let end = if self.stretching { self.stretch.reached() } else { self.in_pos as f64 };
+            let last = self.segs.back().map(|s| s.media + s.frames as f64 * s.speed);
+            self.silent_at = Some(last.unwrap_or(end).max(0.0));
+            self.stretching = false;
+        }
+        let n = want.min(self.queue.len());
+        let start = out.len();
+        out.extend(self.queue.drain(..n));
+        // the time line of what was taken
+        let mut left = n / ch;
+        let rate = self.rate as f64;
+        while left > 0 {
+            let Some(s) = self.segs.front_mut() else { break };
+            let k = s.frames.min(left);
+            segs.push(Seg { frames: k, media: self.t0 + s.media / rate, speed: s.speed });
+            s.media += k as f64 * s.speed;
+            s.frames -= k;
+            left -= k;
+            if s.frames == 0 {
+                self.segs.pop_front();
+            }
+        }
+        // silence past the end goes on at the speed
+        let pad = want - n;
+        if pad > 0 {
+            // silence past the end goes on at the speed
+            let speed = self.controls.speed;
+            let at = *self.silent_at.get_or_insert(self.in_pos as f64);
+            segs.push(Seg { frames: pad / ch, media: self.t0 + at / rate, speed });
+            self.silent_at = Some(at + (pad / ch) as f64 * speed);
+            out.resize(out.len() + pad, 0.0);
+        }
+        let boosting = self.eq.boosts();
+        self.eq.run(&mut out[start..]);
+        self.gain.run(&mut out[start..], boosting);
     }
 
     /// Appends `frames` frames for the device to `out` (decoding as needed; silence past the end).
     pub fn take(&mut self, frames: usize, out: &mut Vec<f32>) {
-        let want = frames * self.out_channels;
-        while self.queue.len() < want && self.pump() {}
-        let n = want.min(self.queue.len());
-        out.extend(self.queue.drain(..n));
-        out.resize(out.len() + (want - n), 0.0);
+        let mut segs = Vec::new();
+        self.take_timed(frames, out, &mut segs);
     }
 }
 
