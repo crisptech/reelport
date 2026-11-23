@@ -149,6 +149,8 @@ pub struct Marks {
     pub insert_at: Vec<usize>,
     /// The end of the last block's data.
     pub end: usize,
+    /// (position, length) of the fields only an independent substream has (strmtyp 0).
+    pub only_independent: Vec<(usize, usize)>,
     pub nfchans: usize,
 }
 
@@ -280,7 +282,7 @@ impl Sub {
             self.spxinu = false;
             self.ecplinu = false;
         }
-        let ch_out = self.channels();
+        let ch_out = self.channels().min(pcm.len());
         for p in pcm.iter_mut().take(ch_out) {
             p.clear();
         }
@@ -321,7 +323,7 @@ impl Sub {
     /// Fills a frame that could not be decoded: the last good block's coefficients again, halved each block
     /// (E.2.2: repeat the last known-good block before the overlap-add), so a run of losses fades out.
     pub fn conceal(&mut self, pcm: &mut [Vec<f32>]) {
-        let ch_out = self.channels();
+        let ch_out = self.channels().min(pcm.len());
         for blk in 0..self.blocks {
             self.conceal += 1;
             let g = 0.5f32.powi(self.conceal.min(40) as i32);
@@ -480,6 +482,7 @@ impl Sub {
                 bsi.lfemixlevcod = Some(b.u(5) as u8);
             }
             if strmtyp == 0 {
+                let from = b.pos();
                 if b.bit() {
                     b.u(6);
                 }
@@ -527,6 +530,9 @@ impl Sub {
                         }
                     }
                 }
+                if let Some(m) = self.marks.as_mut() {
+                    m.only_independent.push((from, b.pos() - from));
+                }
             }
         }
         if b.bit() {
@@ -549,6 +555,9 @@ impl Sub {
             }
         }
         if strmtyp == 0 && numblkscod != 3 {
+            if let Some(m) = self.marks.as_mut() {
+                m.only_independent.push((b.pos(), 1));
+            }
             b.u(1);
         }
         if strmtyp == 2 {
@@ -630,11 +639,15 @@ impl Sub {
             }
         }
         if self.strmtyp == 0 {
+            let from = b.pos();
             let convexpstre = if nb != 6 { b.bit() } else { true };
             if convexpstre {
                 for _ in 0..nf {
                     b.u(5);
                 }
+            }
+            if let Some(m) = self.marks.as_mut() {
+                m.only_independent.push((from, b.pos() - from));
             }
         }
         self.ahtinu = [false; 7];
@@ -1164,8 +1177,14 @@ impl Sub {
             if before != self.fgaincod {
                 realloc = [true; 7];
             }
-            if self.strmtyp == 0 && b.bit() {
-                b.u(10);
+            if self.strmtyp == 0 {
+                let from = b.pos();
+                if b.bit() {
+                    b.u(10);
+                }
+                if let Some(m) = self.marks.as_mut() {
+                    m.only_independent.push((from, b.pos() - from));
+                }
             }
         }
         if self.cplinu {

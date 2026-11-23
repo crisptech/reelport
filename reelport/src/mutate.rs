@@ -843,7 +843,7 @@ fn vp9_mutation_loop_never_panics() {
 const WHOLE_VP9: [usize; 4] = [30 + 18, 20 + 10, 24 + 12, 30 + 30];
 
 // ---- sound -----------------------------------------------------------------------------------------------------
-pub(crate) const S64: [&[u8]; 21] = [
+pub(crate) const S64: [&[u8]; 29] = [
     include_bytes!("../fixtures/s64.wav"),
     include_bytes!("../fixtures/s64.flac"),
     include_bytes!("../fixtures/s64-6ch.flac"),
@@ -865,14 +865,25 @@ pub(crate) const S64: [&[u8]; 21] = [
     include_bytes!("../fixtures/s64-8k.mp3"),
     include_bytes!("../fixtures/s64-mp3.mp4"),
     include_bytes!("../fixtures/s64-mp3.mka"),
+    include_bytes!("../fixtures/s64.ac3"),
+    include_bytes!("../fixtures/s64-ac3.mka"),
+    include_bytes!("../fixtures/s64.eac3"),
+    include_bytes!("../fixtures/s64-eac3.mp4"),
+    include_bytes!("../fixtures/s64-dep.eac3"),
+    include_bytes!("../fixtures/s64.dts"),
+    include_bytes!("../fixtures/s64-14le.dts"),
+    include_bytes!("../fixtures/s64-dts.mka"),
 ];
 
 /// Samples decoded from each whole sound fixture (frames per channel) and an FNV-1a hash of them. Checked against
 /// FFmpeg's decoding (bit-exact for WAV and FLAC, within 1.8e-7 for Vorbis; Ogg and WebM decode alike; Opus
 /// against FFmpeg's libopus decoder: opus_compare 99.8 or better, SNR 108 dB or better, SILK bit-exact; Opus in
 /// Ogg, WebM and MP4 decode alike; AAC and MP3 through Media Foundation against FFmpeg's decoders: the same
-/// lengths and alignment, AAC SNR 136 dB or better, MP3 88 dB or better).
-const S64_WHOLE: [(u64, u64); 21] = [
+/// lengths and alignment, AAC SNR 136 dB or better, MP3 88 dB or better; AC-3 and E-AC-3, undithered, against
+/// FFmpeg's ac3/eac3 decoders: the same lengths, SNR 103.07 dB or better; the E-AC-3 7.1 programme (a dependent
+/// substream) channel by channel against the substreams decoded alone; DTS against FFmpeg's dca decoder: SNR
+/// 114.43 dB or better, the 14-bit little-endian copy alike).
+const S64_WHOLE: [(u64, u64); 29] = [
     (2000, 0x182d_05cd_a0ea_6ba5),
     (2000, 0x34e6_af56_8bdf_00a5),
     (2756, 0xe71b_5453_38dc_e105),
@@ -894,6 +905,14 @@ const S64_WHOLE: [(u64, u64); 21] = [
     (2000, 0x9d85_34c7_ac89_ab5c),
     (12000, 0x5e20_8828_91e2_e321),
     (12000, 0x5e20_8828_91e2_e321),
+    (12288, 0x5b62_2fd7_9276_d679),
+    (12288, 0xc253_fb39_be49_0ec6),
+    (12288, 0x148a_06b7_df2d_30b1),
+    (12288, 0x148a_06b7_df2d_30b1),
+    (12288, 0xa85b_055e_bef5_1ff6),
+    (12288, 0xabd9_b26f_40b8_74fe),
+    (12288, 0xabd9_b26f_40b8_74fe),
+    (12288, 0xe7d2_23c2_bf07_229c),
 ];
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1026,6 +1045,29 @@ fn media_foundation_decoders_release_what_they_take() {
     println!("media foundation: private memory +{normal:.1} MB over 150 decodes, +{control:.1} MB with the lost-release control");
     assert!(normal < 8.0, "{normal:.1} MB");
     assert!(control > 20.0, "the control must leak ({control:.1} MB)");
+}
+
+/// Replays one case of the sound mutation loop with its panic message shown: SOUND_CASE=N cargo test --release
+/// sound_mutation_case -- --ignored --nocapture
+#[test]
+#[ignore]
+fn sound_mutation_case() {
+    let want: usize = std::env::var("SOUND_CASE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let mut rng = Rng(0x5050_0000_0000_0001);
+    for case in 0..=want {
+        let src = S64[case % S64.len()];
+        let f = if case % 2 == 0 {
+            mutate(src, &mut rng)
+        } else {
+            let keep = src.len() / 3;
+            let mut f = src[..keep].to_vec();
+            f.extend(mutate(&src[keep..], &mut rng));
+            f
+        };
+        if case == want {
+            println!("case {case}: fixture {}, {:?}", case % S64.len(), run_sound(&f, false).map(|r| r.frames));
+        }
+    }
 }
 
 #[test]

@@ -753,6 +753,14 @@ impl Track {
                     mf = Some((spf, MP3_BACK));
                     (mp3_dec(&b)?, mf_info("MP3"))
                 }
+                // DTS by the MP4 registration authority's object types (0xA9 core, 0xAA to 0xAC DTS-HD): samples
+                // are DTS frames, their core decoded
+                0xA9..=0xAC => {
+                    let s = *t.samples.first().ok_or("no sound samples")?;
+                    let mut b = Vec::new();
+                    mp4::read_sample(&mut file, &s, &mut b)?;
+                    dts_dec(&b)?
+                }
                 o => return Err(format!("no sound track in a codec reelport decodes (MPEG-4 object type 0x{o:02x} found)")),
             }
         } else {
@@ -1456,6 +1464,109 @@ mod tests {
             out.clear();
         }
         (t, all, first.unwrap_or(0))
+    }
+
+    #[test]
+    fn ac3_eac3_and_dts_files_and_containers() {
+        use crate::mutate::S64;
+        // raw AC-3: 8 syncframes of 1536 samples, duration from the index at open
+        let (t, ac3, first) = decode_all(S64[21]);
+        assert_eq!((t.info.codec, t.info.container, t.info.rate, t.info.channels, t.info.mask, first), ("AC-3", "AC-3", 48000, 2, 3, 0));
+        assert_eq!(ac3.len() / 2, 12288);
+        assert!((t.info.duration - 0.256).abs() < 1e-9, "{}", t.info.duration);
+        // E-AC-3 raw and in MP4 (dec3) decode alike; 5.1 in WAVE order
+        let (t, eac3, _) = decode_all(S64[23]);
+        assert_eq!((t.info.codec, t.info.channels, t.info.mask), ("E-AC-3", 6, 0x60F));
+        let (t, mp4, _) = decode_all(S64[24]);
+        assert_eq!((t.info.container, mp4.len()), ("MP4", eac3.len()));
+        assert_eq!(mp4, eac3);
+        // a dependent substream adds Lrs/Rrs (back left and right) to the 5.1: 7.1
+        let (t, dep, _) = decode_all(S64[25]);
+        assert_eq!((t.info.channels, t.info.mask), (8, 0x63F));
+        // the independent substream's channels are those of the 5.1 alone (the same coded data)
+        for (i, j) in [(0, 0), (1, 1), (2, 2), (3, 3), (6, 4), (7, 5)] {
+            assert!((0..12288).all(|k| dep[k * 8 + i] == eac3[k * 6 + j]), "channel {i}");
+        }
+        // DTS: the 16-bit big-endian and 14-bit little-endian forms decode alike
+        let (t, dts, _) = decode_all(S64[26]);
+        assert_eq!((t.info.codec, t.info.container, t.info.channels), ("DTS", "DTS", 2));
+        let (_, dts14, _) = decode_all(S64[27]);
+        assert_eq!(dts14, dts);
+        // seeking in a raw file lands on a unit boundary at or before the target
+        for f in [S64[21], S64[23], S64[26]] {
+            let mut t = Track::open(Box::new(Cursor::new(f.to_vec()))).unwrap();
+            t.seek(0.15).unwrap();
+            let mut out = Out::default();
+            let b = t.next(&mut out).unwrap().unwrap();
+            assert!(b.pos <= 7200 && b.pos >= 7200 - 2 * 1536, "{} starts at {}", t.info.codec, b.pos);
+        }
+    }
+
+    #[test]
+    fn ac3_crc_finds_a_flipped_bit() {
+        use crate::mutate::S64;
+        let f = S64[21];
+        let s = ac3::sync(f).unwrap();
+        assert!(ac3::crc_ok(&f[..s.size], &s));
+        // every bit of the first frame flipped in turn: crc1 or crc2 catches each one past the sync word
+        let mut caught = 0;
+        for bit in 16..s.size * 8 {
+            let mut g = f[..s.size].to_vec();
+            g[bit / 8] ^= 0x80 >> (bit % 8);
+            caught += (!ac3::sync(&g).is_some_and(|t| t.size == s.size && ac3::crc_ok(&g, &t))) as usize;
+        }
+        assert_eq!(caught, s.size * 8 - 16);
+        // and the decoder conceals such a frame, counting it
+        let mut d = f.to_vec();
+        d[s.size + s.size / 2] ^= 0x10;
+        let mut t = Track::open(Box::new(Cursor::new(d))).unwrap();
+        let mut out = Out::default();
+        while t.next(&mut out).unwrap().is_some() {
+            out.clear();
+        }
+        assert_eq!(t.frame_counts(), Some((8, 1)));
+    }
+
+    #[test]
+    fn dts_extension_substreams_are_skipped() {
+        use crate::mutate::S64;
+        let core = S64[26];
+        let (_, plain, _) = decode_all(core);
+        // a DTS-HD extension substream (clause 7.5.2 header, 64 octets of pattern) after every core frame
+        let mut ext = vec![0x64, 0x58, 0x20, 0x25, 0x00, 0x01, 0xE0, 0x07, 0xE0];
+        ext.extend((ext.len()..64).map(|i| (i * 29 + 7) as u8));
+        assert_eq!(dts::ext_len(&ext), Some(64));
+        let mut d = Vec::new();
+        let mut at = 0;
+        while let Some(s) = dts::sync(&core[at..]) {
+            d.extend_from_slice(&core[at..at + s.file_len]);
+            d.extend_from_slice(&ext);
+            at += s.file_len;
+        }
+        assert_eq!(at, core.len());
+        let (t, with_ext, _) = decode_all(&d);
+        assert_eq!(t.frame_counts().map(|c| c.1), Some(0));
+        assert_eq!(with_ext, plain);
+    }
+
+    #[test]
+    fn spdif_in_wav_is_refused() {
+        // a 16-bit stereo PCM WAV whose data starts with an IEC 61937 burst preamble
+        let mut body = vec![0x72, 0xF8, 0x1F, 0x4E, 0x01, 0x00, 0x00, 0x30];
+        body.resize(4096, 0);
+        let mut w = b"RIFF".to_vec();
+        w.extend((36 + body.len() as u32).to_le_bytes());
+        w.extend(b"WAVEfmt ");
+        w.extend(16u32.to_le_bytes());
+        w.extend([1, 0, 2, 0]);
+        w.extend(48000u32.to_le_bytes());
+        w.extend(192000u32.to_le_bytes());
+        w.extend([4, 0, 16, 0]);
+        w.extend(b"data");
+        w.extend((body.len() as u32).to_le_bytes());
+        w.extend(&body);
+        let e = Track::open(Box::new(Cursor::new(w))).err().unwrap();
+        assert!(e.contains("S/PDIF"), "{e}");
     }
 
     #[test]

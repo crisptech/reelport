@@ -14,6 +14,8 @@
 //!   sound seeks INPUT S1 S2 ...                        seeks one after another as a player does: per target
 //!                                                      the first block that reaches it (its position against
 //!                                                      the target in samples) and the time taken
+//!   sound eac3dep MAIN.eac3 DEP.eac3 OUT.eac3 CHANMAP  an E-AC-3 programme: DEP's frames made a dependent
+//!                                                      substream with chanmap CHANMAP (hex) after MAIN's
 //!   sound undither IN.ac3 OUT.ac3                      a raw AC-3/E-AC-3 file with every dithflag cleared and its
 //!                                                      CRCs made right again (zero-bit mantissas then decode to 0
 //!                                                      in every decoder: a deterministic comparison)
@@ -46,6 +48,7 @@ fn main() {
         Some("opusbit") if args.len() >= 4 => opusbit(&args[2], &args[3], opt("--channels").unwrap_or(2.0) as usize, if args.iter().any(|a| a == "--inv") { Some(true) } else if args.iter().any(|a| a == "--no-inv") { Some(false) } else { None }),
         Some("seeks") if args.len() >= 4 => seeks(&args[2], &args[3..]),
         Some("undither") if args.len() >= 4 => undither(&args[2], &args[3]),
+        Some("eac3dep") if args.len() >= 6 => eac3dep(&args[2], &args[3], &args[4], u16::from_str_radix(args[5].trim_start_matches("0x"), 16).map_err(|e| e.to_string())),
         Some("resample") if args.len() >= 4 => resample(args[2].parse().unwrap_or(44100), args[3].parse().unwrap_or(48000), args.iter().any(|a| a == "--linear")),
         _ => Err("usage: sound decode INPUT OUT [--start S] [--seconds T] | sound bench INPUT | sound probe INPUT | sound opusbit INPUT.bit OUT --channels N [--inv|--no-inv] | sound seeks INPUT S1 S2 ... | sound resample FROM TO [--linear]".into()),
     };
@@ -336,6 +339,71 @@ fn resample(from: u32, to: u32, linear: bool) -> Result<String, String> {
          \"stereo_10s_ms\":{ms:.2},\"measure_ms\":{:.0}}}",
         t0.elapsed().as_secs_f64() * 1000.0
     ))
+}
+
+/// An E-AC-3 programme with a dependent substream, made from two raw E-AC-3 files of one independent substream
+/// each with the same number of frames and blocks: each frame of `dep` becomes a dependent substream (strmtyp 1)
+/// with chanmape set and `chanmap` (Table E.1.4) inserted after compre/compr and the fields only an independent
+/// substream has taken out (programme scale and mixing data, convsync, convexpstr, convsnroffst), placed after
+/// the frame of `main`. The frame keeps its size (two 16-bit words more when it needs them; frmsiz follows);
+/// crc2 is made right again.
+fn eac3dep(main: &str, dep: &str, out_path: &str, chanmap: Result<u16, String>) -> Result<String, String> {
+    use reelport::sound::ac3;
+    let chanmap = chanmap?;
+    let m = std::fs::read(main).map_err(|e| format!("can't read {main}: {e}"))?;
+    let d = std::fs::read(dep).map_err(|e| format!("can't read {dep}: {e}"))?;
+    let frames = |x: &[u8]| -> Vec<(usize, usize)> {
+        let mut v = Vec::new();
+        let mut at = 0;
+        while let Some(s) = ac3::sync(&x[at..]) {
+            if at + s.size > x.len() {
+                break;
+            }
+            v.push((at, s.size));
+            at += s.size;
+        }
+        v
+    };
+    let (fm, fd) = (frames(&m), frames(&d));
+    if fm.len() != fd.len() || fm.is_empty() {
+        return Err(format!("{} and {} frames: they must match", fm.len(), fd.len()));
+    }
+    let mut dec = ac3::Decoder::new(&d)?;
+    let bit = |f: &[u8], i: usize| (f[i / 8] >> (7 - i % 8)) & 1;
+    let mut out = Vec::with_capacity(m.len() + d.len());
+    for (&(ma, ms), &(da, ds)) in fm.iter().zip(&fd) {
+        out.extend_from_slice(&m[ma..ma + ms]);
+        let f = &d[da..da + ds];
+        let s = ac3::sync(f).ok_or("lost sync")?;
+        if !s.eac3 || s.acmod == 0 {
+            return Err("the dependent stream must be E-AC-3 with acmod above 0".into());
+        }
+        let marks = dec.dither_marks(f)?;
+        // syncinfo 16, strmtyp 2, substreamid 3, frmsiz 11, fscod 2, numblkscod 2, acmod 3, lfeon 1, bsid 5,
+        // dialnorm 5: compre at bit 50
+        let at = if bit(f, 50) == 1 { 59 } else { 51 };
+        let old = ds * 8;
+        let gone: usize = marks.only_independent.iter().map(|r| r.1).sum();
+        let ds = if marks.end + 17 - gone + 18 > old { ds + 4 } else { ds };
+        let total = ds * 8;
+        let mut bits: Vec<u8> = (0..marks.end).filter(|&i| !marks.only_independent.iter().any(|&(a, n)| i >= a && i < a + n)).map(|i| bit(f, i)).collect();
+        bits[16] = 0;
+        bits[17] = 1;
+        let words = ds / 2 - 1;
+        for k in 0..11 {
+            bits[21 + k] = ((words >> (10 - k)) & 1) as u8;
+        }
+        let ins: Vec<u8> = std::iter::once(1u8).chain((0..16).map(|k| ((chanmap >> (15 - k)) & 1) as u8)).collect();
+        bits.splice(at..at, ins);
+        bits.resize(total - 18, 0);
+        bits.extend((old - 18..old).map(|i| bit(f, i)));
+        let mut g: Vec<u8> = bits.chunks(8).map(|c| c.iter().fold(0, |a, &b| (a << 1) | b)).collect();
+        let c = ac3::crc16(&g[2..ds - 2]);
+        g[ds - 2..].copy_from_slice(&c.to_be_bytes());
+        out.extend_from_slice(&g);
+    }
+    std::fs::write(out_path, &out).map_err(|e| format!("can't write {out_path}: {e}"))?;
+    Ok(format!("{{\"frames\":{}}}", fm.len()))
 }
 
 /// A raw AC-3/E-AC-3 file with dither turned off in independent substream 0: every set dithflag cleared; in an
