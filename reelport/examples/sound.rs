@@ -26,7 +26,8 @@
 //! fail an accuracy comparison. AC-3, E-AC-3 and DTS: SOUND_DRC=S applies share S of the dynamic range control
 //! (default 1; 0 is off), SOUND_DIALNORM=0 leaves dialogue normalization out, SOUND_DEVICE=stereo|mono gives the
 //! standards' downmix for such a device; the line adds sync_frames and bad_frames (frames concealed).
-//! Each prints one line of JSON. Samples before position 0 (Vorbis start trimming) are dropped, as are those
+//! SOUND_TRACK=N picks the sound track by its number (MP4 track ID, Matroska TrackNumber, AVI stream number) for
+//! decode and seeks. Each prints one line of JSON. Samples before position 0 (Vorbis start trimming) are dropped, as are those
 //! before S after a seek. Exit code 0: done; 1: an error (printed).
 
 use reelport::sound::{resample::Resampler, Out, Track};
@@ -65,7 +66,7 @@ fn main() {
 /// the ones before), its position against the target in samples, and how long the seek and that block took.
 fn seeks(path: &str, targets: &[String]) -> Result<String, String> {
     let f = File::open(path).map_err(|e| format!("can't open {path}: {e}"))?;
-    let mut t = Track::open(Box::new(BufReader::with_capacity(1 << 16, f)))?;
+    let mut t = Track::open_choice(Box::new(BufReader::with_capacity(1 << 16, f)), track_choice())?;
     let rate = t.info.rate as f64;
     let mut out = Out::default();
     let mut rows = Vec::new();
@@ -93,10 +94,14 @@ fn seeks(path: &str, targets: &[String]) -> Result<String, String> {
     Ok(format!("[{}]", rows.join(",")))
 }
 
+fn track_choice() -> Option<u64> {
+    std::env::var("SOUND_TRACK").ok().and_then(|v| v.parse().ok())
+}
+
 fn decode(path: &str, out_path: Option<&str>, start: Option<f64>, seconds: Option<f64>) -> Result<String, String> {
     let t0 = Instant::now();
     let f = File::open(path).map_err(|e| format!("can't open {path}: {e}"))?;
-    let mut t = Track::open(Box::new(BufReader::with_capacity(1 << 16, f)))?;
+    let mut t = Track::open_choice(Box::new(BufReader::with_capacity(1 << 16, f)), track_choice())?;
     let open_ms = t0.elapsed().as_secs_f64() * 1000.0;
     // a control that must fail the accuracy checks: SOUND_FAULT=silk, celt or order (Opus), exp or cpl (AC-3,
     // E-AC-3), dts (DTS)
