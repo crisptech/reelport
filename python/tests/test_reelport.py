@@ -1,0 +1,483 @@
+"""reelport's Python package on real playback of the small test files (hidden windows, muted)."""
+from __future__ import annotations
+
+import ctypes
+import re
+import subprocess
+import sys
+import threading
+import time
+from ctypes import wintypes
+from pathlib import Path
+
+import pytest
+
+import reelport as rp
+
+ROOT = Path(__file__).resolve().parents[2]
+FX = ROOT / "reelport" / "fixtures"
+T64 = FX / "t64.mkv"
+T64MP4 = FX / "t64.mp4"
+SOUND = FX / "s64.flac"
+B64 = FX / "b64.mp4"
+WAIT = 10.0
+_KEEP: list = []
+
+user32 = ctypes.windll.user32
+user32.GetParent.restype = wintypes.HWND
+user32.GetParent.argtypes = [wintypes.HWND]
+user32.GetWindow.restype = wintypes.HWND
+user32.GetWindow.argtypes = [wintypes.HWND, ctypes.c_uint]
+user32.GetAncestor.restype = wintypes.HWND
+user32.GetAncestor.argtypes = [wintypes.HWND, ctypes.c_uint]
+user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+user32.IsWindowVisible.argtypes = [wintypes.HWND]
+user32.MonitorFromWindow.restype = wintypes.HMONITOR
+user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+
+
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT), ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
+
+
+def rect(hwnd: int, client: bool = False) -> tuple[int, int, int, int]:
+    r = wintypes.RECT()
+    (user32.GetClientRect if client else user32.GetWindowRect)(hwnd, ctypes.byref(r))
+    return r.left, r.top, r.right - r.left, r.bottom - r.top
+
+
+def until(f, timeout: float = WAIT) -> bool:
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if f():
+            return True
+        time.sleep(0.01)
+    return bool(f())
+
+
+def player(path: Path | None = T64, **kw) -> rp.Player:
+    kw.setdefault("hidden", True)
+    kw.setdefault("muted", True)
+    return rp.Player(path, **kw)
+
+
+@pytest.fixture(autouse=True)
+def nothing_left_alive():
+    yield
+    # every test closes what it opened: no session, playback, thread or window may be left
+    assert until(lambda: rp.debug_live() == {"sessions": 0, "playbacks": 0, "threads": 0, "windows": 0}, 5), rp.debug_live()
+
+
+def test_every_function_in_the_header_is_exported_and_the_structs_match():
+    header = (ROOT / "reelport" / "reelport.h").read_text()
+    names = sorted(set(re.findall(r"\b(rp_[a-z_]+)\s*\(", header)) - {"rp_event_cb", "rp_frame_cb"})
+    missing = [n for n in names if not hasattr(rp.lib(), n)]
+    assert not missing and len(names) >= 50, missing
+    assert ctypes.sizeof(rp._Options) == 72 and ctypes.sizeof(rp._Event) == 24 + rp.EVENT_TEXT
+    assert rp.api_version() == 2
+    # the control: a name that is not there is reported missing
+    assert not hasattr(rp.lib(), "rp_not_a_function")
+
+
+def test_a_video_file_plays_with_its_tracks_chapters_and_info():
+    with player() as p:
+        assert p.wait_state(rp.State.PLAYING) == rp.State.PLAYING
+        tracks = p.tracks()
+        assert [(t.kind, t.id, t.codec, t.language, t.name, t.selected) for t in tracks] == [
+            (rp.TrackKind.VIDEO, 1, "H.264", "und", "", True),
+            (rp.TrackKind.SOUND, 2, "FLAC", "eng", "Main tone", True),
+            (rp.TrackKind.SOUND, 3, "FLAC", "fra", "Second tone", False),
+        ]
+        assert [(c.title, round(c.start, 3), round(c.end, 3)) for c in p.chapters()] == [("Opening", 0, 0.5), ("Middle part", 0.5, 1.0), ("End", 1.0, 1.5)]
+        info = p.media_info()
+        assert (info["container"], info["title"], round(info["duration"], 2)) == ("Matroska", "Test Card", 1.5)
+        assert ["ARTIST", "Pure Tech"] in info["tags"]
+        assert p.wait_state(rp.State.ENDED) == rp.State.ENDED
+        st = p.stats()
+        assert st["shown"] >= 40 and st["ended"] and st["width"] == 64
+
+
+def test_mp4_chapters_from_the_chapter_track():
+    with player(T64MP4) as p:
+        assert p.wait_state(rp.State.PLAYING) == rp.State.PLAYING
+        assert [c.title for c in p.chapters()] == ["Opening", "Middle part", "End"]
+        assert [t.name for t in p.tracks() if t.kind == rp.TrackKind.SOUND] == ["Main tone", "Second tone"]
+
+
+def test_a_sound_file_plays_and_refuses_what_needs_a_picture():
+    with player(SOUND) as p:
+        assert p.wait_state(rp.State.PLAYING) == rp.State.PLAYING
+        with pytest.raises(rp.ReelportError) as e:
+            p.frame_step(1)
+        assert e.value.code == rp.Code.UNSUPPORTED
+        with pytest.raises(rp.ReelportError) as e:
+            p.snapshot()
+        assert e.value.code == rp.Code.UNSUPPORTED
+        assert until(lambda: p.position > 0.1)
+
+
+def test_events_come_in_order_and_none_is_missed():
+    with player(paused=True) as p:
+        seen = []
+        end = time.monotonic() + WAIT
+        while time.monotonic() < end and rp.EventKind.EOF not in [e.kind for e in seen]:
+            ev = p.next_event(0.2)
+            if ev and ev.kind != rp.EventKind.TICK:
+                seen.append(ev)
+            if ev and ev.state == rp.State.PAUSED:
+                p.play()
+        kinds = [(rp.EventKind(e.kind).name, e.code) for e in seen]
+        # opening, paused at the first picture, the tracks, playing, ended and the end
+        assert kinds[:2] == [("STATE", rp.State.OPENING), ("STATE", rp.State.PAUSED)], kinds
+        assert ("TRACKS", 0) in kinds and ("STATE", rp.State.PLAYING) in kinds, kinds
+        assert kinds[-2:] == [("STATE", rp.State.ENDED), ("EOF", 0)], kinds
+
+
+def test_ticks_while_playing():
+    with player(B64) as p:
+        ticks = []
+        end = time.monotonic() + 1.6
+        while time.monotonic() < end:
+            ev = p.next_event(0.1)
+            if ev and ev.kind == rp.EventKind.TICK:
+                ticks.append(ev.a)
+        assert len(ticks) >= 3 and ticks == sorted(ticks), ticks
+
+
+def test_pause_seek_step_and_stop():
+    with player() as p:
+        assert p.wait_state(rp.State.PLAYING) == rp.State.PLAYING
+        p.pause()
+        assert p.wait_state(rp.State.PAUSED) == rp.State.PAUSED
+        p.seek(1.0)
+        assert until(lambda: abs(p.stats()["shown_pts"] - 1.0) < 1e-3)
+        p.frame_step(1)
+        assert until(lambda: abs(p.stats()["shown_pts"] - (1.0 + 1 / 30)) < 1e-3), p.stats()["shown_pts"]
+        p.frame_step(-1)
+        assert until(lambda: abs(p.stats()["shown_pts"] - 1.0) < 1e-3), p.stats()["shown_pts"]
+        p.seek(0.7, exact=False)
+        # the keyframe at or before 0.7 s (every 15 frames: 0.5 s)
+        assert until(lambda: abs(p.stats()["shown_pts"] - 0.5) < 1e-3), p.stats()["shown_pts"]
+        p.stop()
+        assert p.wait_state(rp.State.STOPPED) == rp.State.STOPPED
+        assert until(lambda: p.position == 0.0)
+        p.play()
+        assert p.wait_state(rp.State.PLAYING) == rp.State.PLAYING
+
+
+def test_sound_controls_and_their_ranges():
+    with player(SOUND) as p:
+        p.speed = 1.53
+        assert p.speed == 1.55
+        p.volume = 0.5
+        p.muted = False
+        assert (p.volume, p.muted) == (0.5, False)
+        p.eq_preset("rock")
+        on, _pre, bands = p.eq_get()
+        assert on and bands == rp.eq_presets()["rock"][1]
+        assert len(rp.eq_presets()) == 14 and rp.eq_bands() == [60, 170, 310, 600, 1000, 3000, 6000, 12000, 14000, 16000]
+        for bad in (lambda: setattr(p, "speed", 4.5), lambda: setattr(p, "speed", 0.2), lambda: setattr(p, "volume", 2.5), lambda: p.seek(-1), lambda: p.seek(float("nan")),
+                    lambda: p.eq_set(True, 0, [25] + [0] * 9)):
+            with pytest.raises(rp.ReelportError) as e:
+                bad()
+            assert e.value.code == rp.Code.ARG
+        # the settings carry over to the next file loaded
+        p.load(B64, paused=True)
+        assert p.wait_state(rp.State.PAUSED) == rp.State.PAUSED
+        assert (p.speed, p.volume, p.eq_get()[0]) == (1.55, 0.5, True)
+        assert p.stats()["speed"] == 1.55
+
+
+def test_speed_moves_the_clock_at_that_speed():
+    with player(T64) as p:
+        assert p.wait_state(rp.State.PLAYING) == rp.State.PLAYING
+        p.pause()
+        p.seek(0.0)
+        p.speed = 2.0
+        assert until(lambda: p.position == 0.0)
+        p.play()
+        time.sleep(0.15)
+        a, ta = p.position, time.perf_counter()
+        time.sleep(0.4)
+        b, tb = p.position, time.perf_counter()
+        rate = (b - a) / (tb - ta)
+        assert 1.8 < rate < 2.2, rate
+
+
+def test_sound_track_selection():
+    with player() as p:
+        assert p.wait_state(rp.State.PLAYING) == rp.State.PLAYING
+        p.select_track(rp.TrackKind.SOUND, 3)
+        assert until(lambda: p.stats()["sound_track"] == 3)
+        assert [t.id for t in p.tracks() if t.selected] == [1, 3]
+        assert "FLAC" in p.stats()["sound"]
+        with pytest.raises(rp.ReelportError) as e:
+            p.select_track(rp.TrackKind.SOUND, 9)
+        assert e.value.code == rp.Code.NOT_FOUND
+        evs = [e.kind for e in p.events(timeout=0.3)]
+        assert evs.count(rp.EventKind.TRACKS) >= 2
+
+
+def test_video_track_selection_restarts_at_the_position():
+    with player(paused=True) as p:
+        assert p.wait_state(rp.State.PAUSED) == rp.State.PAUSED
+        p.seek(1.0)
+        assert until(lambda: abs(p.position - 1.0) < 1e-3)
+        hwnd = p.window
+        p.select_track(rp.TrackKind.VIDEO, 1)
+        assert p.wait_state(rp.State.PAUSED, rp.State.ERROR) == rp.State.PAUSED
+        assert until(lambda: abs(p.stats()["shown_pts"] - 1.0) < 1e-3), p.stats()["shown_pts"]
+        assert p.window == hwnd
+
+
+def nv12_to_bgra(y: bytes, uv: bytes, w: int, h: int) -> bytes:
+    """BT.601, limited range: the reference the snapshot is checked against (written separately from the DLL's)."""
+    import numpy as np
+
+    Y = (np.frombuffer(y, np.uint8).reshape(h, w).astype(np.float64) - 16) / 219
+    C = np.frombuffer(uv, np.uint8).reshape(h // 2, w // 2, 2).astype(np.float64)
+    C = (C.repeat(2, 0).repeat(2, 1) - 128) / 224
+    cb, cr = C[..., 0], C[..., 1]
+    r = Y + 1.402 * cr
+    b = Y + 1.772 * cb
+    g = (Y - 0.299 * r - 0.114 * b) / 0.587
+    out = np.stack([b, g, r, np.ones_like(r)], -1)
+    return (np.clip(np.round(out * 255), 0, 255)).astype(np.uint8).tobytes()
+
+
+def test_snapshot_matches_the_decoded_frame():
+    import numpy as np
+
+    frames = []
+    CB = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_double, ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t, ctypes.c_uint32, ctypes.c_uint32)
+
+    def got(ctx, i, pts, data, n, w, h):
+        frames.append((w, h, ctypes.string_at(data, n)))
+        return 0
+
+    f = rp.lib().rp_decode_frames
+    f.argtypes = [ctypes.c_wchar_p, ctypes.c_double, ctypes.c_uint32, ctypes.c_uint32, CB, ctypes.c_void_p]
+    f.restype = ctypes.c_int32
+    assert f(str(T64), 1.0, 1, 0, CB(got), None) == 1
+    w, h, nv12 = frames[0]
+    ref = np.frombuffer(nv12_to_bgra(nv12[: w * h], nv12[w * h:], w, h), np.uint8).astype(int)
+    with player(paused=True, start=1.0) as p:
+        assert p.wait_state(rp.State.PAUSED) == rp.State.PAUSED
+        assert until(lambda: abs(p.stats()["shown_pts"] - 1.0) < 1e-3)
+        sw, sh, px = p.snapshot()
+    assert (sw, sh, len(px)) == (64, 48, 64 * 48 * 4)
+    got_px = np.frombuffer(px, np.uint8).astype(int)
+    assert np.abs(got_px - ref).mean() <= 1.0, np.abs(got_px - ref).mean()
+    # the control: red and blue swapped must fail the same comparison
+    swapped = got_px.reshape(-1, 4)[:, [2, 1, 0, 3]].reshape(-1)
+    assert np.abs(swapped - ref).mean() > 10
+
+
+def test_load_keeps_the_window():
+    with player(B64) as p:
+        hwnd = p.window
+        assert hwnd and p.wait_state(rp.State.PLAYING) == rp.State.PLAYING
+        p.load(T64)
+        assert p.wait_state(rp.State.PLAYING) == rp.State.PLAYING
+        assert p.window == hwnd and p.media_info()["title"] == "Test Card"
+        p.load(SOUND)
+        assert p.wait_state(rp.State.PLAYING) == rp.State.PLAYING
+        assert p.window == hwnd
+        with pytest.raises(rp.ReelportError) as e:
+            p.load(FX / "no-such-file.mkv")
+        assert e.value.code == rp.Code.IO
+
+
+def test_an_empty_session_then_a_file():
+    with player(None) as p:
+        assert p.state == rp.State.IDLE
+        with pytest.raises(rp.ReelportError) as e:
+            p.play()
+        assert e.value.code == rp.Code.STATE
+        p.load(T64, paused=True)
+        assert p.wait_state(rp.State.PAUSED) == rp.State.PAUSED
+
+
+def test_a_child_window_follows_its_rectangle():
+    with player(B64, paused=True) as host:
+        parent = host.window
+        with player(T64, parent=parent, rect=(8, 4, 32, 24), paused=True) as p:
+            child = p.window
+            assert child and user32.GetParent(child) == parent
+            assert until(lambda: rect(child, True)[2:] == (32, 24)), rect(child, True)
+            p.set_rect(0, 0, 40, 30)
+            assert until(lambda: rect(child, True)[2:] == (40, 30)), rect(child, True)
+            with pytest.raises(rp.ReelportError) as e:
+                p.fullscreen = True
+            assert e.value.code == rp.Code.UNSUPPORTED
+            assert p.wait_state(rp.State.PAUSED) == rp.State.PAUSED
+
+
+def test_full_screen_and_back():
+    with player(paused=True) as p:
+        hwnd = p.window
+        before = rect(hwnd)
+        p.fullscreen = True
+        mi = MONITORINFO(cbSize=ctypes.sizeof(MONITORINFO))
+        user32.GetMonitorInfoW(user32.MonitorFromWindow(hwnd, 2), ctypes.byref(mi))
+        m = mi.rcMonitor
+        assert until(lambda: rect(hwnd) == (m.left, m.top, m.right - m.left, m.bottom - m.top)), (rect(hwnd), m.right)
+        assert p.fullscreen
+        p.fullscreen = False
+        assert until(lambda: rect(hwnd) == before), (rect(hwnd), before)
+        assert not user32.IsWindowVisible(hwnd)
+
+
+def test_overlay_window_over_the_video():
+    with player(paused=True) as p:
+        hwnd = p.window
+        p.set_overlay(0, 20, 64, 20)
+        assert until(lambda: p.overlay_window != 0)
+        ov = p.overlay_window
+        pt = wintypes.POINT(0, 20)
+        user32.ClientToScreen(hwnd, ctypes.byref(pt))
+        assert until(lambda: rect(ov) == (pt.x, pt.y, 64, 20)), (rect(ov), pt.x, pt.y)
+        assert user32.GetWindow(ov, 4) == user32.GetAncestor(hwnd, 2)  # GW_OWNER: the video's top-level window
+        assert not user32.IsWindowVisible(ov)  # hidden test windows stay hidden
+
+
+def test_handover_reaches_a_session_that_takes_them():
+    assert not rp.handover(T64, 500)
+    with player(None, accept_handover=True) as p:
+        assert until(lambda: p.window != 0)
+        assert rp.handover(T64, 2000)
+        evs = [e for e in p.events(timeout=0.5) if e.kind == rp.EventKind.HANDOVER]
+        assert [e.text for e in evs] == [str(T64)]
+
+
+def test_sound_outputs_and_switching():
+    devs = rp.devices()
+    assert sum(d["default"] for d in devs) <= 1
+    if not devs:
+        pytest.skip("no sound output on this machine")
+    with player(SOUND) as p:
+        assert p.wait_state(rp.State.PLAYING) == rp.State.PLAYING
+        target = next(d for d in devs if d["default"]) if any(d["default"] for d in devs) else devs[0]
+        p.device = target["id"]
+        evs = []
+        assert until(lambda: evs.extend(e for e in p.events(timeout=0.1) if e.kind == rp.EventKind.DEVICE) or bool(evs))
+        assert evs[0].text == target["id"] and p.device == target["id"]
+        assert until(lambda: p.state == rp.State.PLAYING and p.position > 0.1)
+        with pytest.raises(rp.ReelportError) as e:
+            p.device = "not a device"
+        assert e.value.code == rp.Code.NOT_FOUND
+
+
+def test_a_closed_player_and_made_up_handles():
+    p = player()
+    p.close()
+    p.close()
+    with pytest.raises(rp.ReelportError) as e:
+        p.play()
+    assert e.value.code == rp.Code.HANDLE
+    for bogus in (0, 1, 12345, 2**63):
+        assert rp.lib().rp_play(bogus) == rp.Code.HANDLE
+        assert rp.lib().rp_close(bogus) == rp.Code.HANDLE
+
+
+def test_a_damaged_file_ends_in_error_not_a_hang():
+    bad = ROOT / "work" / "pytest" / "damaged.mkv"
+    bad.parent.mkdir(parents=True, exist_ok=True)
+    data = bytearray(T64.read_bytes())
+    data[200:4000] = b"\xff" * 3800
+    bad.write_bytes(bytes(data))
+    with player(bad) as p:
+        assert p.wait_state(rp.State.ERROR, rp.State.PLAYING) in (rp.State.ERROR, rp.State.PLAYING)
+
+
+def test_calls_from_many_threads_with_closes_under_them():
+    players = [player(), player(SOUND)]
+    errors: list[BaseException] = []
+
+    def worker(seed: int) -> None:
+        import random
+
+        r = random.Random(seed)
+        for _ in range(300):
+            p = players[r.randrange(len(players))]
+            calls = [p.play, p.pause, lambda p=p: p.seek(r.random()), lambda p=p: setattr(p, "speed", 0.5 + r.random()), p.stats, p.tracks,
+                     lambda p=p: p.next_event(0.001), lambda p=p: p.eq_set(r.random() < 0.5, 0, [r.uniform(-12, 12) for _ in range(10)]),
+                     lambda p=p: p.state]
+            try:
+                calls[r.randrange(len(calls))]()
+            except rp.ReelportError as e:
+                if e.code not in (rp.Code.HANDLE, rp.Code.STATE, rp.Code.CLOSED):
+                    errors.append(e)
+            except BaseException as e:  # noqa: BLE001
+                errors.append(e)
+
+    ts = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+    try:
+        for t in ts:
+            t.start()
+        time.sleep(0.3)
+        players[0].close()
+        for t in ts:
+            t.join(timeout=60)
+        assert not any(t.is_alive() for t in ts) and not errors, errors
+    finally:
+        for p in players:
+            p.close()
+
+
+def test_on_event_handler_may_close_its_player():
+    done = threading.Event()
+    p = player(B64)
+    states = []
+
+    def handler(ev: rp.Event) -> None:
+        if ev.kind == rp.EventKind.STATE:
+            states.append(ev.code)
+        if ev.state == rp.State.PLAYING:
+            p.close()
+            done.set()
+
+    p.on_event(handler)
+    assert done.wait(WAIT) and p.closed
+    assert rp.State.PLAYING in states
+
+
+def test_a_c_callback_on_the_event_thread_may_close_its_session():
+    lib = rp.lib()
+    CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.POINTER(rp._Event))
+    lib.rp_set_callback.argtypes = [ctypes.c_void_p, CB, ctypes.c_void_p]
+    lib.rp_set_callback.restype = ctypes.c_int32
+    p = player(B64)
+    h = p.handle
+    got = []
+    closed = threading.Event()
+
+    def cb(ctx, ev):
+        got.append((ev.contents.kind, ev.contents.code))
+        if ev.contents.kind == rp.EventKind.STATE and ev.contents.code == rp.State.PLAYING:
+            got.append(("close", lib.rp_close(h)))
+            closed.set()
+
+    keep = CB(cb)
+    # the callback must stay valid until it has returned, even after rp_close from inside it
+    _KEEP.append(keep)
+    assert lib.rp_set_callback(h, keep, None) == 0
+    assert closed.wait(WAIT), got
+    assert ("close", 0) in got
+    p._h = None  # closed from the callback
+    with pytest.raises(rp.ReelportError):
+        rp.Player.state.fget(p)
+
+
+def test_the_interpreter_exits_with_players_open_and_a_handler_running():
+    code = (
+        f"import sys, time; sys.path.insert(0, {str(ROOT / 'python')!r}); import reelport as rp\n"
+        f"p = rp.Player({str(B64)!r}, hidden=True, muted=True); q = rp.Player({str(SOUND)!r}, hidden=True, muted=True)\n"
+        "p.on_event(lambda e: time.sleep(0.01)); time.sleep(0.5); print('leaving')\n"
+    )
+    t0 = time.monotonic()
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60, check=False)
+    assert r.returncode == 0 and "leaving" in r.stdout, (r.returncode, r.stderr[-400:])
+    assert time.monotonic() - t0 < 30

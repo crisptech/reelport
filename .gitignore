@@ -8,6 +8,10 @@ build/
 __pycache__/
 .venv/
 *.spec
+*.egg-info/
+*.whl
+.pytest_cache/
+.ruff_cache/
 
 # local scratch, logs and secrets
 work/
