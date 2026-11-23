@@ -1085,9 +1085,23 @@ fn sound_fixtures_decode_to_their_checksums() {
 
 /// Media Foundation's decoders give back what they take: the private memory of this process after decoding the
 /// AAC and MP3 fixtures 150 times grows by less than 8 MB; the control (each output sample's release left
-/// out) must grow it by more than 20 MB in 60 times.
+/// out) must grow it by more than 20 MB in 60 times. The memory is the whole process's, so the measuring runs in a
+/// child process of its own: tests running beside it in the same process would count as growth.
 #[test]
 fn media_foundation_decoders_release_what_they_take() {
+    const CHILD: &str = "REELPORT_MF_MEMORY_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let name = "mutate::media_foundation_decoders_release_what_they_take";
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([name, "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        println!("{text}");
+        assert!(out.status.success() && text.contains("1 passed"), "child: {text}{}", String::from_utf8_lossy(&out.stderr));
+        return;
+    }
     use crate::sound::{Out, Track};
     #[repr(C)]
     #[derive(Default)]
