@@ -843,7 +843,7 @@ fn vp9_mutation_loop_never_panics() {
 const WHOLE_VP9: [usize; 4] = [30 + 18, 20 + 10, 24 + 12, 30 + 30];
 
 // ---- sound -----------------------------------------------------------------------------------------------------
-pub(crate) const S64: [&[u8]; 14] = [
+pub(crate) const S64: [&[u8]; 21] = [
     include_bytes!("../fixtures/s64.wav"),
     include_bytes!("../fixtures/s64.flac"),
     include_bytes!("../fixtures/s64-6ch.flac"),
@@ -858,13 +858,21 @@ pub(crate) const S64: [&[u8]; 14] = [
     include_bytes!("../fixtures/s64-6ch.opus"),
     include_bytes!("../fixtures/s64-opus.webm"),
     include_bytes!("../fixtures/s64-opus.mp4"),
+    include_bytes!("../fixtures/s64-aac.m4a"),
+    include_bytes!("../fixtures/s64.aac"),
+    include_bytes!("../fixtures/s64-aac6.mka"),
+    include_bytes!("../fixtures/s64.mp3"),
+    include_bytes!("../fixtures/s64-8k.mp3"),
+    include_bytes!("../fixtures/s64-mp3.mp4"),
+    include_bytes!("../fixtures/s64-mp3.mka"),
 ];
 
 /// Samples decoded from each whole sound fixture (frames per channel) and an FNV-1a hash of them. Checked against
 /// FFmpeg's decoding (bit-exact for WAV and FLAC, within 1.8e-7 for Vorbis; Ogg and WebM decode alike; Opus
 /// against FFmpeg's libopus decoder: opus_compare 99.8 or better, SNR 108 dB or better, SILK bit-exact; Opus in
-/// Ogg, WebM and MP4 decode alike).
-const S64_WHOLE: [(u64, u64); 14] = [
+/// Ogg, WebM and MP4 decode alike; AAC and MP3 through Media Foundation against FFmpeg's decoders: the same
+/// lengths and alignment, AAC SNR 136 dB or better, MP3 88 dB or better).
+const S64_WHOLE: [(u64, u64); 21] = [
     (2000, 0x182d_05cd_a0ea_6ba5),
     (2000, 0x34e6_af56_8bdf_00a5),
     (2756, 0xe71b_5453_38dc_e105),
@@ -879,6 +887,13 @@ const S64_WHOLE: [(u64, u64); 14] = [
     (12000, 0xe84d_6fdb_8edd_40f1),
     (12000, 0x9810_c499_a748_f8a8),
     (12000, 0x9810_c499_a748_f8a8),
+    (12000, 0x40e2_d2a9_f5ac_4140),
+    (3072, 0x35e0_793a_e16f_6334),
+    (12288, 0x1031_bc55_853a_9dd6),
+    (12000, 0x42e6_0e86_43a9_7636),
+    (2000, 0x9d85_34c7_ac89_ab5c),
+    (12000, 0x5e20_8828_91e2_e321),
+    (12000, 0x5e20_8828_91e2_e321),
 ];
 
 #[derive(Debug, PartialEq, Eq)]
@@ -965,6 +980,54 @@ fn sound_fixtures_decode_to_their_checksums() {
     assert_eq!(got, S64_WHOLE);
 }
 
+/// Media Foundation's decoders give back what they take: the private memory of this process after decoding the
+/// AAC and MP3 fixtures 150 times grows by less than 8 MB; the control (each output sample's release left
+/// out) must grow it by more than 20 MB in 60 times.
+#[test]
+fn media_foundation_decoders_release_what_they_take() {
+    use crate::sound::{Out, Track};
+    #[repr(C)]
+    #[derive(Default)]
+    struct Counters {
+        cb: u32,
+        faults: u32,
+        sizes: [usize; 8],
+        private: usize,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn K32GetProcessMemoryInfo(process: isize, counters: *mut Counters, cb: u32) -> i32;
+    }
+    let private = || {
+        let mut c = Counters { cb: std::mem::size_of::<Counters>() as u32, ..Default::default() };
+        // SAFETY: this process's counters into a PROCESS_MEMORY_COUNTERS_EX-shaped struct of the size given
+        unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+        c.private as f64 / 1e6
+    };
+    let run = |times: usize, leak: bool| -> f64 {
+        let before = private();
+        for i in 0..times {
+            let f = S64[14 + i % 7];
+            let mut t = Track::open(Box::new(Cursor::new(f.to_vec()))).unwrap();
+            if leak {
+                t.set_test_fault(4);
+            }
+            let mut out = Out::default();
+            while t.next(&mut out).unwrap().is_some() {
+                out.clear();
+            }
+        }
+        private() - before
+    };
+    run(20, false);
+    let normal = run(150, false);
+    let control = run(60, true);
+    println!("media foundation: private memory +{normal:.1} MB over 150 decodes, +{control:.1} MB with the lost-release control");
+    assert!(normal < 8.0, "{normal:.1} MB");
+    assert!(control > 20.0, "the control must leak ({control:.1} MB)");
+}
+
 #[test]
 fn sound_mutation_loop_never_panics() {
     let cases = 20_000;
@@ -974,6 +1037,7 @@ fn sound_mutation_loop_never_panics() {
     assert!(lost.as_ref().is_err_and(|e| e.contains("LEAK")), "{lost:?}");
     let mut rng = Rng(0x5050_0000_0000_0001);
     let (mut ok, mut err, mut panics, mut leaks, mut hangs) = (0, 0, Vec::new(), Vec::new(), Vec::new());
+    let mut played = [0usize; S64.len()];
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(|_| {}));
     for case in 0..cases {
@@ -989,7 +1053,10 @@ fn sound_mutation_loop_never_panics() {
         };
         let t0 = Instant::now();
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_sound(&f, false))) {
-            Ok(Ok(_)) => ok += 1,
+            Ok(Ok(_)) => {
+                ok += 1;
+                played[case % S64.len()] += 1;
+            }
             Ok(Err(e)) if e.contains("LEAK") || e.contains("on and on") => leaks.push((case, e)),
             Ok(Err(_)) => err += 1,
             Err(_) => panics.push(case),
@@ -1006,6 +1073,7 @@ fn sound_mutation_loop_never_panics() {
         leaks.len(),
         hangs.len()
     );
+    println!("  played through per fixture: {played:?}");
     assert!(panics.is_empty(), "panics in cases {:?}", &panics[..panics.len().min(20)]);
     assert!(leaks.is_empty(), "leaks: {:?}", &leaks[..leaks.len().min(10)]);
     assert!(hangs.is_empty(), "slow cases: {hangs:?}");

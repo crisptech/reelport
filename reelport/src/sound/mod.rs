@@ -1,11 +1,15 @@
-//! Sound: the readers (WAV, native FLAC, Ogg, and the sound tracks of MP4 and Matroska/WebM), the decoders
-//! (PCM, FLAC, Vorbis, Opus), the channel mix and the resampler. A `Track` hands out decoded blocks with the
+//! Sound: the readers (WAV, native FLAC, Ogg, MP3, ADTS AAC, and the sound tracks of MP4 and Matroska/WebM), the
+//! decoders (PCM, FLAC, Vorbis, Opus; AAC and MP3 through Windows Media Foundation, `mf.rs`), the channel mix
+//! and the resampler. A `Track` hands out decoded blocks with the
 //! number of their first sample; seeking lands at or before the time asked for, and the caller drops what
 //! comes before it. Portable: no Windows types.
 
+pub mod aac;
 pub mod bits;
 pub mod flac;
+pub mod mf;
 pub mod mix;
+pub mod mpa;
 pub mod ogg;
 pub mod opus;
 pub mod resample;
@@ -64,6 +68,8 @@ enum Dec {
     Flac(Box<flac::Decoder>),
     Vorbis(Box<vorbis::Decoder>),
     Opus(Box<opus::Decoder>),
+    /// AAC or MP3 through Media Foundation.
+    Mf(Box<mf::Decoder>),
 }
 
 enum Reader {
@@ -74,6 +80,8 @@ enum Reader {
     /// a seek target decoding starts (ns; SeekPreRoll for Opus).
     Mkv { m: Box<mkv::Matroska>, walker: Box<mkv::Walker>, delay: i64, preroll: i64 },
     Mp4 { track: Box<mp4::Track>, next: usize },
+    /// MP3 and ADTS AAC files.
+    Frames(Box<mpa::Frames>),
 }
 
 /// The sound track of a file, read and decoded.
@@ -93,6 +101,16 @@ pub struct Track {
     /// Ogg: a seek landed on the first audio page (the packets after it are placed from the start).
     restart: bool,
     buf: Vec<u8>,
+    /// Media Foundation: the end of the stream was drained; samples at or after `limit` are dropped (the edit
+    /// list's end, the LAME padding, Matroska's DiscardPadding); `mf_spf`: samples a packet gives (output
+    /// rate); `mf_back`: packets decoded before a seek target.
+    drained: bool,
+    limit: Option<i64>,
+    mf_spf: i64,
+    mf_back: u64,
+    /// Media Foundation: where the next packet starts, counted on from the first one (Matroska's block times
+    /// are rounded to the timestamp scale).
+    mf_in: Option<i64>,
 }
 
 const VORBIS_CHANNELS: u32 = 8;
@@ -106,8 +124,17 @@ pub fn is_sound_file(path: &std::path::Path) -> bool {
     if f.read_exact(&mut head).is_err() {
         return false;
     }
-    if matches!(&head[..4], b"RIFF" | b"RF64" | b"BW64" | b"fLaC" | b"OggS") || head[..3] == *b"ID3" {
+    if matches!(&head[..4], b"RIFF" | b"RF64" | b"BW64" | b"fLaC" | b"OggS") || head[..3] == *b"ID3" || mpa::Frames::sniff(&head).is_some() {
         return true;
+    }
+    // an MP3 or ADTS file with junk before its first frame: by its name
+    let ext = path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase());
+    if let Some(kind) = match ext.as_deref() {
+        Some("mp3") => Some(mpa::Kind::Mp3),
+        Some("aac" | "adts") => Some(mpa::Kind::Adts),
+        _ => None,
+    } {
+        return mpa::Frames::open(&mut f, kind).is_ok();
     }
     if f.seek(SeekFrom::Start(0)).is_err() {
         return false;
@@ -160,6 +187,31 @@ fn vorbis_dec(id: &[u8], setup: &[u8]) -> Result<(Dec, Info)> {
     }
     let info = Info { codec: "Vorbis", rate: d.ident.rate, channels: ch, mask: flac::default_mask(ch), float: true, ..Default::default() };
     Ok((Dec::Vorbis(Box::new(d)), info))
+}
+
+/// Packets decoded before a seek target: MP3 (the bit reservoir reaches back up to 511 octets, several frames
+/// at low bit rates, and the filter bank overlaps one more) and AAC (the transform overlaps one frame).
+const MP3_BACK: u64 = 10;
+const AAC_BACK: u64 = 2;
+
+/// A Media Foundation decoder for an AAC AudioSpecificConfig (the stream's limits checked first).
+fn aac_dec(config: &[u8]) -> Result<Dec> {
+    let c = aac::parse_config(config)?;
+    if let Some(why) = c.unsupported() {
+        return Err(why);
+    }
+    let input = mf::Input::Aac { config: c.for_decoder(config), rate: c.rate, channels: c.channels };
+    Ok(Dec::Mf(Box::new(mf::Decoder::new(input)?)))
+}
+
+/// A Media Foundation MP3 decoder for the stream whose first frame is `first`.
+fn mp3_dec(first: &[u8]) -> Result<Dec> {
+    let h = mpa::mp3_header(first).ok_or("damaged file: the first MP3 frame's header does not parse (or it is not layer 3)")?;
+    Ok(Dec::Mf(Box::new(mf::Decoder::new(mf::Input::Mp3 { rate: h.rate, channels: h.channels })?)))
+}
+
+fn mf_info(codec: &'static str) -> Info {
+    Info { codec, float: true, ..Default::default() }
 }
 
 /// Seek pre-roll for Opus (RFC 7845 4.6: at least 80 ms), in samples at 48 kHz.
@@ -235,19 +287,84 @@ impl Track {
             if file.read_exact(&mut h).is_ok() && &h == b"fLaC" {
                 return Self::open_flac(file, skip + 4);
             }
-            return Err("not a sound file reelport reads (an ID3 tag, then no FLAC stream)".into());
+            // an ID3 tag, then MP3 (or ADTS) frames
+            let mut f = [0u8; 9];
+            io(file.seek(SeekFrom::Start(skip)))?;
+            let n = io(file.read(&mut f))?;
+            let kind = if mpa::adts_header(&f[..n]).is_some() { mpa::Kind::Adts } else { mpa::Kind::Mp3 };
+            return Self::open_frames(file, kind);
         }
         match head.get(0..4) {
             Some(b"RIFF") | Some(b"RF64") | Some(b"BW64") => Self::open_wav(file),
             Some(b"fLaC") => Self::open_flac(file, 4),
             Some(b"OggS") => Self::open_ogg(file),
             Some(m) if u32::from_be_bytes(m.try_into().unwrap()) == mkv::id::EBML => Self::open_mkv(file),
-            _ => Self::open_mp4(file),
+            _ if head.len() >= 8 && &head[4..8] == b"ftyp" => Self::open_mp4(file),
+            _ => match mpa::Frames::sniff(head) {
+                Some(kind) => Self::open_frames(file, kind),
+                // not MP4 by its first box: MP4 still (a file without ftyp), else MP3 after junk
+                None => {
+                    let as_mp4 = mp4::read(&mut file);
+                    io(file.seek(SeekFrom::Start(0)))?;
+                    match as_mp4 {
+                        Err(e) if mpa::Frames::open(&mut file, mpa::Kind::Mp3).is_err() => Err(e),
+                        Err(_) => Self::open_frames(file, mpa::Kind::Mp3),
+                        Ok(_) => Self::open_mp4(file),
+                    }
+                }
+            },
         }
     }
 
     fn new(file: Option<Box<dyn Source>>, reader: Reader, dec: Dec, info: Info) -> Track {
-        Track { file, reader, dec, info, unplaced: VecDeque::new(), ready: VecDeque::new(), known_end: None, from_start: true, granule_offset: 0, restart: false, buf: Vec::new() }
+        Track { file, reader, dec, info, unplaced: VecDeque::new(), ready: VecDeque::new(), known_end: None, from_start: true, granule_offset: 0, restart: false, buf: Vec::new(), drained: false, limit: None, mf_spf: 0, mf_back: 0, mf_in: None }
+    }
+
+    /// An MP3 or ADTS AAC file.
+    fn open_frames(mut file: Box<dyn Source>, kind: mpa::Kind) -> Result<Track> {
+        let f = mpa::Frames::open(&mut file, kind)?;
+        let (input, back, codec, container) = match kind {
+            mpa::Kind::Mp3 => (mf::Input::Mp3 { rate: f.rate, channels: f.channels }, MP3_BACK, "MP3", "MP3"),
+            mpa::Kind::Adts => {
+                let c = aac::parse_config(&f.config)?;
+                if let Some(why) = c.unsupported() {
+                    return Err(why);
+                }
+                (mf::Input::Aac { config: f.config.clone(), rate: c.rate, channels: c.channels }, AAC_BACK, "AAC", "ADTS")
+            }
+        };
+        let limit = f.total.map(|t| t as i64);
+        let duration = f.duration();
+        let spf = f.spf as i64;
+        let mut t = Track::new(Some(file), Reader::Frames(Box::new(f)), Dec::Mf(Box::new(mf::Decoder::new(input)?)), Info { codec, container, float: true, duration, ..Default::default() });
+        t.limit = limit;
+        t.mf_back = back;
+        t.mf_start(spf)?;
+        Ok(t)
+    }
+
+    /// A Media Foundation track's first packets decoded to learn the output format (SBR doubles the rate, PS
+    /// makes stereo of mono), then back to the start.
+    fn mf_start(&mut self, spf_in: i64) -> Result<()> {
+        let in_rate = match &self.dec {
+            Dec::Mf(d) => d.input_rate().max(1),
+            _ => return Ok(()),
+        };
+        let mut out = Out::default();
+        for _ in 0..8 {
+            out.clear();
+            match self.step_mf(&mut out, true)? {
+                Step::Block(_) | Step::End => break,
+                Step::Again => {}
+            }
+        }
+        let Dec::Mf(d) = &mut self.dec else { unreachable!() };
+        d.changed = false;
+        self.info.rate = d.rate;
+        self.info.channels = d.channels;
+        self.info.mask = d.mask;
+        self.mf_spf = spf_in * d.rate as i64 / in_rate as i64;
+        self.seek(0.0)
     }
 
     fn open_wav(mut file: Box<dyn Source>) -> Result<Track> {
@@ -393,6 +510,20 @@ impl Track {
                     let pcm = wav::Pcm { bits, float, big_endian: id.ends_with("BIG") };
                     Some((Dec::Pcm(pcm), Info { codec: if float { "PCM float" } else { "PCM" }, rate, channels: ch, mask: flac::default_mask(ch), bits, float, ..Default::default() }))
                 }
+                // CodecPrivate is the AudioSpecificConfig; the older ids name the profile and carry none
+                "A_AAC" if !t.private.is_empty() => Some((aac_dec(&t.private)?, mf_info("AAC"))),
+                id if id.starts_with("A_AAC") => {
+                    let aot = if id.contains("/MAIN") { 1 } else if id.contains("/SSR") { 3 } else if id.contains("/LTP") { 4 } else { 2 };
+                    let rate = a.rate.round() as u32;
+                    let ri = mpa::AAC_RATES.iter().position(|&r| r == rate).ok_or_else(|| format!("{id} at {rate} Hz: no AAC rate index"))? as u16;
+                    let cc = if a.channels == 8 { 7 } else { a.channels.min(15) as u16 };
+                    let asc = ((aot as u16) << 11) | (ri << 7) | (cc << 3);
+                    Some((aac_dec(&asc.to_be_bytes())?, mf_info("AAC")))
+                }
+                "A_MPEG/L3" => {
+                    let (ch, rate) = (a.channels as u32, a.rate.round() as u32);
+                    Some((Dec::Mf(Box::new(mf::Decoder::new(mf::Input::Mp3 { rate, channels: ch })?)), mf_info("MP3")))
+                }
                 _ => None,
             };
             match made {
@@ -411,7 +542,20 @@ impl Track {
                     } else if matches!(dec, Dec::Vorbis(_)) {
                         preroll = preroll.max(100_000_000);
                     }
-                    return Ok(Track::new(Some(file), Reader::Mkv { m: Box::new(m.clone()), walker: Box::new(walker), delay, preroll }, dec, info));
+                    let mf = match &dec {
+                        Dec::Mf(_) => {
+                            let (spf, back) = if t.codec_id == "A_MPEG/L3" { (if a.rate >= 32000.0 { 1152 } else { 576 }, MP3_BACK) } else { (1024, AAC_BACK) };
+                            preroll = preroll.max((back * spf * 1_000_000_000) as i64 / a.rate.max(1.0) as i64);
+                            Some((spf as i64, back))
+                        }
+                        _ => None,
+                    };
+                    let mut tr = Track::new(Some(file), Reader::Mkv { m: Box::new(m.clone()), walker: Box::new(walker), delay, preroll }, dec, info);
+                    if let Some((spf, back)) = mf {
+                        tr.mf_back = back;
+                        tr.mf_start(spf)?;
+                    }
+                    return Ok(tr);
                 }
                 None => names.push(t.codec_id.clone()),
             }
@@ -426,22 +570,67 @@ impl Track {
             return Err(if what.is_empty() { "no sound track".into() } else { format!("no sound track in a codec reelport decodes ({} found)", what.join(", ")) });
         };
         let (kind, config) = t.config.clone().unwrap_or_default();
+        let mut mf = None;
         let (dec, mut info) = if &kind == b"dOps" {
             opus_dec(&dops_head(&config)?)?
+        } else if &kind == b"esds" {
+            let (oti, dsi) = aac::esds(&config)?;
+            match oti {
+                // MPEG-4 audio (AAC), MPEG-2 AAC main, LC, SSR
+                0x40 | 0x66..=0x68 => {
+                    let asc = if dsi.is_empty() || oti != 0x40 {
+                        let aot: u16 = match oti {
+                            0x66 => 1,
+                            0x68 => 3,
+                            _ => 2,
+                        };
+                        let ri = mpa::AAC_RATES.iter().position(|&r| r == t.sample_rate).ok_or("damaged file: an AAC track without a configuration at a rate AAC does not have")? as u16;
+                        ((aot << 11) | (ri << 7) | (t.channels.min(15) << 3)).to_be_bytes().to_vec()
+                    } else {
+                        dsi
+                    };
+                    mf = Some((1024, AAC_BACK));
+                    (aac_dec(&asc)?, mf_info("AAC"))
+                }
+                // MPEG-1 and MPEG-2 audio: layer 3 from the first frame's header
+                0x6B | 0x69 => {
+                    let s = *t.samples.first().ok_or("no sound samples")?;
+                    let mut b = Vec::new();
+                    mp4::read_sample(&mut file, &s, &mut b)?;
+                    let spf = mpa::mp3_header(&b).map_or(1152, |h| h.samples as i64);
+                    mf = Some((spf, MP3_BACK));
+                    (mp3_dec(&b)?, mf_info("MP3"))
+                }
+                o => return Err(format!("no sound track in a codec reelport decodes (MPEG-4 object type 0x{o:02x} found)")),
+            }
         } else {
             let (meta, _) = flac::parse_metadata(dfla_metadata(&config)?)?;
             (Dec::Flac(Box::new(flac::Decoder::new(meta.info))), flac_info(&meta)?)
         };
         info.container = "MP4";
         info.duration = t.seconds(t.edit_end.unwrap_or(t.media_end));
-        Ok(Track::new(Some(file), Reader::Mp4 { track: Box::new(t), next: 0 }, dec, info))
+        let end = t.edit_end.unwrap_or(t.media_end);
+        let scale = t.timescale.max(1) as i128;
+        let mut tr = Track::new(Some(file), Reader::Mp4 { track: Box::new(t), next: 0 }, dec, info);
+        if let Some((spf, back)) = mf {
+            tr.mf_back = back;
+            tr.mf_start(spf)?;
+            tr.limit = Some((end as i128 * tr.info.rate as i128 / scale) as i64);
+        }
+        Ok(tr)
     }
 
     /// Test-only: a control for the accuracy checks that must make a comparison fail (Opus: 1 a SILK step
-    /// wrong, 2 a CELT step wrong, 3 the channel order wrong). Other decoders ignore it.
+    /// wrong, 2 a CELT step wrong, 3 the channel order wrong; Media Foundation: 3 the first two channels
+    /// swapped, 4 each output sample's release left out, a leak). Other decoders ignore it.
     pub fn set_test_fault(&mut self, what: u8) {
-        if let Dec::Opus(d) = &mut self.dec {
-            d.set_fault(what);
+        match &mut self.dec {
+            Dec::Opus(d) => d.set_fault(what),
+            Dec::Mf(d) => {
+                d.lose_release = what == 4;
+                d.swap_channels = what == 3;
+            }
+            _ => {}
         }
     }
 
@@ -500,10 +689,109 @@ impl Track {
             },
             Dec::Vorbis(d) => Ok((d.decode(data, &mut out.float), None)),
             Dec::Opus(d) => Ok((d.decode(Some(data), 0, &mut out.float)?, None)),
+            Dec::Mf(d) => Ok((d.decode(data, &mut out.float)?, None)),
         }
     }
 
+    /// A Media Foundation track's next block: the next packet decoded (the decoder may hold some back, so
+    /// blocks follow on from the first packet's position), then what it still holds at the end. `probing`:
+    /// a change of the output format is taken, not refused.
+    fn step_mf(&mut self, out: &mut Out, probing: bool) -> Result<Step> {
+        let rate = self.info.rate.max(1) as i64;
+        let file = self.file.as_mut().unwrap();
+        self.buf.clear();
+        // the packet, its position (samples at the output rate) and the samples to drop at its end
+        let mut drop = 0i64;
+        let pos: Option<i64> = match &mut self.reader {
+            Reader::Frames(f) => {
+                let in_rate = f.rate.max(1) as i64;
+                f.read(file, &mut self.buf)?.map(|p| p * rate / in_rate)
+            }
+            Reader::Mp4 { track, next } => match track.samples.get(*next).copied() {
+                Some(s) => {
+                    *next += 1;
+                    mp4::read_sample(file, &s, &mut self.buf)?;
+                    Some((s.pts as i128 * rate as i128 / track.timescale.max(1) as i128) as i64)
+                }
+                None => None,
+            },
+            Reader::Mkv { m, walker, delay, .. } => match walker.read(file, m, &mut self.buf)? {
+                Some(f) => {
+                    let t = f.time as i128 - *delay as i128;
+                    let pos = (t * rate as i128 + 500_000_000).div_euclid(1_000_000_000) as i64;
+                    if f.discard > 0 {
+                        // DiscardPadding: the end of this block's samples is not played
+                        drop = ((f.discard as i128 * rate as i128 + 500_000_000) / 1_000_000_000) as i64;
+                    }
+                    Some(pos)
+                }
+                None => None,
+            },
+            _ => unreachable!(),
+        };
+        // the packet's start counted on from the first packet (unless it is more than two packets away)
+        let pos = pos.map(|p| match self.mf_in {
+            Some(e) if (p - e).abs() <= 2 * self.mf_spf.max(1) => e,
+            _ => p,
+        });
+        if let Some(p) = pos {
+            self.mf_in = Some(p + self.mf_spf);
+            if drop > 0 {
+                self.limit = Some(p + self.mf_spf - drop);
+            }
+        }
+        let Dec::Mf(d) = &mut self.dec else { unreachable!() };
+        let base = out.float.len();
+        let (start, n) = match pos {
+            Some(p) => {
+                // the first packet places the stream (where the decoder's first output sample belongs); a gap of
+                // more than two packets (damage, a lost frame) places it again
+                let p = p + d.advance();
+                let at = match self.known_end {
+                    Some(e) if (p - e).abs() <= 2 * self.mf_spf.max(1) => e,
+                    _ => p,
+                };
+                let n = d.decode(&self.buf, &mut out.float).unwrap_or_else(|_| {
+                    out.float.truncate(base);
+                    0
+                });
+                (at, n)
+            }
+            None => {
+                if self.drained {
+                    return Ok(Step::End);
+                }
+                self.drained = true;
+                let at = self.known_end.unwrap_or(0);
+                (at, d.drain(&mut out.float).unwrap_or(0))
+            }
+        };
+        if d.changed && !probing {
+            return Err("the sound stream changed its format midway (not supported)".into());
+        }
+        let ch = self.info.channels.max(1) as usize;
+        if out.float.len() != base + n * ch {
+            // a block that does not fill whole frames of the known channel count
+            out.float.truncate(base);
+            self.known_end = Some(start);
+            return Ok(Step::Again);
+        }
+        self.known_end = Some(start + n as i64);
+        let mut keep = n;
+        if let Some(l) = self.limit {
+            keep = (l - start).clamp(0, n as i64) as usize;
+            out.float.truncate(base + keep * ch);
+        }
+        if keep == 0 {
+            return Ok(Step::Again);
+        }
+        Ok(Step::Block(Block { pos: start, frames: keep }))
+    }
+
     fn step(&mut self, out: &mut Out) -> Result<Step> {
+        if matches!(self.dec, Dec::Mf(_)) {
+            return self.step_mf(out, false);
+        }
         let ch = self.info.channels;
         let rate = self.info.rate as i64;
         match &mut self.reader {
@@ -625,7 +913,7 @@ impl Track {
                         }
                         Ok(Step::Again)
                     }
-                    Dec::Pcm(_) => Ok(Step::End),
+                    Dec::Pcm(_) | Dec::Mf(_) => Ok(Step::End),
                 }
             }
             Reader::Mkv { m, walker, delay, .. } => {
@@ -686,6 +974,7 @@ impl Track {
                     Err(_) => Ok(Step::Again),
                 }
             }
+            Reader::Frames(_) => unreachable!(),
         }
     }
 
@@ -696,7 +985,20 @@ impl Track {
         let target = (seconds.max(0.0) * rate) as i64;
         self.ready.clear();
         self.unplaced.clear();
+        let mf_back = if let Dec::Mf(d) = &mut self.dec {
+            d.flush();
+            self.drained = false;
+            self.mf_in = None;
+            self.mf_back
+        } else {
+            0
+        };
         match &mut self.reader {
+            Reader::Frames(f) => {
+                let file = self.file.as_mut().unwrap();
+                let t = (seconds.max(0.0) * f.rate as f64) as i64;
+                f.seek(file, t, mf_back)?;
+            }
             Reader::Wav { w, at } => {
                 let fb = w.frame_bytes();
                 *at = (target as u64 * fb).min(w.len);
@@ -769,7 +1071,7 @@ impl Track {
                     t -= OPUS_PREROLL * ts / 48_000;
                 }
                 let by_time = track.samples.partition_point(|s| s.pts <= t).saturating_sub(1);
-                *next = by_time.min(at.saturating_sub(track.roll as usize));
+                *next = by_time.min(at.saturating_sub(track.roll as usize)).saturating_sub(mf_back as usize);
             }
         }
         self.known_end = None;
@@ -1075,6 +1377,43 @@ mod tests {
         p[d..d + 2].copy_from_slice(&0u16.to_be_bytes());
         let (_, q, first) = decode_all(&p);
         assert_eq!((first, q == b), (-120, true));
+    }
+
+    #[test]
+    fn aac_and_mp3_without_media_foundation_are_refused_plainly() {
+        use crate::mutate::S64;
+        // the test-only switch: Media Foundation looks missing (as on a Windows N edition) to this thread
+        mf::pretend_missing(true);
+        for f in &S64[14..21] {
+            let e = Track::open(Box::new(Cursor::new(f.to_vec()))).err().expect("refused");
+            assert!(e.contains("Media Feature Pack"), "{e}");
+        }
+        assert!(Track::open(Box::new(Cursor::new(S64[1].to_vec()))).is_ok(), "FLAC does not need it");
+        mf::pretend_missing(false);
+        for f in &S64[14..21] {
+            let (t, s, _) = decode_all(f);
+            assert!(t.info.float && !s.is_empty() && s.iter().all(|v| v.is_finite()));
+        }
+    }
+
+    #[test]
+    fn aac_and_mp3_files_play_as_sound_files() {
+        let fx = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures");
+        for name in ["s64.mp3", "s64-8k.mp3", "s64.aac", "s64-aac.m4a", "s64-aac6.mka", "s64-mp3.mp4", "s64-mp3.mka"] {
+            assert!(is_sound_file(&fx.join(name)), "{name}");
+        }
+        // an MP3 after junk is found by its name
+        let mut junk = vec![0x37u8; 3000];
+        junk.extend_from_slice(crate::mutate::S64[17]);
+        // (in the repository's git-ignored work folder, overwritten each run)
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("work").join("test-files");
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join("junk.mp3");
+        std::fs::write(&p, &junk).unwrap();
+        assert!(is_sound_file(&p));
+        let (_, a, _) = decode_all(&junk);
+        let (_, b, _) = decode_all(crate::mutate::S64[17]);
+        assert_eq!(a, b);
     }
 
     #[test]

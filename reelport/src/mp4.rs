@@ -417,6 +417,8 @@ fn parse_sound_entry(kind: [u8; 4], entry: &[u8], t: &mut Track) -> Result<()> {
     let config: &[u8; 4] = match &kind {
         b"fLaC" => b"dfLa",
         b"Opus" => b"dOps",
+        // AAC and MP3 (and other MPEG-4 Systems audio): the object type in the esds box
+        b"mp4a" => b"esds",
         _ => return Ok(()),
     };
     let mut e = Cur::new(entry);
@@ -433,7 +435,15 @@ fn parse_sound_entry(kind: [u8; 4], entry: &[u8], t: &mut Track) -> Result<()> {
         _ => 0,
     })?;
     let rest = &entry[e.p..];
-    let Some(body) = first(rest, config)? else {
+    // QuickTime files put esds inside a 'wave' box
+    let body = match first(rest, config)? {
+        Some(b) => Some(b),
+        None => match first(rest, b"wave")? {
+            Some(w) => first(w, config)?,
+            None => None,
+        },
+    };
+    let Some(body) = body else {
         return Err(format!("damaged file: a {} track has no {} box", fourcc(&kind), fourcc(config)));
     };
     t.config = Some((*config, body.to_vec()));
