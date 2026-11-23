@@ -2,7 +2,7 @@
 
 A media library for playing sound and video on Windows without FFmpeg, for Latheport 2.0.
 
-**Status: M6 stage 6, four video codecs in three containers, and six sound codecs.** reelport plays **H.264, HEVC, AV1 and VP9 video
+**Status: M6 stage 7, four video codecs in three containers, and nine sound codecs.** reelport plays **H.264, HEVC, AV1 and VP9 video
 in MP4, Matroska (.mkv) and WebM**: its own MP4 and Matroska readers, its own H.264, HEVC, AV1 and VP9 bookkeeping,
 and
 
@@ -24,9 +24,9 @@ reelport reads and decodes sound itself:
   with its channel mask), native FLAC (with or without an ID3 tag in front), Ogg (RFC 3533: pages checked by
   their CRC, packets across pages, damaged pages skipped, seeking by bisection on the granule position) with
   Vorbis, FLAC or Opus (RFC 7845: pre-skip, end trimming by the last granule position, output gain, seeking
-  80 ms early), MP3 and ADTS AAC files, and the sound tracks of Matroska/WebM (FLAC, Vorbis, Opus, PCM, AAC,
-  MP3; CodecDelay, SeekPreRoll and DiscardPadding are honoured) and MP4 (FLAC, Opus, AAC, MP3; the edit list's
-  start and end are honoured).
+  80 ms early), MP3, ADTS AAC, AC-3, E-AC-3 and DTS files, and the sound tracks of Matroska/WebM (FLAC, Vorbis,
+  Opus, PCM, AAC, MP3, AC-3, E-AC-3, DTS; CodecDelay, SeekPreRoll and DiscardPadding are honoured) and MP4
+  (FLAC, Opus, AAC, MP3, AC-3, E-AC-3, DTS; the edit list's start and end are honoured).
 - **Decoders**: PCM; FLAC from RFC 9639 (every subframe type, fixed orders 0 to 4, linear prediction of orders
   1 to 32, wasted bits, the three stereo decorrelations, 4 to 32 bits, 1 to 8 channels, CRC-8 and CRC-16
   checked); Vorbis I from the Xiph.Org specification (floor 1, residues 0 to 2, coupling, inverse MDCT through
@@ -35,7 +35,8 @@ reelport reads and decodes sound itself:
   120 ms a packet), the mode transitions with their redundant frames, and up to 8 channels in channel mapping
   families 0 and 1 (Vorbis order, given out in WAVE order). Floor 0 Vorbis streams and Opus mapping families
   other than 0 and 1 (ambisonics, unnamed channels) are refused. AAC and MP3 are decoded by Windows Media
-  Foundation (see below). AC-3 and DTS are not decoded yet.
+  Foundation (see below). AC-3, E-AC-3 and the DTS core are decoded by reelport's own decoders, written from the
+  ETSI standards (see below).
 - **Accuracy**: PCM and FLAC are bit-exact with FFmpeg's decoders and Vorbis is within 3.6e-7 of full scale
   (SNR 135.7 dB or better) over 118 test files, whole and after a seek. Opus against FFmpeg's libopus decoder
   (float output) on 56 files made with FFmpeg's libopus encoder (every mode, bandwidth and frame size, mono,
@@ -61,9 +62,10 @@ reelport reads and decodes sound itself:
   PreSkip field, which is informative there) decides where the sound starts and ends, a track with no edit list
   ends where its last sample's duration says, and a seek starts as far back as the `roll` sample group asks
   (or 80 ms, whichever is earlier).
-- **Damaged files**: 20000 damaged copies of 21 small sound files (WAV, FLAC, Ogg, Matroska, WebM, MP4, MP3,
-  ADTS; six of them Opus, seven AAC or MP3) decode, seek and play through the mixer and resampler with no crash,
-  no lost samples, no leak and none slower than 2 s (13000 played to the end, 7000 refused with a message).
+- **Damaged files**: 20000 damaged copies of 29 small sound files (WAV, FLAC, Ogg, Matroska, WebM, MP4, MP3,
+  ADTS, AC-3, E-AC-3, DTS; six of them Opus, seven AAC or MP3, eight AC-3, E-AC-3 or DTS) decode, seek and play
+  through the mixer and resampler with no crash, no lost samples, no leak and none slower than 2 s (13539 played
+  to the end, 6461 refused with a message).
 - **Playback**: the sound is mixed to the device's channels (centre and surrounds folded in at -3 dB, LFE
   dropped when the device has none) and resampled to the device's rate by a polyphase windowed-sinc filter
   (flat to 0.01 dB up to 20 kHz between 44.1 and 48 kHz, aliases below -90 dB), then written into the WASAPI
@@ -154,6 +156,89 @@ played.
 - **Wanted downloads** to test more: the ISO/IEC 14496-26 AAC conformance bitstreams (HE-AAC v1 and v2 among
   them), an HE-AAC encoder (FFmpeg built with libfdk_aac), and ISO/IEC 11172-3, 13818-3, 14496-3 and 14496-1.
 
+### AC-3, E-AC-3 and DTS
+
+reelport decodes these itself, from ETSI TS 102 366 V1.4.1 (AC-3, E-AC-3 in its Annex E, their MP4 boxes in
+Annex F) and ETSI TS 102 114 V1.6.1 (DTS Coherent Acoustics, its MP4 boxes in Annex E). Every table is generated
+from the standards' text by `tools/ac3_tables.py` and `tools/dts_tables.py`, each one checked as it is read
+(sizes, Huffman books prefix-free and complete, block codes against the standard's rule). No other decoder's
+source was read; FFmpeg was used only as a program, to make test files and to compare against.
+
+| Format | Files and containers | Decoded |
+|---|---|---|
+| AC-3 | .ac3 (big- or little-endian), MP4 (`ac-3`, `dac3`), Matroska (`A_AC3`) | every channel mode (1+1 to 3/2) with LFE, 32, 44.1 and 48 kHz, 32 to 640 kbit/s, coupling with phase flags, rematrixing, block switching, dither, dynamic range (`dynrng`) and dialogue normalization, CRC-checked |
+| E-AC-3 | .eac3/.ec3, MP4 (`ec-3`, `dec3`), Matroska (`A_EAC3`) | independent substream 0 with its dependent substreams (up to 7.1 by `chanmap`), frames of 1, 2, 3 or 6 blocks, AHT, spectral extension, enhanced coupling, the frame exponent strategies, mixing and informational metadata read past; other programmes skipped |
+| DTS | .dts (16-bit and 14-bit forms, either byte order), MP4 (`dtsc`, `dtsh`, `dtsl`, `dtse`; `mp4a` with object types 0xA9 to 0xAC), Matroska (`A_DTS`) | the core: 1 to 5 channels and LFE (AMODE 0 to 9), 8 to 48 kHz, every core bit rate, Huffman, block and plain codes, transients, joint intensity, sum/difference, both synthesis filters, LFE interpolation, dynamic range and dialogue normalization; XCh, X96, XXCH and DTS-HD extension substreams are skipped, so the core of a DTS-HD stream plays |
+
+- **Output**: the stream's own layout in WAVE order (an E-AC-3 dependent substream's Lrs/Rrs are back left and
+  right, Lc/Rc front left and right of centre). A device with six speakers or fewer gets substream 0 alone
+  (E.2.8.2); a stereo or mono device gets AC-3's Lo/Ro downmix of clause 6.8 with the stream's centre and
+  surround levels (the LFE added at E-AC-3's `lfemixlevcod` when the stream gives one), normalized so it cannot
+  clip. Other DTS layouts go through the player's mixer.
+- **Damage**: an AC-3 or E-AC-3 frame whose CRC fails (crc1, crc2) or that cannot be parsed is concealed (the
+  last good block repeated and halved each block) and counted; a DTS frame without its DSYNC words, or with
+  impossible side information, is replaced by silence and counted (the DTS core carries no checksum over its
+  audio).
+- **Duration and seeking** in the raw files: the frames are indexed at open for the first 8 MB (about 2.5 minutes
+  of 448 kbit/s AC-3, 43 s of 1536 kbit/s DTS), past that the duration is estimated from the average frame size;
+  a seek decodes from one frame before the target, so the transform's overlap is right at the target.
+- **Refused with a message**: DTS that uses ADPCM prediction or high-frequency vector quantization (their code
+  books, D.10.1 and D.10.2, are not printed in TS 102 114: such a stream is refused at open, or decoding stops
+  at the first frame that needs them), DTS-HD without a core, DTS AMODE 10 and above, E-AC-3 at half sample
+  rates (`fscod` 3, reserved in this version), and AC-3 or DTS carried in a WAV file (the S/PDIF form).
+- **Errors in the standards' tables, as printed**, found while generating them: Table D65 of TS 102 114 lacks
+  the codes of levels 31, -31, 32 and -32 (a code in their place is treated as damage), Table D129 prints level
+  37 twice (the second is -37), and Table V.7 prints 47 for 147. The DTS synthesis filter's output scale is not
+  stated (clause C.3.6): 2^7.5 makes a decoded file as loud as its source (measured 2^7.499).
+- **Accuracy** against FFmpeg 9.0.1's ac3, eac3 and dca decoders, both with dynamic range control off, on 74
+  files made with FFmpeg's ac3, eac3 and dca encoders (pass marks set before the run: SNR 90 dB or more, the
+  largest difference 2^-14 of full scale or less, the same length). FFmpeg's AC-3 and E-AC-3 encoders turn dither
+  on, and each decoder draws its own random dither, so the judged files are copies with dither turned off
+  (`sound undither`, CRCs remade); the files as made agree to 14.6 to 69.0 dB, the dither's level.
+
+  | Group | Files | Passed | Worst SNR | Largest difference |
+  |---|---|---|---|---|
+  | AC-3, 10 channel modes with and without LFE | 10 | 10 | 100.7 dB | 1.3e-5 |
+  | AC-3 at 44.1 and 32 kHz | 4 | 4 | 100.9 dB | 1.2e-5 |
+  | AC-3 32 to 640 kbit/s | 5 | 5 | 101.8 dB | 8.8e-6 |
+  | AC-3 coupling off and on | 4 | 4 | 102.2 dB | 1.4e-5 |
+  | AC-3 dialogue normalization -21 dB | 1 | 1 | 100.7 dB | 1.2e-5 |
+  | E-AC-3, 6 channel modes | 6 | 6 | 101.1 dB | 1.2e-5 |
+  | E-AC-3 at 44.1 and 32 kHz, 48 to 1024 kbit/s, coupling off and on | 7 | 7 | 102.6 dB | 1.2e-5 |
+  | E-AC-3 7.1 with a dependent substream (rear and wide) | 2 | 2 | 103.1 dB | 1.2e-5 |
+  | DTS, 1 to 5.1 channels | 5 | 5 | 114.2 dB | 2.0e-6 |
+  | DTS at 8 to 44.1 kHz | 8 | 8 | 112.8 dB | 2.1e-6 |
+  | DTS 384 to 1536 kbit/s | 2 | 2 | 113.3 dB | 1.9e-6 |
+  | AC-3, E-AC-3 and DTS in MP4, Matroska and .mka | 9 | 9 | 100.7 dB | 1.2e-5 |
+  | AC-3 little-endian; DTS 16-bit little-endian, 14-bit either order | 7 | 7 | 103.9 dB | 1.2e-5 |
+  | DTS with DTS-HD extension substreams after each frame | 2 | 2 | 114.2 dB (identical to the core alone) | 2.0e-6 |
+  | DTS with ADPCM, AC-3 in a WAV file (must be refused) | 2 | 2 refused | | |
+
+  0 failed; 1 not tested (FFmpeg's DTS encoder does not make mono at 128 kbit/s). The 7.1 programmes are made
+  from two FFmpeg streams (`sound eac3dep`: the second made a dependent substream) and each channel is compared
+  with FFmpeg's decoding of the substream it comes from; FFmpeg's own decoding of the whole programme agrees on 6
+  of the 8 channels and gives out silence and a copy of the back left channel for the other two. Durations: all
+  72 files report a duration within one frame of what plays (worst 0.7 ms). Seeks: 6 of 6 (raw, MP4 and
+  Matroska) match FFmpeg at the target, 104.2 dB or better. The stereo downmix equals clause 6.8 applied to the
+  5.1 output within 3.6e-8 (FFmpeg's own downmix of the same file: 71.3 dB). A file with dialogue normalization
+  at -21 dB plays 10.00 dB quieter than with it off. Controls that must fail do: the output one sample late (72
+  of 72), two channels swapped (68 of 68), a broken exponent step (37 of 37), coupling coordinates broken (20 of
+  20 files that use coupling), the wrong DTS synthesis filter (15 of 15), and one flipped bit in a frame is
+  caught by the CRC (37 of 37).
+- **Speed** (one core, 30 s of 5.1 at 48 kHz, taking turns with FFmpeg -threads 1, medians of 5): AC-3 448
+  kbit/s 327 times real time (FFmpeg 711), E-AC-3 448 kbit/s 335 (FFmpeg 711), DTS 1536 kbit/s 223 (FFmpeg 325).
+- **Not checked against another decoder**, because no encoder here writes them: E-AC-3 spectral extension,
+  enhanced coupling, AHT and frames of 1, 2 or 3 blocks (FFmpeg's E-AC-3 encoder writes 6-block frames without
+  them), and DTS joint intensity, sum/difference, transients, Huffman-coded scale factors and dynamic range
+  coefficients (FFmpeg's DTS encoder uses none of them). They are decoded as the standards say, and tested
+  only by the damaged-file loop (no crash).
+- **Gaps**: DTS ADPCM and high-frequency VQ (refused, above); DTS termination frames with a partial subsubframe;
+  DTS's embedded downmix coefficients are not used (the player's mixer folds DTS down); E-AC-3 substreams of
+  other programmes are skipped; only DTS-HD's core plays (no XLL, XBR, X96 or LBR).
+- **Wanted downloads** to test more: the D.10.1 and D.10.2 code books (in an earlier edition of ETSI TS 102 114,
+  such as V1.2.1, or from DTS); E-AC-3 streams with spectral extension, AHT, enhanced coupling and short frames
+  (Dolby's or ATSC's test streams); DTS streams with XCh and with DTS-HD from a disc or DTS's test set.
+
 ### Measured (M6: sound files against VLC 3.0.24)
 
 Host A (PyInstaller + PySide6) launched with the file, against VLC 3.0.24 with its own settings, taking turns, 3
@@ -170,6 +255,10 @@ runs each; what reaches the speakers is read by WASAPI loopback capture (medians
 | MP3 CBR 44.1 kHz, 192 kbit/s | 151 ms (VLC 371) | 0.9 % (VLC 1.9) | 20.4 MB (VLC 19.2) | 18 ms (VLC 57) |
 | MP3 VBR 44.1 kHz (LAME -q:a 2) | 162 ms (VLC 385) | 0.9 % (VLC 1.3) | 20.2 MB (VLC 19.0) | 17 ms (VLC 241) |
 | AAC-LC in ADTS 44.1 kHz, 160 kbit/s | 183 ms (VLC 344) | 0.9 % (VLC 1.4) | 21.0 MB (VLC 19.0) | 41 ms (VLC 857) |
+| AC-3 5.1 48 kHz, 448 kbit/s (.ac3) | 154 ms (VLC 336) | 0.7 % (VLC 2.1) | 20.0 MB (VLC 19.9) | 24 ms (VLC 38) |
+| AC-3 5.1 48 kHz, 448 kbit/s in Matroska | 157 ms (VLC 337) | 0.7 % (VLC 2.0) | 20.1 MB (VLC 20.0) | 23 ms (VLC 22) |
+| E-AC-3 5.1 48 kHz, 448 kbit/s in MP4 | 150 ms (VLC 335) | 0.7 % (VLC 1.4) | 20.2 MB (VLC 19.8) | 18 ms (VLC 64) |
+| DTS 5.1 48 kHz, 1536 kbit/s (.dts) | 196 ms (VLC 343) | 0.9 % (VLC 2.3) | 20.5 MB (VLC 21.3) | 28 ms (VLC 30) |
 
 Memory is a tie within 1.4 MB (reelport's figure is the whole host process, Python and Qt included). The Opus rows
 were measured the same way later (M6 stage 5, same controls, all passing); a seek in Opus decodes from 80 ms
@@ -186,6 +275,11 @@ tone is heard 23 ms later after the start and after every seek; beyond that its 
 same as the M4A file's and its start 12 ms longer. A first run of this scorecard found ADTS seeks taking 634 ms: the duration had been
 estimated from the first frame's size (8.4 s for a 30 s file) and the player held seeks to it; frames are now
 counted at open (see Duration above).
+
+The AC-3, E-AC-3 and DTS rows (M6 stage 7, same method and controls, all 6 passing) are played by reelport's own
+decoders; reelport uses a third to a half of VLC's CPU on each, memory is within 0.8 MB of VLC's, and the
+Matroska and DTS seeks are a tie (within 2 ms). The DTS file starts 40 to 45 ms later than the AC-3 files (not
+looked into yet).
 
 ## Matroska and WebM
 
