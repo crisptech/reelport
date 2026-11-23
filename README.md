@@ -2,8 +2,8 @@
 
 A media library for playing sound and video on Windows without FFmpeg, for Latheport 2.0.
 
-**Status: M6 stage 8b, four video codecs in three containers, nine sound codecs, speed with the pitch kept, an equalizer, a session interface for hosts and a Python package.** reelport plays **H.264, HEVC, AV1 and VP9 video
-in MP4, Matroska (.mkv) and WebM**: its own MP4 and Matroska readers, its own H.264, HEVC, AV1 and VP9 bookkeeping,
+**Status: M6 stage 9a, four video codecs in four containers, nine sound codecs, speed with the pitch kept, an equalizer, a session interface for hosts and a Python package.** reelport plays **H.264, HEVC, AV1 and VP9 video
+in MP4, Matroska (.mkv) and WebM, and H.264 in AVI**: its own MP4, Matroska and AVI readers, its own H.264, HEVC, AV1 and VP9 bookkeeping,
 and
 
 - decoding on the graphics card through Direct3D 11 video (D3D11VA), the decoded pictures staying on the card
@@ -345,9 +345,77 @@ rock preset and 108 with both (stage 8's splicing: 475, 558, 633 and 289; the vo
 much per hop). Playing a FLAC file in real time (whole process, % of one core, 4 turns each, taking turns): 0.15
 % at 1x (VLC 2.37), 0.84 % at 2x (VLC 3.72), 0.28 % with the rock preset (VLC 2.38) and 0.96 % at 2x with it
 (VLC 3.70); a 1080p30 H.264 file at 2x: 3.9 % (VLC 9.1), 641 to 642 frames shown and 1 dropped in each turn
-(stage 8: 3.3 %, none dropped). VLC's
+(stage 8: 3.3 %, none dropped; stage 9a: none dropped, see below). VLC's
 figures include its Qt interface; reelport's are a Python process playing through the package, with no window
 for the sound file.
+
+### Stage 9a: no dropped pictures at any speed, the clock on time at 0.25x
+
+H.264 1080p30 played through the Python package (hidden window, 11 s, fresh process each run), 4 turns per speed
+taking turns with the stage 8b library (frames shown / dropped in each turn):
+
+| Speed | 0.25x | 0.5x | 1x | 1.5x | 2x | 4x |
+|---|---|---|---|---|---|---|
+| Stage 8b | 81 / 0 | 162 / 0 | 322 / 0 | 483 / 0 | 636 to 644 / 1 | 819 to 880 / 406 to 467 |
+| Now | 81 / 0 | 161 to 162 / 0 | 322 to 323 / 0 | 483 to 485 / 0 | 644 to 645 / 0 | 1287 to 1289 / 0 |
+
+Three causes were fixed: the first block of sound after a start counted as an onset, so the first hop played at
+1x and the next at 3x (the clock jumped and a picture was passed at 2x); the render loop's waits were in media
+time, so at 4x it slept four times too long; and when a wait for the vertical blank overran by a refresh, two
+pictures were due at once and only the newer one was shown (one that is less than a frame late is now shown and
+the next follows at the next refresh). Test flags bring each back (`TEST_START_ONSET`, `TEST_MEDIA_PACING`,
+`TEST_SHOW_NEWEST`, with `TEST_LATE_WAKE` to make the overrun happen on cue): all three together drop the stage
+8b picture at 2x again in 4 of 4 turns, and the old waits drop 66 to 89 pictures at 4x.
+
+What is heard against what the sound clock reads, on the click signal (median / worst): 0.25x +0.04 / -0.52 ms
+(stage 8b: -14.33 / -24.54), 0.5x +0.09 / -0.60 (+0.02 / -3.98), 1.5x to 4x unchanged (within 0.62 ms). The
+stretcher's frames on the nominal time line put its drift back to 0 at once instead of 0.9 of a hop at a time;
+`dsp.exe --old-clock` (the stage 8b accounting) gives -14.33 / -24.54 again.
+
+## AVI
+
+The AVI reader is written from Microsoft's AVI RIFF File Reference (AVIMAINHEADER, AVISTREAMHEADER, AVIOLDINDEX,
+AVISUPERINDEX, AVISTDINDEX, BITMAPINFOHEADER, WAVEFORMATEX and WAVEFORMATEXTENSIBLE, MPEGLAYER3WAVEFORMAT). It
+reads classic AVI (one RIFF list, the `idx1` index, offsets from the `movi` list or from the file's start) and
+OpenDML (the `AVIX` lists after the first, each stream's `indx` super index with its standard or field index
+chunks, the `dmlh` frame count), so files over 1 GB and over 4 GB play and seek.
+
+- **Video**: H.264 (`H264`, `X264`, `AVC1` and the other common codes), Annex B byte streams or length-prefixed,
+  decoded on the graphics card. AVI keeps only decoding times, so the presentation times are worked out from
+  each picture's order count from the last IDR picture (B-frames and packed streams play in the right order).
+  MPEG-4 Part 2 (DivX, Xvid and the like) is recognised and named, and refused with a message: its decoder comes
+  with milestone M12. Other video codecs are named in the message.
+- **Sound**: PCM (8 to 32 bits, floats, WAVEFORMATEXTENSIBLE with its channel mask), MP3 (CBR and VBR, the
+  `nBlockAlign` 1152 convention for VBR, chunks that do not follow the frames), AC-3, DTS, and AAC raw (one
+  access unit a chunk, the AudioSpecificConfig from the format's extra data) or in ADTS frames. Every sound
+  stream is a track, named from its `strn` chunk; `rp_select_track` switches between them.
+- **Indexes**: a file without `idx1`, or with one cut short, is read by walking the `movi` lists (into `rec `
+  lists, past damaged chunk headers), and `rp_media_json` says so in its `note` ("no index: rebuilt by scanning
+  the movi list (308 chunks)"). Entries listed out of file order are put back in order, an index that points at
+  the wrong places is not used, and every chunk read is checked against the stream and size its header gives.
+- **Seeking** lands on the last keyframe at or before the target (from the index's keyframe flags, or from the
+  data itself when the index was rebuilt); the duration comes from the stream headers and the chunk counts.
+- **Damaged files**: the headers' sizes, counts and rates are checked before anything is allocated by them (a
+  header list over 16 MB, more than 64 streams or 4 million chunks, a format over 1 MB or index chunks over
+  256 MB are refused). 20000 damaged copies of 12 test files went through the reader, the video packets and the
+  sound decoders: 0 crashes, at most 2.3 MB held by any one case.
+
+### Checked against FFmpeg
+
+On 20 small files made with FFmpeg and from the reference (H.264 with B-frames and each sound codec, two named
+sound tracks, no index, a cut or half index, two index entries swapped, OpenDML with standard and with field
+indexes, MPEG-4 Part 2) and two OpenDML files of 1.2 GB (2 RIFF lists) and 4.4 GB (5 RIFF lists):
+
+- Video: 3040 of 3040 frames of the small files and 700 of 700 checked in the big ones (from the start and past
+  every RIFF list boundary) are bit-exact with FFmpeg's, in FFmpeg's order; packet counts and keyframe flags are
+  FFmpeg's on every file (12000 and 21600 packets in the big ones); 264 seeks land on the right keyframe.
+- Sound: PCM is bit-exact on 12 of 12 tracks (and in 9 windows across the RIFF boundaries of the big files);
+  AAC (raw and ADTS) 136.1 dB SNR, MP3 81.5 to 82.1 dB (max 3.1e-5), AC-3 5.1 109.6 dB with dither off, DTS
+  118.7 dB, each identical to reelport decoding the stream FFmpeg copies out.
+- Durations are within one video frame of FFmpeg's on every file; the index variants give the same packets and
+  sound as the whole file.
+- FFmpeg puts the first picture of these files at 66.7 ms (it adds the reorder delay); reelport puts it at 0,
+  the IDR picture's own time, with the sound starting at 0 in both.
 
 ## Matroska and WebM
 
@@ -690,7 +758,8 @@ development: `pip install -e python` and `pytest` in `python\` (the tests play t
 ## Requirements
 
 Windows 10 or 11 with Direct3D 11. 8-bit 4:2:0 H.264, 8- and 10-bit 4:2:0 HEVC, AV1 Main or VP9, frame pictures (no
-interlaced video), in MP4 files that are not fragmented or in Matroska and WebM files. For decoding on the
+interlaced video), in MP4 files that are not fragmented or in Matroska and WebM files; H.264 in AVI files
+(classic and OpenDML). For decoding on the
 graphics card: H.264 and HEVC decoding through Direct3D 11 with the short slice format, AV1 profile 0 decoding,
 VP9 profile 0 and 10-bit profile 2 decoding (NVIDIA and Intel tested). The software decoder needs a 64-bit x86 processor for its vector code (it has scalar
 code for anything else). Without a sound device the clock falls back to the system timer. AAC and MP3 need
@@ -731,7 +800,13 @@ quality check for Opus decoders, written in Python (NumPy). `sound.exe opusbit I
 [--inv|--no-inv]` decodes an RFC 8251 test vector and checks its final range values, and
 `tools\opus_vectors.py [VECTOR_DIR]` runs all 12 vectors with their controls (default directory
 `work\specs\opus-testvectors\unpacked\opus_newvectors`, results in `work\opusvec\`). Opus's tables are generated
-from RFC 6716 by `tools\opus_tables.py`. See [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+from RFC 6716 by `tools\opus_tables.py`. `SOUND_TRACK=N` picks the sound track `sound.exe` decodes by its number
+(MP4 track ID, Matroska TrackNumber, AVI stream number). `avi.exe probe|packets|seeks|fuzz FILE ...` shows how
+an AVI file is read (its streams, index and note), its video packets in the player's order, where seeks land,
+and runs the AVI fuzz (`fuzz FILE CASES [--seed X] [--cap-mb M] [--fault alloc]`, exit 4 when a case holds more
+memory than the cap). `dsp.exe --old-clock` and `--start-onset` are the stage 8b stretcher's clock accounting
+and start, the controls of the sync and dropped-picture checks. See
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
 
 ## License
 
