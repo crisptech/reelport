@@ -77,12 +77,26 @@ pub struct Track {
     /// The roll distance of the track's 'roll' sample group (AudioRollRecoveryEntry, as a positive number of
     /// samples): how many samples before a seek target decoding starts. 0 without one.
     pub roll: u32,
+    /// The media header's language (ISO 639-2/T, three letters; empty when unset) and the track's name
+    /// (udta/name, as QuickTime and FFmpeg write it; empty without one).
+    pub language: String,
+    pub name: String,
+    /// The tracks this one's tref/chap points to: the chapter titles' text track.
+    pub chapter_refs: Vec<u32>,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct Movie {
     pub timescale: u32,
     pub tracks: Vec<Track>,
+    /// The movie header's duration, seconds (0 when unset).
+    pub duration: f64,
+    /// The iTunes-style metadata list (moov/udta/meta/ilst): text items under common names (TITLE, ARTIST,
+    /// ...), others under their four characters.
+    pub tags: Vec<(String, String)>,
+    /// Chapters: from the chapter text track (tref/chap, QuickTime) when there is one, otherwise from the
+    /// Nero chpl box in moov/udta. Ends are the next chapter's start, the last one's the movie's end.
+    pub chapters: Vec<crate::media::Chapter>,
 }
 
 impl Track {
@@ -176,7 +190,12 @@ pub fn read<R: Read + Seek>(r: &mut R) -> Result<Movie> {
                 if read_at(r, pos + header, &mut moov)? != moov.len() {
                     return Err("damaged file: the movie box is cut off".into());
                 }
-                return parse_moov(&moov, len);
+                let mut movie = parse_moov(&moov, len)?;
+                // titles from the chapter text track; a damaged one leaves the chpl chapters (or none)
+                if let Some(ch) = text_chapters(r, &movie) {
+                    movie.chapters = ch;
+                }
+                return Ok(movie);
             }
             b"moof" => return Err("fragmented MP4 files are not supported yet".into()),
             _ => {}
@@ -325,11 +344,129 @@ pub fn parse_moov(moov: &[u8], file_len: u64) -> Result<Movie> {
     let (v, _) = c.full()?;
     c.skip(if v == 1 { 16 } else { 8 })?;
     let timescale = c.u32()?;
-    let mut movie = Movie { timescale, tracks: Vec::new() };
+    let duration = if v == 1 { c.u64()? } else { c.u32()? as u64 };
+    let mut movie = Movie { timescale, tracks: Vec::new(), ..Default::default() };
+    if timescale > 0 && duration != u64::MAX && (v == 1 || duration != u32::MAX as u64) {
+        movie.duration = duration as f64 / timescale as f64;
+    }
     for trak in children(moov, b"trak")? {
         movie.tracks.push(parse_trak(trak, timescale, file_len)?);
     }
+    // optional boxes: a damaged one gives no tags or chapters, it does not refuse the movie
+    if let Ok(Some(udta)) = first(moov, b"udta") {
+        movie.tags = ilst_tags(udta).unwrap_or_default();
+        movie.chapters = chpl_chapters(udta, movie.duration).unwrap_or_default();
+    }
     Ok(movie)
+}
+
+/// The language code packed in a media header: three 5-bit letters, each plus 0x60 (14496-12 8.4.2.3).
+fn language(code: u16) -> String {
+    let s: String = [(code >> 10) & 31, (code >> 5) & 31, code & 31].iter().map(|&c| (c as u8 + 0x60) as char).collect();
+    if s.bytes().all(|b| b.is_ascii_lowercase()) { s } else { String::new() }
+}
+
+/// Common names of the iTunes-style items (as Vorbis comments and Matroska tags name them).
+fn ilst_name(k: &[u8; 4]) -> String {
+    match k {
+        b"\xa9nam" => "TITLE",
+        b"\xa9ART" => "ARTIST",
+        b"aART" => "ALBUM_ARTIST",
+        b"\xa9alb" => "ALBUM",
+        b"\xa9day" => "DATE",
+        b"\xa9cmt" => "COMMENT",
+        b"\xa9gen" => "GENRE",
+        b"\xa9wrt" => "COMPOSER",
+        b"\xa9too" => "ENCODER",
+        b"desc" => "DESCRIPTION",
+        b"cprt" => "COPYRIGHT",
+        _ => return k.iter().map(|&c| if c == 0xA9 { '\u{a9}' } else if c.is_ascii_graphic() { c as char } else { '?' }).collect(),
+    }
+    .to_string()
+}
+
+/// The text items of moov/udta/meta/ilst. The meta box is a full box in ISO files and a plain one in
+/// QuickTime files (its first child, hdlr, starts right away).
+fn ilst_tags(udta: &[u8]) -> Result<Vec<(String, String)>> {
+    let mut out = Vec::new();
+    let Some(meta) = first(udta, b"meta")? else { return Ok(out) };
+    let meta = if meta.get(4..8) == Some(b"hdlr") { meta } else { meta.get(4..).unwrap_or_default() };
+    let Some(ilst) = first(meta, b"ilst")? else { return Ok(out) };
+    let mut c = Cur::new(ilst);
+    while let Some((k, item)) = c.child()? {
+        if out.len() >= 1000 {
+            break;
+        }
+        let mut name = ilst_name(&k);
+        let mut ic = Cur::new(item);
+        while let Some((ik, body)) = ic.child()? {
+            match &ik {
+                // a freeform item ('----'): its name box names it
+                b"name" if &k == b"----" => name = String::from_utf8_lossy(body.get(4..).unwrap_or_default()).to_uppercase(),
+                b"data" => {
+                    let mut d = Cur::new(body);
+                    let (_, kind) = d.full()?;
+                    d.skip(4)?;
+                    // well-known types 1 (UTF-8) and 2 (UTF-16), the text items
+                    let text = match kind {
+                        1 => String::from_utf8_lossy(&body[d.p..]).into_owned(),
+                        2 => String::from_utf16_lossy(&body[d.p..].as_chunks::<2>().0.iter().map(|&b| u16::from_be_bytes(b)).collect::<Vec<_>>()),
+                        _ => continue,
+                    };
+                    out.push((name.clone(), text));
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The Nero chapter list (moov/udta/chpl): a count, then each chapter's start in 100 ns units and its title.
+fn chpl_chapters(udta: &[u8], duration: f64) -> Result<Vec<crate::media::Chapter>> {
+    let Some(chpl) = first(udta, b"chpl")? else { return Ok(Vec::new()) };
+    let mut c = Cur::new(chpl);
+    let (v, _) = c.full()?;
+    if v == 1 {
+        c.skip(4)?;
+    }
+    let n = c.u8()?;
+    let mut starts = Vec::new();
+    for _ in 0..n {
+        let start = c.u64()? as f64 / 1e7;
+        let len = c.u8()? as usize;
+        starts.push((start, String::from_utf8_lossy(c.take(len)?).into_owned()));
+    }
+    Ok(crate::media::Chapter::from_starts(starts, duration))
+}
+
+/// The chapter titles of the text track a track's tref/chap points to (QuickTime chapters, which FFmpeg also
+/// writes): each sample is a 16-bit length and the title in UTF-8 (or UTF-16 with a byte-order mark). None
+/// without such a track or when its samples can't be read.
+fn text_chapters<R: Read + Seek>(r: &mut R, movie: &Movie) -> Option<Vec<crate::media::Chapter>> {
+    let id = movie.tracks.iter().flat_map(|t| t.chapter_refs.iter()).next()?;
+    let t = movie.tracks.iter().find(|t| t.id == *id && matches!(&t.handler, b"text" | b"sbtl"))?;
+    let mut starts = Vec::new();
+    let mut buf = Vec::new();
+    for &i in t.display_order.iter().take(1000) {
+        let s = t.samples[i as usize];
+        if s.size > 4096 {
+            return None;
+        }
+        read_sample(r, &s, &mut buf).ok()?;
+        let len = u16::from_be_bytes([*buf.first()?, *buf.get(1)?]) as usize;
+        let text = buf.get(2..2 + len)?;
+        let title = match text {
+            [0xFE, 0xFF, rest @ ..] => String::from_utf16_lossy(&rest.as_chunks::<2>().0.iter().map(|&b| u16::from_be_bytes(b)).collect::<Vec<_>>()),
+            _ => String::from_utf8_lossy(text).into_owned(),
+        };
+        starts.push((t.seconds(s.pts).max(0.0), title));
+    }
+    if starts.is_empty() {
+        return None;
+    }
+    let end = if movie.duration > 0.0 { movie.duration } else { t.seconds(t.media_end) };
+    Some(crate::media::Chapter::from_starts(starts, end))
 }
 
 fn parse_trak(trak: &[u8], movie_scale: u32, file_len: u64) -> Result<Track> {
@@ -347,6 +484,19 @@ fn parse_trak(trak: &[u8], movie_scale: u32, file_len: u64) -> Result<Track> {
     t.timescale = c.u32()?;
     if t.timescale == 0 {
         return Err("damaged file: a track's timescale is 0".into());
+    }
+    c.skip(if v == 1 { 8 } else { 4 })?;
+    // the language is optional to the player: a short header leaves it unset
+    t.language = c.u16().map(language).unwrap_or_default();
+    if let Ok(Some(tref)) = first(trak, b"tref") {
+        if let Ok(Some(chap)) = first(tref, b"chap") {
+            t.chapter_refs = chap.as_chunks::<4>().0.iter().take(16).map(|&b| u32::from_be_bytes(b)).collect();
+        }
+    }
+    if let Ok(Some(udta)) = first(trak, b"udta") {
+        if let Ok(Some(name)) = first(udta, b"name") {
+            t.name = String::from_utf8_lossy(name).trim_end_matches('\0').to_string();
+        }
     }
     let hdlr = need(mdia, b"hdlr", "a track's media")?;
     let mut c = Cur::new(hdlr);

@@ -87,8 +87,30 @@ pub mod id {
     pub const CUE_TRACK: u32 = 0xF7;
     pub const CUE_CLUSTER_POSITION: u32 = 0xF1;
     pub const CUE_RELATIVE_POSITION: u32 = 0xF0;
+    pub const TITLE: u32 = 0x7BA9;
+    pub const TRACK_UID: u32 = 0x73C5;
+    pub const NAME: u32 = 0x536E;
+    pub const LANGUAGE_BCP47: u32 = 0x22_B59D;
     pub const TAGS: u32 = 0x1254_C367;
+    pub const TAG: u32 = 0x7373;
+    pub const TARGETS: u32 = 0x63C0;
+    pub const TAG_TRACK_UID: u32 = 0x63C5;
+    pub const TAG_EDITION_UID: u32 = 0x63C9;
+    pub const TAG_CHAPTER_UID: u32 = 0x63C4;
+    pub const TAG_ATTACHMENT_UID: u32 = 0x63C6;
+    pub const SIMPLE_TAG: u32 = 0x67C8;
+    pub const TAG_NAME: u32 = 0x45A3;
+    pub const TAG_STRING: u32 = 0x4487;
     pub const CHAPTERS: u32 = 0x1043_A770;
+    pub const EDITION_ENTRY: u32 = 0x45B9;
+    pub const EDITION_FLAG_DEFAULT: u32 = 0x45DB;
+    pub const CHAPTER_ATOM: u32 = 0xB6;
+    pub const CHAPTER_TIME_START: u32 = 0x91;
+    pub const CHAPTER_TIME_END: u32 = 0x92;
+    pub const CHAPTER_FLAG_HIDDEN: u32 = 0x98;
+    pub const CHAPTER_FLAG_ENABLED: u32 = 0x4598;
+    pub const CHAPTER_DISPLAY: u32 = 0x80;
+    pub const CHAP_STRING: u32 = 0x85;
     pub const ATTACHMENTS: u32 = 0x1941_A469;
 }
 
@@ -335,6 +357,9 @@ pub struct TrackEntry {
     pub default: bool,
     pub lacing: bool,
     pub language: String,
+    /// The track's name (Name; empty without one) and TrackUID (0 without one).
+    pub name: String,
+    pub uid: u64,
     pub codec_delay: u64,
     pub seek_pre_roll: u64,
     /// The track's data is compressed or encrypted (ContentEncodings): not played.
@@ -356,6 +381,8 @@ impl Default for TrackEntry {
             default: true,
             lacing: true,
             language: "eng".into(),
+            name: String::new(),
+            uid: 0,
             codec_delay: 0,
             seek_pre_roll: 0,
             encoded: false,
@@ -392,6 +419,13 @@ pub struct Matroska {
     /// File offset of the first Cluster.
     pub first_cluster: Option<u64>,
     pub file_len: u64,
+    /// The segment's title (Info's Title; empty without one).
+    pub title: String,
+    /// Tags that apply to the whole segment (a Tag whose Targets name no track, edition, chapter or
+    /// attachment): (TagName upper-cased, TagString).
+    pub tags: Vec<(String, String)>,
+    /// The chapters of the default edition (the first when none is marked), hidden and disabled ones left out.
+    pub chapters: Vec<crate::media::Chapter>,
     max_id: usize,
     max_size: usize,
 }
@@ -464,7 +498,7 @@ pub fn read<R: Read + Seek>(r: &mut R) -> Result<Matroska> {
     m.segment = seg.data;
     m.segment_end = seg.end(len);
     // the top level up to the first Cluster, then what the SeekHead points to
-    let mut seen = (false, false, false); // Info, Tracks, Cues
+    let mut seen = (false, false, false, false, false); // Info, Tracks, Cues, Chapters, Tags
     let mut sought: Vec<(u32, u64)> = Vec::new();
     let mut pos = seg.data;
     let mut heads = 0;
@@ -489,6 +523,16 @@ pub fn read<R: Read + Seek>(r: &mut R) -> Result<Matroska> {
                 parse_cues(&io.body(&e, "Cues")?, &mut m)?;
                 seen.2 = true;
             }
+            id::CHAPTERS | id::TAGS if e.size.is_some() => {
+                if let Ok(d) = io.body(&e, "Chapters or Tags") {
+                    let _ = parse_extra(e.id, &d, &mut m);
+                }
+                if e.id == id::CHAPTERS {
+                    seen.3 = true;
+                } else {
+                    seen.4 = true;
+                }
+            }
             _ if e.size.is_none() => return Err(format!("damaged file: top-level element {:#x} has an unknown size", e.id)),
             _ => {}
         }
@@ -502,9 +546,27 @@ pub fn read<R: Read + Seek>(r: &mut R) -> Result<Matroska> {
             id::INFO => !seen.0,
             id::TRACKS => !seen.1,
             id::CUES => !seen.2,
+            id::CHAPTERS => !seen.3,
+            id::TAGS => !seen.4,
             _ => false,
         };
         if !todo {
+            continue;
+        }
+        if matches!(what, id::CHAPTERS | id::TAGS) {
+            // optional: a damaged or misplaced one gives no chapters or tags, the file still plays
+            if let Ok(e) = io.head(at, m.segment_end, m.max_id, m.max_size) {
+                if e.id == what && e.size.is_some() {
+                    if let Ok(d) = io.body(&e, "sought") {
+                        let _ = parse_extra(what, &d, &mut m);
+                    }
+                }
+            }
+            if what == id::CHAPTERS {
+                seen.3 = true;
+            } else {
+                seen.4 = true;
+            }
             continue;
         }
         let e = io.head(at, m.segment_end, m.max_id, m.max_size)?;
@@ -569,10 +631,88 @@ fn parse_info(d: &[u8], m: &mut Matroska) -> Result<()> {
                 }
             }
             id::DURATION => duration = Some(float(v)?),
+            id::TITLE => m.title = string(v),
             _ => {}
         }
     }
     m.duration = duration.filter(|d| d.is_finite() && *d >= 0.0).map(|d| d * m.timestamp_scale as f64 / 1e9);
+    Ok(())
+}
+
+/// Chapters (RFC 9559 5.1.7) or Tags (5.1.8).
+fn parse_extra(what: u32, d: &[u8], m: &mut Matroska) -> Result<()> {
+    let kids = |d| children(d, m.max_id, m.max_size);
+    if what == id::CHAPTERS {
+        let editions: Vec<&[u8]> = kids(d)?.into_iter().filter(|(i, _)| *i == id::EDITION_ENTRY).map(|(_, e)| e).collect();
+        let default = editions.iter().find(|e| kids(e).is_ok_and(|k| k.iter().any(|(i, v)| *i == id::EDITION_FLAG_DEFAULT && uint(v).is_ok_and(|x| x == 1))));
+        let Some(edition) = default.or(editions.first()) else { return Ok(()) };
+        let mut out = Vec::new();
+        for (i, atom) in kids(edition)? {
+            if i != id::CHAPTER_ATOM || out.len() >= 1000 {
+                continue;
+            }
+            let (mut start, mut end, mut shown, mut title) = (None, None, true, String::new());
+            for (j, v) in kids(atom)? {
+                match j {
+                    id::CHAPTER_TIME_START => start = Some(uint(v)?),
+                    id::CHAPTER_TIME_END => end = Some(uint(v)?),
+                    id::CHAPTER_FLAG_HIDDEN if uint(v)? == 1 => shown = false,
+                    id::CHAPTER_FLAG_ENABLED if uint(v)? == 0 => shown = false,
+                    // the first display's string (ChapLanguage is not chosen by)
+                    id::CHAPTER_DISPLAY if title.is_empty() => {
+                        if let Some((_, s)) = kids(v)?.into_iter().find(|(k, _)| *k == id::CHAP_STRING) {
+                            title = string(s);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let (Some(s), true) = (start, shown) {
+                out.push((s as f64 / 1e9, end.map(|e| e as f64 / 1e9), title));
+            }
+        }
+        out.sort_by(|a, b| a.0.total_cmp(&b.0));
+        m.chapters = crate::media::Chapter::close_ends(out, m.duration.unwrap_or(0.0));
+        return Ok(());
+    }
+    for (i, tag) in kids(d)? {
+        if i != id::TAG {
+            continue;
+        }
+        let mut whole = true;
+        let mut simple = Vec::new();
+        for (j, v) in kids(tag)? {
+            match j {
+                id::TARGETS => {
+                    for (k, x) in kids(v)? {
+                        if matches!(k, id::TAG_TRACK_UID | id::TAG_EDITION_UID | id::TAG_CHAPTER_UID | id::TAG_ATTACHMENT_UID) && uint(x)? != 0 {
+                            whole = false;
+                        }
+                    }
+                }
+                id::SIMPLE_TAG => simple.push(v),
+                _ => {}
+            }
+        }
+        if !whole {
+            continue;
+        }
+        for st in simple {
+            let (mut name, mut value) = (None, None);
+            for (k, x) in kids(st)? {
+                match k {
+                    id::TAG_NAME => name = Some(string(x).to_uppercase()),
+                    id::TAG_STRING => value = Some(string(x)),
+                    _ => {}
+                }
+            }
+            if let (Some(n), Some(v)) = (name, value) {
+                if m.tags.len() < 1000 {
+                    m.tags.push((n, v));
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -598,6 +738,8 @@ fn parse_tracks(d: &[u8], m: &mut Matroska) -> Result<()> {
 
 fn parse_track(d: &[u8], m: &Matroska, depth: u32) -> Result<TrackEntry> {
     let mut t = TrackEntry::default();
+    // LanguageBCP47 wins over Language wherever it is (RFC 9559: Language is ignored when it is there)
+    let mut bcp47 = None;
     for (i, v) in children(d, m.max_id, m.max_size)? {
         match i {
             id::TRACK_NUMBER => t.number = uint(v)?,
@@ -613,6 +755,9 @@ fn parse_track(d: &[u8], m: &Matroska, depth: u32) -> Result<TrackEntry> {
                 }
             }
             id::LANGUAGE => t.language = string(v),
+            id::NAME => t.name = string(v),
+            id::LANGUAGE_BCP47 => bcp47 = Some(string(v)),
+            id::TRACK_UID => t.uid = uint(v)?,
             id::CODEC_ID => t.codec_id = string(v),
             id::CODEC_PRIVATE => t.private = v.to_vec(),
             id::CODEC_DELAY => t.codec_delay = uint(v)?,
@@ -633,6 +778,9 @@ fn parse_track(d: &[u8], m: &Matroska, depth: u32) -> Result<TrackEntry> {
             }
             _ => {}
         }
+    }
+    if let Some(l) = bcp47 {
+        t.language = l;
     }
     Ok(t)
 }

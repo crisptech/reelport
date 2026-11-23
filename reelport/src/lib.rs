@@ -38,6 +38,7 @@ pub mod demux;
 pub mod dxva;
 pub mod h264;
 pub mod hevc;
+pub mod media;
 pub mod mkv;
 pub mod mp4;
 #[cfg(test)]

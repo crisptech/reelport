@@ -57,7 +57,7 @@ pub enum Demuxer {
 }
 
 /// Matroska codec IDs of the video codecs played, as the files carry them.
-fn mkv_codec(id: &str) -> Option<Codec> {
+pub fn mkv_codec(id: &str) -> Option<Codec> {
     match id {
         "V_MPEG4/ISO/AVC" => Some(Codec::H264),
         "V_MPEGH/ISO/HEVC" => Some(Codec::Hevc),
@@ -67,7 +67,7 @@ fn mkv_codec(id: &str) -> Option<Codec> {
     }
 }
 
-fn mp4_codec(config: &[u8; 4]) -> Codec {
+pub fn mp4_codec(config: &[u8; 4]) -> Codec {
     match config {
         b"hvcC" => Codec::Hevc,
         b"vpcC" => Codec::Vp9,

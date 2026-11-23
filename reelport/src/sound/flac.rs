@@ -33,6 +33,8 @@ pub struct Metadata {
     pub seek: Vec<SeekPoint>,
     /// WAVEFORMATEXTENSIBLE_CHANNEL_MASK from the Vorbis comment (8.6.2), when there is one.
     pub mask: Option<u32>,
+    /// The Vorbis comment's fields (tags), names upper-cased.
+    pub comments: Vec<(String, String)>,
 }
 
 /// The WAVE channel mask of FLAC's default channel orders (Table 16).
@@ -76,6 +78,29 @@ pub fn parse_streaminfo(d: &[u8]) -> Result<StreamInfo> {
     Ok(info)
 }
 
+/// The NAME=value fields of a Vorbis comment block (RFC 9639 8.6; the same layout as Vorbis' and Opus' comment
+/// headers after their signatures): at most 1000 fields, fields over 64 KiB left out; names upper-cased.
+pub fn comments(d: &[u8]) -> Vec<(String, String)> {
+    let le = |p: usize| d.get(p..p + 4).map(|s| u32::from_le_bytes(s.try_into().unwrap()) as usize);
+    let mut out = Vec::new();
+    let Some(vendor) = le(0) else { return out };
+    let mut p = 4usize.saturating_add(vendor);
+    let Some(n) = le(p) else { return out };
+    p += 4;
+    for _ in 0..n.min(1000) {
+        let Some(len) = le(p) else { break };
+        let Some(s) = d.get(p + 4..(p + 4).saturating_add(len)) else { break };
+        p += 4 + len;
+        if len > 1 << 16 {
+            continue;
+        }
+        if let Some((k, v)) = String::from_utf8_lossy(s).split_once('=') {
+            out.push((k.to_ascii_uppercase(), v.to_string()));
+        }
+    }
+    out
+}
+
 fn comment_mask(d: &[u8]) -> Option<u32> {
     let le = |p: usize| d.get(p..p + 4).map(|s| u32::from_le_bytes(s.try_into().unwrap()) as usize);
     let vendor = le(0)?;
@@ -112,7 +137,10 @@ pub fn add_block(m: &mut Metadata, kind: u8, body: &[u8], first: bool) -> Result
             }
             m.seek.sort_by_key(|s| s.sample);
         }
-        4 => m.mask = comment_mask(body).or(m.mask),
+        4 => {
+            m.mask = comment_mask(body).or(m.mask);
+            m.comments = comments(body);
+        }
         127 => return Err("damaged FLAC stream: metadata block type 127".into()),
         _ => {}
     }

@@ -468,6 +468,90 @@ fn matroska_and_hevc_mutation_loop_never_panics() {
     assert!(ok > cases / 20, "some damaged files should still play ({ok})");
 }
 
+pub(crate) const T64_MKV: &[u8] = include_bytes!("../fixtures/t64.mkv");
+pub(crate) const T64_MP4: &[u8] = include_bytes!("../fixtures/t64.mp4");
+
+/// Chapters, tags and track names as the media probe reads them, then the video path: (chapters, tags,
+/// pictures).
+fn run_extras(file: &[u8]) -> Result<(usize, usize, usize), String> {
+    let (chapters, tags) = if file.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        let m = crate::mkv::read(&mut Cursor::new(file))?;
+        if m.tracks.iter().any(|t| t.name.len() > file.len()) {
+            return Err("LEAK-like failure: a name longer than the file".into());
+        }
+        (m.chapters, m.tags.len())
+    } else {
+        let m = mp4::read(&mut Cursor::new(file))?;
+        (m.chapters, m.tags.len())
+    };
+    if chapters.len() > 1000 || tags > 1000 {
+        return Err("LEAK-like failure: over 1000 chapters or tags".into());
+    }
+    if chapters.iter().any(|c| !(c.start.is_finite() && c.end >= c.start)) {
+        return Err("LEAK-like failure: a chapter ending before it starts".into());
+    }
+    Ok((chapters.len(), tags, run_demux(file)?))
+}
+
+/// Damage inside `range` of the file only (where the chapters, tags and names are), so their readers see it.
+fn mutate_in(src: &[u8], range: std::ops::Range<usize>, rng: &mut Rng) -> Vec<u8> {
+    let mut f = src.to_vec();
+    for _ in 0..1 + rng.below(6) {
+        let i = range.start + rng.below(range.len());
+        f[i] = if rng.below(2) == 0 { f[i] ^ (1 << rng.below(8)) } else { rng.next() as u8 };
+    }
+    f
+}
+
+#[test]
+fn chapters_tags_and_names_mutation_loop_never_panics() {
+    let cases = 4000;
+    let start = Instant::now();
+    assert_eq!(run_extras(T64_MKV), Ok((3, 2, 45)));
+    assert_eq!(run_extras(T64_MP4).map(|r| (r.0, r.2)), Ok((3, 45)));
+    // where the extras are: Matroska's Chapters and Tags elements; the MP4 file's moov (at its end)
+    let at = |f: &[u8], id: &[u8]| f.windows(id.len()).position(|w| w == id).unwrap();
+    let mkv_range = at(T64_MKV, &[0x10, 0x43, 0xA7, 0x70])..T64_MKV.len().min(at(T64_MKV, &[0x10, 0x43, 0xA7, 0x70]) + 400);
+    let tags_at = T64_MKV.windows(4).rposition(|w| w == [0x12, 0x54, 0xC3, 0x67]).unwrap();
+    let tags_range = tags_at..T64_MKV.len();
+    let mp4_range = at(T64_MP4, b"moov") - 4..T64_MP4.len();
+    let mut rng = Rng(0x7436_3400_0000_0001);
+    let (mut ok, mut err, mut panics, mut leaks, mut hangs) = (0, 0, Vec::new(), Vec::new(), Vec::new());
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    for case in 0..cases {
+        let f = match case % 4 {
+            0 => mutate_in(T64_MKV, mkv_range.clone(), &mut rng),
+            1 => mutate_in(T64_MKV, tags_range.clone(), &mut rng),
+            2 => mutate_in(T64_MP4, mp4_range.clone(), &mut rng),
+            _ => mutate([T64_MKV, T64_MP4][rng.below(2)], &mut rng),
+        };
+        let t0 = Instant::now();
+        match std::panic::catch_unwind(|| run_extras(&f)) {
+            Ok(Ok(_)) => ok += 1,
+            Ok(Err(e)) if e.contains("LEAK") || e.contains("leak") || e.contains("on and on") => leaks.push((case, e)),
+            Ok(Err(_)) => err += 1,
+            Err(_) => panics.push(case),
+        }
+        if t0.elapsed() > Duration::from_secs(2) {
+            hangs.push(case);
+        }
+    }
+    std::panic::set_hook(hook);
+    println!(
+        "chapters/tags/names mutation loop: {cases} cases in {:.2} s: {ok} read through, {err} errors, {} panics, {} leaks, {} slow",
+        start.elapsed().as_secs_f64(),
+        panics.len(),
+        leaks.len(),
+        hangs.len()
+    );
+    assert!(panics.is_empty(), "panics in cases {panics:?}");
+    assert!(leaks.is_empty(), "leaks: {leaks:?}");
+    assert!(hangs.is_empty(), "slow cases: {hangs:?}");
+    // damaged extras are left out, not refused: most cases still read through
+    assert!(ok > cases / 2 && err > cases / 50, "{ok} read through, {err} errors");
+}
+
 // ---- AV1 ----------------------------------------------------------------------------------------------------------
 /// Surfaces with reference counts for av1::play, checking what a decoder would be given: picture parameters
 /// of the right size, tiles inside their sample, a surface in every slot an inter frame refers to.

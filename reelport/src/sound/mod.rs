@@ -45,6 +45,8 @@ pub struct Info {
     pub float: bool,
     /// Seconds (0 when unknown).
     pub duration: f64,
+    /// The stream's own tags: FLAC's, Vorbis' and Opus' comments (names upper-cased); empty for the others.
+    pub tags: Vec<(String, String)>,
 }
 
 /// Decoded samples, interleaved: integers (left-justified) or floats, as `Info::float` says.
@@ -512,7 +514,7 @@ impl Track {
         }
         let mask = if w.mask != 0 { w.mask } else if w.channels <= 8 { flac::default_mask(w.channels) } else { 0 };
         let duration = w.len as f64 / w.frame_bytes() as f64 / w.rate as f64;
-        let info = Info { codec: if w.pcm.float { "PCM float" } else { "PCM" }, container: if w.rf64 { "RF64" } else { "WAV" }, rate: w.rate, channels: w.channels, mask, bits: w.pcm.bits, float: w.pcm.float, duration };
+        let info = Info { codec: if w.pcm.float { "PCM float" } else { "PCM" }, container: if w.rf64 { "RF64" } else { "WAV" }, rate: w.rate, channels: w.channels, mask, bits: w.pcm.bits, float: w.pcm.float, duration, tags: Vec::new() };
         Ok(Track::new(Some(file), Reader::Wav { w, at: 0 }, Dec::Pcm(w.pcm), info))
     }
 
@@ -537,6 +539,7 @@ impl Track {
         }
         let mut info = flac_info(&meta)?;
         info.container = "FLAC";
+        info.tags = meta.comments.clone();
         let dec = Dec::Flac(Box::new(flac::Decoder::new(meta.info)));
         Ok(Track::new(Some(file), Reader::Flac { first: pos, len, buf: Vec::new(), buf_at: pos, meta: Box::new(meta) }, dec, info))
     }
@@ -553,6 +556,8 @@ impl Track {
             }
             let (dec, mut info) = opus_dec(&head)?;
             info.container = "Ogg";
+            // OpusTags (RFC 7845 5.2): the signature, then a Vorbis comment block
+            info.tags = flac::comments(&tags.data[8..]);
             s.data_start = s.pages.pos;
             let mut t = Track::new(None, Reader::Ogg(Box::new(s)), dec, info);
             t.granule_offset = head.pre_skip as i64;
@@ -567,6 +572,8 @@ impl Track {
             let setup = s.packet()?.ok_or("damaged Ogg Vorbis file: no setup header")?;
             let (dec, mut info) = vorbis_dec(&first.data, &setup.data)?;
             info.container = "Ogg";
+            // the comment header: packet type 3 and "vorbis", then the comments (Vorbis I 5.2.1)
+            info.tags = flac::comments(comment.data.get(7..).unwrap_or_default());
             s.data_start = s.pages.pos;
             let mut t = Track::new(None, Reader::Ogg(Box::new(s)), dec, info);
             t.info.duration = t.ogg_duration();
@@ -593,6 +600,7 @@ impl Track {
         s.data_start = s.pages.pos;
         let mut info = flac_info(&meta)?;
         info.container = "Ogg";
+        info.tags = meta.comments.clone();
         let dec = Dec::Flac(Box::new(flac::Decoder::new(meta.info)));
         Ok(Track::new(None, Reader::Ogg(Box::new(s)), dec, info))
     }
