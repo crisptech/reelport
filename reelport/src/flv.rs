@@ -116,11 +116,13 @@ pub struct Damage {
     pub bad_tags: u64,
     /// Octets of a last tag the file ends inside (cut short).
     pub cut: u64,
+    /// H.264: jumps in frame_num that the stream does not allow (whole tags taken out: pictures lost).
+    pub gaps: u64,
 }
 
 impl Damage {
     pub fn any(&self) -> bool {
-        self.resyncs + self.bad_back + self.sizes_fixed + self.bad_tags + self.cut > 0
+        self.resyncs + self.bad_back + self.sizes_fixed + self.bad_tags + self.cut + self.gaps > 0
     }
     pub fn add(&mut self, o: &Damage) {
         self.resyncs += o.resyncs;
@@ -129,6 +131,7 @@ impl Damage {
         self.sizes_fixed += o.sizes_fixed;
         self.bad_tags += o.bad_tags;
         self.cut += o.cut;
+        self.gaps += o.gaps;
     }
     /// In words, for the media info's note (empty when there was none).
     pub fn describe(&self) -> String {
@@ -148,6 +151,9 @@ impl Damage {
         }
         if self.cut > 0 {
             v.push(format!("the file ends {} into a tag (cut short)", n(self.cut, "octet", "octets")));
+        }
+        if self.gaps > 0 {
+            v.push(n(self.gaps, "gap in the H.264 frame numbers (pictures lost)", "gaps in the H.264 frame numbers (pictures lost)"));
         }
         v.join(", ")
     }
@@ -529,7 +535,7 @@ pub fn sound_name(format: u8) -> String {
         10 => "AAC".into(),
         11 => "Speex".into(),
         14 => "MP3 8 kHz".into(),
-        15 => "device-specific sound".into(),
+        15 => "device-specific".into(),
         n => format!("FLV SoundFormat {n}"),
     }
 }
@@ -983,6 +989,10 @@ pub fn read<R: Read + Seek>(r: &mut R) -> Result<Flv> {
                 _ => {}
             }
         }
+        // a file cut short (a live recording stopped): said at open (the head's walk counts it when it got there)
+        if f.damage.cut == 0 {
+            f.damage.cut = tail.damage.cut;
+        }
     }
     let index = f.check_index(r, &mut tags)?;
     f.index = index;
@@ -1189,6 +1199,59 @@ fn first_vcl(d: &[u8], len_size: usize) -> Option<u8> {
     None
 }
 
+/// H.264: follows frame_num from picture to picture (7.4.3) to find reference pictures that are missing (a whole
+/// tag taken out leaves a valid file, so the tags cannot tell). Each reference picture's frame_num is the last
+/// one's or one more (modulo MaxFrameNum) unless the SPS allows gaps; an IDR picture or memory_management_control
+/// operation 5 starts again from 0. Pictures whose header does not parse are not judged.
+struct FrameNums {
+    params: crate::h264::Params,
+    len_size: usize,
+    prev: Option<u32>,
+}
+
+impl FrameNums {
+    fn new(config: &[u8]) -> Option<FrameNums> {
+        let c = crate::mp4::parse_avcc(config).ok()?;
+        let mut params = crate::h264::Params::default();
+        for n in c.sps.iter().chain(&c.pps) {
+            let _ = params.add(n);
+        }
+        Some(FrameNums { params, len_size: c.length_size as usize, prev: None })
+    }
+
+    /// Takes the next picture in decoding order; false when a reference picture before it is missing.
+    fn take(&mut self, d: &[u8]) -> bool {
+        use crate::h264::{nal_header, parse_slice_header};
+        let mut i = 0;
+        while i + self.len_size <= d.len() {
+            let n = d[i..i + self.len_size].iter().fold(0usize, |a, &b| (a << 8) | b as usize);
+            let Some(nal) = d.get(i + self.len_size..i + self.len_size + n) else { break };
+            i += self.len_size + n;
+            let Ok(h) = nal_header(nal) else { continue };
+            match h.kind {
+                7 | 8 => {
+                    let _ = self.params.add(nal);
+                }
+                1 | 5 => {
+                    let p = &self.params;
+                    let Ok(s) = parse_slice_header(nal, |id| p.sps(id), |id| p.pps(id)) else { return true };
+                    let Some(sps) = p.pps(s.pps_id).and_then(|pps| p.sps(pps.sps_id)) else { return true };
+                    let max = sps.max_frame_num();
+                    let ok = h.kind == 5
+                        || sps.gaps_allowed
+                        || self.prev.is_none_or(|q| s.frame_num == q || s.frame_num == (q + 1) % max);
+                    if h.ref_idc > 0 {
+                        self.prev = Some(if s.has_mmco5() { 0 } else { s.frame_num });
+                    }
+                    return ok;
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+}
+
 /// A video frame handed out: its tag's position, decoding and presentation times (ms from `Flv::t0`), key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VideoFrame {
@@ -1211,6 +1274,7 @@ pub struct VideoTrack {
     config: Vec<u8>,
     /// HEVC: the NAL unit length size (for the RASL pictures dropped after a seek or damage).
     nal_len: usize,
+    frame_nums: Option<FrameNums>,
     need_key: bool,
     drop_rasl: bool,
     line: Line,
@@ -1232,6 +1296,7 @@ impl VideoTrack {
         let codec = v.map_or(VCodec::Id(0), |v| v.codec);
         let config = v.and_then(|v| v.config.clone()).unwrap_or_default();
         let nal_len = if codec.codec() == Some(Codec::Hevc) && config.len() > 21 { (config[21] & 3) as usize + 1 } else { 4 };
+        let frame_nums = if codec.codec() == Some(Codec::H264) { FrameNums::new(&config) } else { None };
         VideoTrack {
             tags: Tags::new(f.first, f.len),
             codec,
@@ -1242,6 +1307,7 @@ impl VideoTrack {
             index_failed: false,
             config,
             nal_len,
+            frame_nums,
             need_key: true,
             drop_rasl: false,
             line: Line::default(),
@@ -1289,6 +1355,11 @@ impl VideoTrack {
                     self.tags.read_data(r, &h, v.body, &mut c)?;
                     if c != self.config {
                         self.config_changes += 1;
+                        if let (Some(fnums), Ok(a)) = (self.frame_nums.as_mut(), crate::mp4::parse_avcc(&c)) {
+                            for n in a.sps.iter().chain(&a.pps) {
+                                let _ = fnums.params.add(n);
+                            }
+                        }
                     }
                     continue;
                 }
@@ -1305,6 +1376,9 @@ impl VideoTrack {
             if self.need_key {
                 self.drop_rasl = self.codec.codec() == Some(Codec::Hevc);
                 self.need_key = false;
+                if let Some(fnums) = self.frame_nums.as_mut() {
+                    fnums.prev = None;
+                }
             }
             let at = buf.len();
             let got = self.tags.read_data(r, &h, v.body, buf)?;
@@ -1313,6 +1387,17 @@ impl VideoTrack {
                 buf.truncate(at);
                 self.need_key = true;
                 continue;
+            }
+            if let Some(fnums) = self.frame_nums.as_mut() {
+                if !fnums.take(&buf[at..]) {
+                    // a reference picture is missing: wait for the next keyframe
+                    buf.truncate(at);
+                    self.tags.damage.gaps += 1;
+                    self.losses += 1;
+                    self.need_key = true;
+                    self.waited += 1;
+                    continue;
+                }
             }
             if self.drop_rasl && !v.key {
                 // decoding starts at this keyframe: its RASL pictures (8, 9) cannot be decoded; RADL (6, 7) can
@@ -1717,6 +1802,8 @@ pub(crate) mod tests {
         let (frames, dmg) = walk(cut);
         assert_eq!(frames.len(), 29);
         assert!(dmg.cut > 0 && dmg.describe().contains("cut short"), "{dmg:?}");
+        // and said at open, from the look at the end
+        assert!(read(&mut Cursor::new(cut)).unwrap().note().contains("cut short"));
     }
 
     #[test]
@@ -1865,5 +1952,51 @@ pub(crate) mod tests {
         assert_eq!((a.format, a.rate, a.bits16, a.stereo, a.aac, a.body), (10, 3, true, true, Some(1), 2));
         assert!(!sniff(b"FLV\x00") && sniff(b"FLV\x01") && !sniff(b"FL"));
         assert!(read(&mut Cursor::new(b"FLV".to_vec())).is_err());
+    }
+
+    #[test]
+    fn a_lost_h264_reference_picture_is_found_by_its_frame_number() {
+        let d = include_bytes!("../fixtures/b64.flv").to_vec();
+        let (whole, dmg) = walk(&d);
+        assert_eq!((whole.len(), dmg.gaps), (30, 0));
+        // inter frames' tags, by whether their first slice is a reference picture
+        let f = read(&mut Cursor::new(&d)).unwrap();
+        let mut t = Tags::new(f.first, f.len);
+        let mut c = Cursor::new(&d);
+        let (mut reference, mut other) = (Vec::new(), Vec::new());
+        while let Some(h) = t.next(&mut c).unwrap() {
+            let p = h.pos as usize + 11;
+            if h.kind != 9 || d[p] != 0x27 || d[p + 1] != 1 {
+                continue;
+            }
+            let mut i = p + 5;
+            while i + 4 < p + h.size as usize {
+                let n = u32_at(&d[i..]) as usize;
+                let b = d[i + 4];
+                if matches!(b & 0x1F, 1 | 5) {
+                    if b & 0x60 != 0 { reference.push(h) } else { other.push(h) }
+                    break;
+                }
+                i += 4 + n;
+            }
+        }
+        let cut = |h: &Head| {
+            let mut x = d.clone();
+            x.drain(h.pos as usize..h.pos as usize + 11 + h.size as usize + 4);
+            x
+        };
+        // a reference picture taken out (tag and back-pointer: the file is still valid): found, counted and said,
+        // and nothing more is handed out until the next keyframe
+        let h = reference[reference.len() / 2];
+        let (frames, dmg) = walk(&cut(&h));
+        assert_eq!(dmg.gaps, 1, "{dmg:?}");
+        assert!(dmg.describe().contains("frame numbers"));
+        assert!(frames.len() + 1 < whole.len(), "{} of {}", frames.len(), whole.len());
+        assert!(frames.iter().all(|x| whole.iter().any(|w| (w.pts, w.key) == (x.pts, x.key))));
+        // control: a picture that is not a reference leaves no gap
+        if let Some(h) = other.first() {
+            assert_eq!(walk(&cut(h)).1.gaps, 0);
+        }
+        println!("{} reference and {} other inter pictures", reference.len(), other.len());
     }
 }

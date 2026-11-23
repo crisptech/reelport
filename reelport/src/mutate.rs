@@ -1304,3 +1304,96 @@ fn sound_mutation_loop_never_panics() {
     assert!(err > cases / 20, "the mutations should break many files ({err} errors)");
     assert!(ok > cases / 20, "some damaged files should still play ({ok})");
 }
+
+/// FLV fixtures (FFmpeg, black box, -c copy): b64.mp4's H.264 with s64-aac.m4a's AAC and a keyframes index, h64.mp4's
+/// HEVC (Enhanced RTMP FourCC tags) with the same AAC, and s64.wav as 16-bit PCM at 11025 Hz without metadata.
+pub(crate) const B64_FLV: &[u8] = include_bytes!("../fixtures/b64.flv");
+pub(crate) const H64_FLV: &[u8] = include_bytes!("../fixtures/h64.flv");
+pub(crate) const S64_PCM_FLV: &[u8] = include_bytes!("../fixtures/s64-pcm.flv");
+
+/// Damage aimed at FLV's own fields: a tag's DataSize, back-pointer, type, time or first data octet.
+fn mutate_tags(src: &[u8], rng: &mut Rng) -> Vec<u8> {
+    let mut f = src.to_vec();
+    let mut starts = Vec::new();
+    let mut p = 13;
+    while p + 11 <= f.len() {
+        starts.push(p);
+        p += 11 + (((f[p + 1] as usize) << 16) | ((f[p + 2] as usize) << 8) | f[p + 3] as usize) + 4;
+    }
+    for _ in 0..1 + rng.below(6) {
+        let s = starts[rng.below(starts.len())];
+        match rng.below(5) {
+            0 => f[s + 1..s + 4].copy_from_slice(&(rng.next() as u32 & 0xFF_FFFF).to_be_bytes()[1..]),
+            1 if s >= 4 => f[s - 4..s].copy_from_slice(&(rng.next() as u32).to_be_bytes()),
+            2 => f[s] = [8, 9, 18, 15, 0x28, 0x29, 0x48][rng.below(7)],
+            3 => f[s + 4..s + 8].copy_from_slice(&(rng.next() as u32).to_be_bytes()),
+            _ if s + 12 < f.len() => f[s + 11] = rng.next() as u8,
+            _ => {}
+        }
+    }
+    f
+}
+
+/// The FLV fixtures through the reader, the codec bookkeeping (run_demux: all frames, a seek, on to the end) and
+/// the sound path (run_sound: decoded to the end, a seek, the pipeline): 6000 damaged copies (20,000 and more with flv.exe fuzz), half with
+/// general damage and half with damage to the tags' own fields. A panic, a leak, a lost frame or a slow case
+/// fails it; the errors met are counted by kind.
+#[test]
+fn flv_mutation_loop_never_panics() {
+    let cases = 6000;
+    let files = [B64_FLV, H64_FLV, S64_PCM_FLV];
+    // the whole files: every picture and the sound
+    assert_eq!(run_demux(B64_FLV).unwrap(), 30);
+    assert!(run_demux(H64_FLV).unwrap() > 30);
+    for f in files {
+        assert!(run_sound(f, false).unwrap().frames > 0);
+    }
+    // 11028 octets of 16-bit stereo PCM in the tags
+    assert_eq!(run_sound(S64_PCM_FLV, false).unwrap().frames, 2757);
+    let start = Instant::now();
+    let mut rng = Rng(0xF1F1_0000_0000_0011);
+    let (mut video_ok, mut sound_ok, mut panics, mut leaks, mut hangs) = (0, 0, Vec::new(), Vec::new(), Vec::new());
+    let mut kinds: std::collections::BTreeMap<String, usize> = Default::default();
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    for case in 0..cases {
+        let src = files[case % files.len()];
+        let f = if case % 2 == 0 { mutate(src, &mut rng) } else { mutate_tags(src, &mut rng) };
+        let t0 = Instant::now();
+        for (what, r) in [
+            ("video", std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_demux(&f).map(|_| ())))),
+            ("sound", std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_sound(&f, false).map(|_| ())))),
+        ] {
+            match r {
+                Ok(Ok(())) if what == "video" => video_ok += 1,
+                Ok(Ok(())) => sound_ok += 1,
+                Ok(Err(e)) if e.contains("LEAK") || e.contains("leak") || e.contains("DPB over") || e.contains("on and on") => leaks.push((case, e)),
+                Ok(Err(e)) => {
+                    let k: String = e.chars().map(|c| if c.is_ascii_digit() { '#' } else { c }).take(80).collect();
+                    *kinds.entry(format!("{what}: {k}")).or_default() += 1;
+                }
+                Err(_) => panics.push((case, what)),
+            }
+        }
+        if t0.elapsed() > Duration::from_secs(2) {
+            hangs.push((case, t0.elapsed().as_millis()));
+        }
+    }
+    std::panic::set_hook(hook);
+    let err: usize = kinds.values().sum();
+    println!(
+        "flv mutation loop: {cases} cases in {:.2} s: video played through {video_ok}, sound played through {sound_ok}, {err} errors, {} panics, {} leaks, {} slow",
+        start.elapsed().as_secs_f64(),
+        panics.len(),
+        leaks.len(),
+        hangs.len()
+    );
+    for (k, n) in kinds.iter().filter(|(_, n)| **n >= 20) {
+        println!("  {n:>6}  {k}");
+    }
+    assert!(panics.is_empty(), "panics in cases {:?}", &panics[..panics.len().min(20)]);
+    assert!(leaks.is_empty(), "leaks: {:?}", &leaks[..leaks.len().min(10)]);
+    assert!(hangs.is_empty(), "slow cases: {hangs:?}");
+    assert!(err > cases / 20, "the mutations should break many files ({err} errors)");
+    assert!(video_ok > cases / 20 && sound_ok > cases / 20, "some damaged files should still play ({video_ok}, {sound_ok})");
+}

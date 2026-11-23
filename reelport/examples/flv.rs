@@ -14,7 +14,8 @@
 //!                                   damaged copies read in memory: the reader, the video frames (with a seek) and
 //!                                   the sound track (opened and decoded up to 64 blocks, with a seek); the most
 //!                                   memory any case held at once (a counting allocator) against a cap (default
-//!                                   256 MB)
+//!                                   256 MB); the messages met, counted by kind (digits masked), and the cases
+//!                                   whose note said damage at open
 //!
 //! Exit codes: 0 done; 1 an error (printed); 4 the fuzz's memory cap exceeded. A panic in a release build ends
 //! the process (exit code 0xc0000409): the fuzz runs in batches so each crash shows. Control: --fault alloc
@@ -201,8 +202,8 @@ fn opt_n(v: Option<i64>) -> String {
 
 fn damage_json(d: &flv::Damage) -> String {
     format!(
-        "{{\"resyncs\":{},\"skipped\":{},\"bad_back\":{},\"sizes_fixed\":{},\"bad_tags\":{},\"cut\":{}}}",
-        d.resyncs, d.skipped, d.bad_back, d.sizes_fixed, d.bad_tags, d.cut
+        "{{\"resyncs\":{},\"skipped\":{},\"bad_back\":{},\"sizes_fixed\":{},\"bad_tags\":{},\"cut\":{},\"gaps\":{}}}",
+        d.resyncs, d.skipped, d.bad_back, d.sizes_fixed, d.bad_tags, d.cut, d.gaps
     )
 }
 
@@ -372,8 +373,20 @@ fn sound_seeks(path: &str, times: &[f64]) -> Result<String, String> {
     Ok(format!("{{\"seeks\":[{}]}}", rows.join(",")))
 }
 
-fn one_case(d: &[u8], fault: bool) -> (bool, bool, bool) {
+/// A message's kind: digits masked, cut to 70 characters.
+fn kind(what: &str, e: &str) -> String {
+    let k: String = e.chars().map(|c| if c.is_ascii_digit() { '#' } else { c }).take(70).collect();
+    format!("{what}: {k}")
+}
+
+fn one_case(d: &[u8], fault: bool, said: &mut Vec<String>) -> (bool, bool, bool) {
     let (mut opened, mut video, mut sound_ok) = (false, false, false);
+    let mut c = Cursor::new(d);
+    match flv::read(&mut c) {
+        Err(e) => said.push(kind("open", &e)),
+        Ok(x) if !x.note().is_empty() => said.push("note: damage or a rejected index said at open".into()),
+        Ok(_) => {}
+    }
     let mut c = Cursor::new(d);
     if let Ok(x) = flv::read(&mut c) {
         opened = true;
@@ -385,35 +398,61 @@ fn one_case(d: &[u8], fault: bool) -> (bool, bool, bool) {
         }
     }
     let mut c = Cursor::new(d);
-    if let Ok((mut dm, _)) = demux::Demuxer::open(&mut c) {
-        let mut buf = Vec::new();
-        let mut n = 0;
-        while let Ok(Some(_)) = dm.next(&mut c, &mut buf) {
-            buf.clear();
-            n += 1;
-            if n == 40 {
-                let _ = dm.seek(&mut c, 1.5);
+    match demux::Demuxer::open(&mut c) {
+        Ok((mut dm, _)) => {
+            let mut buf = Vec::new();
+            let mut n = 0;
+            loop {
+                match dm.next(&mut c, &mut buf) {
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(e) => {
+                        said.push(kind("video", &e));
+                        break;
+                    }
+                }
+                buf.clear();
+                n += 1;
+                if n == 40 {
+                    if let Err(e) = dm.seek(&mut c, 1.5) {
+                        said.push(kind("video seek", &e));
+                    }
+                }
+                if n > 200 {
+                    break;
+                }
             }
-            if n > 200 {
-                break;
-            }
+            video = n > 0;
         }
-        video = n > 0;
+        Err(e) => said.push(kind("video open", &e)),
     }
-    if let Ok(mut t) = sound::Track::open(Box::new(Cursor::new(d.to_vec()))) {
-        let mut out = sound::Out::default();
-        let mut n = 0;
-        while let Ok(Some(_)) = t.next(&mut out) {
-            out.clear();
-            n += 1;
-            if n == 20 {
-                let _ = t.seek(1.0);
+    match sound::Track::open(Box::new(Cursor::new(d.to_vec()))) {
+        Ok(mut t) => {
+            let mut out = sound::Out::default();
+            let mut n = 0;
+            loop {
+                match t.next(&mut out) {
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(e) => {
+                        said.push(kind("sound", &e));
+                        break;
+                    }
+                }
+                out.clear();
+                n += 1;
+                if n == 20 {
+                    if let Err(e) = t.seek(1.0) {
+                        said.push(kind("sound seek", &e));
+                    }
+                }
+                if n > 64 {
+                    break;
+                }
             }
-            if n > 64 {
-                break;
-            }
+            sound_ok = n > 0;
         }
-        sound_ok = n > 0;
+        Err(e) => said.push(kind("sound open", &e)),
     }
     (opened, video, sound_ok)
 }
@@ -426,13 +465,19 @@ fn fuzz(path: &str, cases: usize, seed: u64, cap: usize, fault: bool) -> Result<
     }
     let mut rng = Rng(seed | 1);
     let (mut opened, mut video, mut sound_ok, mut worst, mut over) = (0, 0, 0, 0usize, 0);
+    let mut kinds: std::collections::BTreeMap<String, usize> = Default::default();
+    let mut said = Vec::with_capacity(16);
     let t = std::time::Instant::now();
     for _ in 0..cases {
         let d = mutate(&src, &starts, &mut rng);
+        said.clear();
         let base = NOW.load(Ordering::Relaxed);
         PEAK.store(base, Ordering::Relaxed);
-        let (o, v, s) = one_case(&d, fault);
+        let (o, v, s) = one_case(&d, fault, &mut said);
         let held = PEAK.load(Ordering::Relaxed).saturating_sub(base);
+        for k in said.drain(..) {
+            *kinds.entry(k).or_default() += 1;
+        }
         worst = worst.max(held);
         over += (held > cap) as usize;
         opened += o as usize;
@@ -440,11 +485,13 @@ fn fuzz(path: &str, cases: usize, seed: u64, cap: usize, fault: bool) -> Result<
         sound_ok += s as usize;
     }
     let j = format!(
-        "{{\"cases\":{cases},\"seed\":{seed},\"opened\":{opened},\"video_read\":{video},\"sound_decoded\":{sound_ok},\"worst_mb\":{:.2},\"cap_mb\":{},\"over_cap\":{over},\"source_mb\":{:.2},\"seconds\":{:.1}}}",
+        "{{\"cases\":{cases},\"seed\":{seed},\"opened\":{opened},\"video_read\":{video},\"sound_decoded\":{sound_ok},\"worst_mb\":{:.2},\"cap_mb\":{},\"over_cap\":{over},\"source_mb\":{:.2},\"seconds\":{:.1},\"messages\":{},\"kinds\":{{{}}}}}",
         worst as f64 / 1048576.0,
         cap >> 20,
         src.len() as f64 / 1048576.0,
-        t.elapsed().as_secs_f64()
+        t.elapsed().as_secs_f64(),
+        kinds.values().sum::<usize>(),
+        kinds.iter().map(|(k, n)| format!("{}:{n}", q(k))).collect::<Vec<_>>().join(",")
     );
     Ok((j, over > 0))
 }
