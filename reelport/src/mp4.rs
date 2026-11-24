@@ -83,6 +83,39 @@ pub struct Track {
     pub name: String,
     /// The tracks this one's tref/chap points to: the chapter titles' text track.
     pub chapter_refs: Vec<u32>,
+    /// How far the track header's matrix turns the picture for showing, in degrees counter-clockwise (0, 90,
+    /// 180 or -90, as FFmpeg's display matrix reports it), 0 for any other matrix.
+    pub rotation: i32,
+}
+
+/// The quarter turn of a track header's matrix (14496-12 8.3.2: a, b, c, d in 16.16 fixed point; a picture
+/// point (x, y) is shown at (a x + c y, b x + d y)): counter-clockwise degrees (0, 90, 180, -90), or 0 when it
+/// is no quarter turn. FFmpeg writes (0, -1, 1, 0) for 90 (checked on a file it made with -display_rotation).
+pub fn matrix_rotation(a: i32, b: i32, c: i32, d: i32) -> i32 {
+    let one = 1 << 16;
+    match (a, b, c, d) {
+        (x, 0, 0, y) if x == -one && y == -one => 180,
+        (0, x, y, 0) if x == one && y == -one => -90,
+        (0, x, y, 0) if x == -one && y == one => 90,
+        _ => 0,
+    }
+}
+
+/// A counter-clockwise turn in degrees as a quarter turn in (-180, 180] (0 for one that is not a quarter turn).
+pub fn quarter_turn(degrees: f64) -> i32 {
+    if !degrees.is_finite() {
+        return 0;
+    }
+    let q = degrees / 90.0;
+    if (q - q.round()).abs() > 1e-3 {
+        return 0;
+    }
+    match (q.round() as i64).rem_euclid(4) {
+        1 => 90,
+        2 => 180,
+        3 => -90,
+        _ => 0,
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -476,6 +509,26 @@ fn parse_trak(trak: &[u8], movie_scale: u32, file_len: u64) -> Result<Track> {
     let (v, _) = c.full()?;
     c.skip(if v == 1 { 16 } else { 8 })?;
     t.id = c.u32()?;
+    // reserved, duration, reserved[2], layer, alternate_group, volume, reserved, then the matrix (a header cut
+    // short leaves it unturned)
+    let duration = if v == 1 { 8 } else { 4 };
+    if c.skip(4 + duration + 16).is_ok() {
+        let mut m = [0i32; 4];
+        let mut ok = true;
+        for (i, x) in m.iter_mut().enumerate() {
+            match c.u32() {
+                Ok(u) => *x = u as i32,
+                Err(_) => ok = false,
+            }
+            if i == 1 {
+                // u (2.30) sits between b and c
+                ok &= c.skip(4).is_ok();
+            }
+        }
+        if ok {
+            t.rotation = matrix_rotation(m[0], m[1], m[2], m[3]);
+        }
+    }
     let mdia = need(trak, b"mdia", "a track")?;
     let mdhd = need(mdia, b"mdhd", "a track's media")?;
     let mut c = Cur::new(mdhd);

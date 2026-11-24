@@ -922,6 +922,70 @@ Windows' app theme or use one). `rp_visual_stats` gives the band and channel lev
 - **No work when it cannot be seen**: in the tests no frame is drawn while paused or while the window is hidden,
   and drawing starts again when it plays or shows.
 
+## Frames for the host, the probe and timeline pictures
+
+For a host that draws the picture itself (an editor's preview, say), a session opened with `RP_HOST_FRAMES` makes
+no window. It decodes and keeps its sound clock as a window's session does, and each picture it would show is
+scaled on the graphics card to fit a box the host sets (`rp_frames_size`: aspect kept, never above the video's own
+size, turned as the file says) and handed over as BGRA with its time and a sequence number. Only the newest frame
+is kept: a host slower than the video skips frames instead of falling behind (`rp_frames_counts` says how many
+were replaced). The frame waits in graphics memory the processor can read (a ring of three) until the host takes it
+with `rp_frame_take`, which copies it straight into the host's buffer: that copy is the only one on the processor.
+`rp_frames_event` is an event set when a new frame waits, for a host's event loop (Qt's `QWinEventNotifier`, say).
+Play, pause, the exact seek, steps both ways and the speed work as with a window, and `rp_pause_at(h, t)` pauses
+on the first frame at or after `t` (a seek, a step, a stop or a pause clears it).
+
+`rp_probe_json(path)` reads a file's facts (container, duration, tracks with their size, frame rate, rotation,
+sound rate and channels) with no session and no graphics device. `rp_strip(path, count, height)` makes a
+timeline's pictures with no window: picture i is the frame nearest the middle of the i-th share of the length (a
+video over 60 s: the keyframe nearest it), decoded and scaled on the graphics card, drawn up to 4 times as big each
+way and averaged down so small pictures do not alias. Both fail with `RP_E_IO` and a reason ("reelport can't read
+this file: ...") for what reelport can't read, so a host can fall back to another tool.
+
+The rotation in a file is now read: the MP4 track header's matrix and Matroska's `ProjectionPoseRoll`, given as
+FFmpeg reports it (counter-clockwise degrees: 0, 90, 180 or -90) in `rp_media_json`, `rp_tracks_json` and the probe.
+Frames for the host and timeline pictures come turned; a window's picture is not turned yet.
+
+### Checked
+
+Against FFmpeg 9.0.1 (the programs, as a black box) on generated frame-numbered files (1280 x 720, 30 fps, a
+number in black and white blocks on each frame; 30 s with a keyframe every 30 frames and 10 min with one every 60,
+both with B-frames) and the 12 corpus videos (H.264, HEVC, AV1 and VP9 at 1080p30, 1080p60 and 2160p60):
+
+- **The exact frame**: 30 of 30 seeks on the 30 s file and 12 of 12 on the 10 min file show the frame asked for;
+  10 of 10 steps on and 10 of 10 back on each; `rp_pause_at` stops on frame 540 and on frame 3150 with no frame
+  after. Control: each check run against the frame after fails.
+- **Colours**: frames for the host against FFmpeg's frame at the same size, PSNR over B, G and R: 32.5 to 35.2 dB
+  at the video's own size and 31.0 to 36.5 dB at 960 x 540, with FFmpeg told BT.709. These files name no colour
+  matrix; reelport takes BT.709 for 720 lines and up, FFmpeg takes BT.601 for any untagged file (24.1 to 25.2 dB
+  against that). Controls: FFmpeg's frame 30 later gives 11.0 to 18.0 dB, red and blue swapped 3.8 to 4.9 dB.
+  Against reelport's own decode converted on the processor (chroma interpolated the same way), a host frame is
+  within 1 level (mean 0.019).
+- **Timeline pictures**: 24 pictures 48 tall land within 0.008 s of their slots' middles on the 30 s file (FFmpeg
+  as Latheport runs it: 0.025 s) and within 0.5 s on the 10 min file (keyframes; FFmpeg: 1.5 s); graded one slot
+  later they fail. Against FFmpeg's area scaling: 31.8 to 32.4 dB (one bilinear tap per pixel gave 24.6 to 25.4 dB;
+  the averaging costs 1.1 to 1.5 ms a strip, taking turns over 5 rounds).
+- **Against Latheport's editor today** (puretech-player 0.1.3 with FFmpeg; the same Qt stage at 960 x 540, 13
+  videos, 3 rounds taking turns, medians; Latheport's `benchmarks/scorecard/m10editor.py`):
+
+  | | reelport | FFmpeg |
+  |---|---|---|
+  | seek to the frame shown | 2.8 to 13.2 ms | 37.1 to 129.8 ms |
+  | step back | 6.2 to 41.9 ms | 38.1 to 136.1 ms |
+  | step on | 2.3 to 3.8 ms | 0.7 to 1.2 ms |
+  | first open in a process | 209 to 229 ms | 129 to 192 ms |
+  | a later open | 12 to 48 ms | 59 to 127 ms |
+  | playing, CPU (one core = 100 %) | 15.5 to 39.3 % | 26.1 to 184.8 % |
+  | frames handed over, 15 s at 60 fps | 900 of 901 | 898 to 899 of 901 |
+  | private memory | 103 to 296 MB | 122 to 295 MB |
+  | probe | 0.3 to 2.8 ms (10 min MP4: 85 ms) | 35 to 65 ms |
+  | 24 timeline pictures, 30 s / 10 min | 219 / 80 ms | 296 / 936 ms |
+
+  Every seek and step was exact on both, and no frame was late. The CPU number is the processor's; the graphics
+  card's decoding is not in it. The first open makes the graphics device, which later opens reuse.
+- **The probe** matches ffprobe on 20 files (duration within 0.05 s, track counts, size, frame rate, rotation, sound
+  rate and channels); graded with the height 2 off, it fails.
+
 ## Interface
 
 A plain C interface, usable from C, Rust and Python's ctypes. [reelport/reelport.h](reelport/reelport.h) is the
@@ -941,6 +1005,9 @@ contract: every function, code, flag, structure and thread rule is written there
   restarts at the same position), `rp_chapter_count`, `rp_chapter_get`, `rp_media_json` (container, duration,
   title, tags, chapters and tracks with their languages and names).
 - **Pictures**: `rp_snapshot` copies the picture on screen to the caller's buffer (BGRA, 8 bits a channel).
+- **Frames for the host** (`RP_HOST_FRAMES`, no window): `rp_frame_take`, `rp_frames_size`, `rp_frames_event`,
+  `rp_frames_counts`; `rp_pause_at` (any video session).
+- **Files without a session**: `rp_probe_json` (a file's facts) and `rp_strip` (a timeline's pictures).
 - **The visualizer** (sound files): `rp_visual_attach`, `rp_visual_style`, `rp_visual_colours`,
   `rp_visual_stats`, `rp_visual_snapshot`, `rp_visual_log`.
 - **Events**: state changes, ticks (4 a second while playing), the end, errors, track, device, handover and input
@@ -967,8 +1034,8 @@ calling thread is doing. With
 `rp_quickstart` takes the same `flags` as before: 0 for normal playback (the graphics card decodes; the software
 decoder takes over by itself when it cannot); 2048 decodes with the software decoder, 1024 decodes and draws on
 the Intel graphics adapter, 1 presents black frames (a control for measuring). `rp_open` and `rp_load` add
-4096 (a hidden window), 8192 (start paused), 16384 (start muted), 32768 (accept handovers) and 65536 (the host takes
-the window's input).
+4096 (a hidden window), 8192 (start paused), 16384 (start muted), 32768 (accept handovers), 65536 (the host takes
+the window's input) and 131072 (no window: frames for the host).
 `rp_decode_frames` (a test aid) gives decoded frames as NV12, or P010 for 10-bit video (two little-endian bytes a
 sample, the value in the top 10 bits).
 
@@ -986,6 +1053,21 @@ with reelport.Player("film.mkv") as p:
     p.speed = 1.5
     p.eq_preset("rock")
     p.wait_state(reelport.State.ENDED, timeout=600)
+```
+
+Frames for the host, the probe and timeline pictures:
+
+```python
+with reelport.Player("clip.mp4", host_frames=True, paused=True, frames_box=(960, 540)) as p:
+    p.seek(12.5)
+    p.pause_at(20.0)
+    p.play()
+    info, pixels = p.take_frame()        # the newest frame (FrameInfo: width, height, pts, seq), or None
+    buf = bytearray(info.width * info.height * 4)
+    p.take_frame_into(buf)               # or straight into the host's own buffer (a QImage's bits, say)
+
+facts = reelport.probe("clip.mp4")      # dict: container, duration, tracks (with "rotation")
+pictures = reelport.strip("clip.mp4", count=24, height=48)  # [Picture: width, height, pts, bgra]
 ```
 
 The DLL is found through `REELPORT_DLL`, next to the package, or in the repository's `target\release`. For
@@ -1015,8 +1097,8 @@ development: `pip install -e python` and `pytest` in `python\` (the tests play t
   calls each, then closes them: no crash, no call stuck, nothing left alive, the slowest close 53 ms (250 played,
   350 ended in an error state). A panic put in on purpose ends the process with 0xc0000409 and a kept session
   is reported.
-- **The Python package**: 25 tests on real playback, all passing (and all failing, as they must, against the
-  previous DLL).
+- **The Python package**: 36 tests on real playback, all passing (the 25 from before interface version 5 also
+  all failing, as they must, against the DLL before them).
 - **Start-up** is unchanged by the new interface: in host B, taking turns with the previous build 6 times each,
   the first frame of a 1080p30 H.264 file came at 231.8 ms (before 231.2), its sound at 272.2 ms (270.3), and a
   FLAC file's sound at 53.6 ms (54.7). It is unchanged by the vocoder and the device pool too (stage 8b against

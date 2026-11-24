@@ -77,7 +77,8 @@ def test_every_function_in_the_header_is_exported_and_the_structs_match():
     assert not missing and len(names) >= 50, missing
     assert ctypes.sizeof(rp._Options) == 72 and ctypes.sizeof(rp._Event) == 24 + rp.EVENT_TEXT
     assert ctypes.sizeof(rp._VisualColours) == 28
-    assert rp.api_version() == 4
+    assert rp.api_version() == 5
+    assert ctypes.sizeof(rp._Frame) == 40
     # the control: a name that is not there is reported missing
     assert not hasattr(rp.lib(), "rp_not_a_function")
 
@@ -725,3 +726,228 @@ def test_the_visualizer_shows_a_sine_in_its_band_and_draws_only_while_playing_an
             p.visual_attach(0)
     finally:
         win.close()
+
+
+# ---- frames for the host, pause at a time, probe and strip (interface version 5) -------------------------------------
+kernel32 = ctypes.windll.kernel32
+kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+kernel32.WaitForSingleObject.restype = wintypes.DWORD
+
+
+def frames_until(p: rp.Player, done, timeout: float = WAIT) -> list[rp.FrameInfo]:
+    """Takes every frame handed over until done(frames taken) holds (or the timeout)."""
+    got: list[rp.FrameInfo] = []
+    end = time.monotonic() + timeout
+    while time.monotonic() < end and not done(got):
+        f = p.take_frame()
+        if f is None:
+            time.sleep(0.003)
+            continue
+        got.append(f[0])
+    return got
+
+
+def near(a: float, b: float, frames: float = 0.25) -> bool:
+    return abs(a - b) < frames / 30
+
+
+def test_frames_for_the_host_come_scaled_with_their_time_and_number():
+    with player(B64, host_frames=True, paused=True, frames_box=(32, 32)) as p:
+        assert p.window == 0
+        ev = p.frames_event
+        # the event is set when the first frame waits
+        assert ev and kernel32.WaitForSingleObject(ev, 10000) == 0
+        info, data = p.take_frame()
+        assert (info.width, info.height, info.pts, info.seq, len(data)) == (32, 24, 0.0, 1, 32 * 24 * 4)
+        assert data[3::4] == b"\xff" * (32 * 24)
+        # the control: nothing new, nothing taken
+        assert p.take_frame() is None and kernel32.WaitForSingleObject(ev, 0) != 0
+        # a bigger box: the frame on show is drawn again, at the video's own size at most
+        p.frames_size(1000, 1000)
+        got = frames_until(p, lambda g: g)
+        assert [(f.width, f.height, f.pts, f.seq) for f in got] == [(64, 48, 0.0, 2)]
+        # a buffer too small: told the size, the frame keeps waiting
+        p.frames_size(0, 24)
+        assert until(lambda: p.take_frame_into(None) is not None)
+        small = p.take_frame_into(bytearray(10))
+        assert small is not None and not small.copied and (small.width, small.height) == (32, 24)
+        full = p.take_frame_into(bytearray(small.nbytes))
+        assert full is not None and full.copied and full.seq == small.seq
+        assert p.state == rp.State.PAUSED
+        for call in (lambda: p.set_rect(0, 0, 10, 10), lambda: setattr(p, "fullscreen", True), lambda: p.set_overlay(0, 0, 4, 4)):
+            with pytest.raises(rp.ReelportError) as e:
+                call()
+            assert e.value.code == rp.Code.UNSUPPORTED
+    # the control: a session with a window has no frames for the host
+    with player(B64, paused=True) as p:
+        assert p.frames_event == 0
+        with pytest.raises(rp.ReelportError) as e:
+            p.take_frame()
+        assert e.value.code == rp.Code.UNSUPPORTED
+
+
+def test_host_frames_have_the_decoded_frames_colours():
+    import numpy as np
+
+    frames = []
+    CB = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_double, ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t, ctypes.c_uint32, ctypes.c_uint32)
+
+    def got(ctx, i, pts, data, n, w, h):
+        frames.append((w, h, ctypes.string_at(data, n)))
+        return 0
+
+    f = rp.lib().rp_decode_frames
+    f.argtypes = [ctypes.c_wchar_p, ctypes.c_double, ctypes.c_uint32, ctypes.c_uint32, CB, ctypes.c_void_p]
+    f.restype = ctypes.c_int32
+    assert f(str(T64), 1.0, 1, 0, CB(got), None) == 1
+    w, h, nv12 = frames[0]
+    # the GPU samples chroma between its samples (bilinear, centred), so the reference does the same; the
+    # snapshot's reference (each chroma sample repeated over its 2 x 2 block) is the control below
+    ref = nv12_to_bgra_bilinear(nv12[: w * h], nv12[w * h:], w, h).reshape(-1)
+    blocky = np.frombuffer(nv12_to_bgra(nv12[: w * h], nv12[w * h:], w, h), np.uint8).astype(int)
+    with player(T64, host_frames=True, paused=True, start=1.0) as p:
+        taken = frames_until(p, lambda g: g and near(g[-1].pts, 1.0))
+        assert taken and near(taken[-1].pts, 1.0), [x.pts for x in taken]
+        p.seek(1.0)
+        buf = bytearray(64 * 48 * 4)
+
+        def took_it():
+            i = p.take_frame_into(buf)
+            return i is not None and i.copied and near(i.pts, 1.0)
+
+        assert until(took_it)
+    px = np.frombuffer(bytes(buf), np.uint8).astype(int)
+    assert np.abs(px - ref).mean() <= 0.25 and np.abs(px - ref).max() <= 2, (np.abs(px - ref).mean(), np.abs(px - ref).max())
+    # the controls: red and blue swapped, and the blocky chroma reference, must fail the same comparison
+    assert np.abs(px.reshape(-1, 4)[:, [2, 1, 0, 3]].reshape(-1) - ref).mean() > 10
+    assert np.abs(px - blocky).mean() > 1.0
+
+
+def nv12_to_bgra_bilinear(y: bytes, uv: bytes, w: int, h: int):
+    """BT.601 limited range with chroma interpolated between its samples (centred, clamped at the edges)."""
+    import numpy as np
+
+    Y = (np.frombuffer(y, np.uint8).reshape(h, w).astype(np.float64) - 16) / 219
+    C = np.frombuffer(uv, np.uint8).reshape(h // 2, w // 2, 2).astype(np.float64)
+
+    def axis(n, m):
+        t = np.clip((np.arange(n) + 0.5) / 2 - 0.5, 0, m - 1)
+        i0 = np.floor(t).astype(int)
+        return i0, np.minimum(i0 + 1, m - 1), t - i0
+
+    y0, y1, fy = axis(h, h // 2)
+    x0, x1, fx = axis(w, w // 2)
+    rows = C[y0] * (1 - fy)[:, None, None] + C[y1] * fy[:, None, None]
+    C = (rows[:, x0] * (1 - fx)[None, :, None] + rows[:, x1] * fx[None, :, None] - 128) / 224
+    cb, cr = C[..., 0], C[..., 1]
+    r = Y + 1.402 * cr
+    b = Y + 1.772 * cb
+    g = (Y - 0.299 * r - 0.114 * b) / 0.587
+    out = np.stack([b, g, r, np.ones_like(r)], -1)
+    return np.clip(np.round(out * 255), 0, 255).astype(int)
+
+
+def test_host_frames_seek_step_speed_and_newest_only():
+    with player(T64, host_frames=True, paused=True) as p:
+        frames_until(p, lambda g: g)
+        # an exact seek to a frame between keyframes (every 15 frames): the keyframe may come first, the frame last
+        p.seek(24 / 30)
+        got = frames_until(p, lambda g: g and near(g[-1].pts, 0.8))
+        assert near(got[-1].pts, 0.8) and all(f.pts <= 0.8 + 1e-6 for f in got), [f.pts for f in got]
+        p.frame_step(1)
+        assert near(frames_until(p, lambda g: g)[-1].pts, 25 / 30)
+        p.frame_step(-1)
+        back = frames_until(p, lambda g: g)
+        # step back shows only the frame before (no keyframe on the way)
+        assert [round(f.pts * 30) for f in back] == [24], [f.pts for f in back]
+        # newest only: frames drawn while the host looks away are replaced, the one taken is the newest
+        drawn0, skipped0 = p.frames_counts()
+        p.seek(0.0)
+        p.play()
+        time.sleep(0.6)
+        drawn, skipped = p.frames_counts()
+        f = p.take_frame()
+        assert f is not None and f[0].seq >= drawn, (f, drawn)
+        assert drawn - drawn0 >= 10 and skipped - skipped0 >= drawn - drawn0 - 3, (drawn - drawn0, skipped - skipped0)
+        # 2x: the frames' time runs twice as fast as the wall clock
+        p.pause()
+        p.seek(0.0)
+        frames_until(p, lambda g: g and near(g[-1].pts, 0.0))
+        p.speed = 2.0
+        t0 = time.monotonic()
+        p.play()
+        got = frames_until(p, lambda g: g and g[-1].pts >= 1.0, timeout=3)
+        wall = time.monotonic() - t0
+        assert got and got[-1].pts >= 1.0 and 0.35 < wall < 0.75, (wall, got[-1].pts if got else None)
+
+
+def test_pause_at_stops_on_its_frame_and_a_seek_clears_it():
+    with player(T64, host_frames=True, paused=True) as p:
+        frames_until(p, lambda g: g)
+        p.seek(0.2)
+        frames_until(p, lambda g: g and near(g[-1].pts, 0.2))
+        p.pause_at(0.6)
+        p.play()
+        got = frames_until(p, lambda g: g and g[-1].pts >= 0.6 - 1e-6)
+        assert p.wait_state(rp.State.PAUSED) == rp.State.PAUSED
+        time.sleep(0.3)
+        after = frames_until(p, lambda g: False, timeout=0.3)
+        assert round(got[-1].pts * 30) == 18 and not after, ([f.pts for f in got[-3:]], [f.pts for f in after])
+        assert near(p.position, 0.6)
+        # a seek clears it: playing on goes past 0.6 to the end
+        p.pause_at(0.9)
+        p.seek(0.6)
+        p.play()
+        assert p.wait_state(rp.State.ENDED) == rp.State.ENDED
+        # the control: without pause_at the same play does not stop at 0.6
+        p.seek(0.2)
+        p.play()
+        got = frames_until(p, lambda g: g and g[-1].pts > 0.8)
+        assert got[-1].pts > 0.8
+    # a window's session takes it too; a sound file does not
+    with player(T64, paused=True) as p:
+        assert p.wait_state(rp.State.PAUSED) == rp.State.PAUSED
+        p.pause_at(0.3)
+        p.play()
+        assert until(lambda: p.state == rp.State.PAUSED and near(p.stats()["shown_pts"], 0.3)), p.stats()["shown_pts"]
+    with player(SOUND) as p:
+        with pytest.raises(rp.ReelportError) as e:
+            p.pause_at(0.3)
+        assert e.value.code == rp.Code.UNSUPPORTED
+
+
+def test_probe_without_a_session():
+    m = rp.probe(B64)
+    v = [t for t in m["tracks"] if t["kind"] == "video"]
+    assert m["container"] == "MP4" and (v[0]["codec"], v[0]["width"], v[0]["height"], v[0]["rotation"]) == ("H.264", 64, 48, 0)
+    assert abs(v[0]["fps"] - 30) < 0.01
+    for name, turn in (("b64-r90.mp4", 90), ("b64-r180.mp4", 180), ("b64-r270.mkv", -90)):
+        assert [t["rotation"] for t in rp.probe(FX / name)["tracks"] if t["kind"] == "video"] == [turn], name
+    s = rp.probe(SOUND)
+    # ffprobe: flac, 8000 Hz, 2 channels
+    assert [(t["kind"], t["codec"], t["rate"], t["channels"]) for t in s["tracks"]] == [("sound", "FLAC", 8000, 2)]
+    # what reelport can't read says so (the host falls back to FFmpeg)
+    for bad in (ROOT / "README.md", FX / "no-such-file.mp4"):
+        with pytest.raises(rp.ReelportError) as e:
+            rp.probe(bad)
+        assert e.value.code == rp.Code.IO and "reelport can't read this file" in e.value.message
+    assert rp.debug_live()["sessions"] == 0
+
+
+def test_strip_pictures_spread_along_the_video():
+    pics = rp.strip(T64, 6, 24)
+    assert [(p.width, p.height, len(p.bgra)) for p in pics] == [(32, 24, 32 * 24 * 4)] * 6
+    want = [(i + 0.5) * 1.5 / 6 for i in range(6)]
+    assert all(abs(p.pts - w) <= 0.5 / 30 + 1e-6 for p, w in zip(pics, want)), [p.pts for p in pics]
+    # the control: one slot later is not where they are
+    assert not all(abs(p.pts - w - 0.25) <= 0.5 / 30 for p, w in zip(pics, want))
+    # turned as the file says: 90 degrees, 18 wide
+    assert {(p.width, p.height) for p in rp.strip(FX / "b64-r90.mp4", 3, 24)} == {(18, 24)}
+    # no video, no strip: an error that says so
+    for bad in (SOUND, FX / "no-such-file.mp4"):
+        with pytest.raises(rp.ReelportError) as e:
+            rp.strip(bad, 4, 24)
+        assert e.value.code == rp.Code.IO and "reelport can't make this file's pictures" in e.value.message
+    with pytest.raises(rp.ReelportError) as e:
+        rp.strip(T64, 0, 24)
+    assert e.value.code == rp.Code.ARG

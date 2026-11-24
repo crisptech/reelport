@@ -88,6 +88,9 @@ pub mod flags {
     /// dropped files come as INPUT events; the window still answers Space (pause) and Esc in full screen (leave
     /// it) by itself, and Esc no longer closes it.
     pub const HOST_INPUT: u32 = 65536;
+    /// No window: the pictures go to the host as BGRA frames scaled to fit a box it sets (rp_frame_take), each
+    /// with its time and a sequence number; an event says when a new one waits (interface version 5).
+    pub const HOST_FRAMES: u32 = 131072;
     /// Test switch for the storm test's control: commands queued without holding the lock throughout.
     pub const TEST_SPLIT_COMMANDS: u32 = 1 << 30;
     /// Test switch for the fuzz's control: the render thread panics (a release build ends the process).
@@ -133,6 +136,9 @@ pub enum Command {
     Stop,
     /// The picture on screen, as BGRA.
     Snapshot(std::sync::mpsc::Sender<Result<Snapshot, String>>),
+    /// Pause on the first frame at or after this time while playing (None: no such pause). A seek, a step, a
+    /// stop or a pause clears it; so does reaching it.
+    PauseAt(Option<f64>),
 }
 
 /// A copy of the picture on screen: `width` x `height` pixels, four octets each (blue, green, red, 255), rows
@@ -422,10 +428,11 @@ impl Shared {
 
     /// The window is there (0: it could not be made): the render thread may go on.
     pub fn set_window(&self, hwnd: HWND) {
+        let hosted = self.flags & flags::HOST_FRAMES != 0;
         self.update(|s| {
             s.hwnd = hwnd;
             s.window_done = true;
-            if hwnd == 0 {
+            if hwnd == 0 && !hosted {
                 s.closing = true;
             }
         });

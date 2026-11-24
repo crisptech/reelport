@@ -13,6 +13,13 @@ cbuffer Colour : register(b0) {
     float4 uv_map;  // texture coordinate = uv * uv_map.xy + uv_map.zw (the visible part of the coded picture)
 };
 
+// The picture's turn for showing (the vertex shader's): picture uv = (dot(turn.xy, uv), dot(turn.zw, uv)) +
+// turn_at.xy, where uv is where the pixel is in the turned picture (identity: turn (1, 0, 0, 1), turn_at 0)
+cbuffer Turn : register(b1) {
+    float4 turn;
+    float4 turn_at;
+};
+
 struct VsOut {
     float4 pos : SV_Position;
     float2 uv : TEXCOORD0;
@@ -22,7 +29,7 @@ VsOut vs_main(uint id : SV_VertexID) {
     VsOut o;
     float2 uv = float2((id << 1) & 2, id & 2);
     o.pos = float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
-    o.uv = uv;
+    o.uv = float2(dot(turn.xy, uv), dot(turn.zw, uv)) + turn_at.xy;
     return o;
 }
 

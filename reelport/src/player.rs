@@ -1,4 +1,4 @@
-﻿//! Playback on the render thread: frames read by the MP4 or Matroska reader (demux) go through the codec's
+//! Playback on the render thread: frames read by the MP4 or Matroska reader (demux) go through the codec's
 //! bookkeeping (h264, hevc, av1, vp9) to the graphics card's decoder (dxva); decoded pictures wait in display order in
 //! a short queue and are presented on the vertical blank once the clock (the sound device's) reaches them.
 //! Pictures never leave the graphics card. When the graphics card cannot decode an H.264 stream (or software
@@ -752,6 +752,7 @@ pub fn run(shared: &Shared) -> Result<(), String> {
     let matrix = if matrix == 2 { src.video.matrix.unwrap_or(2) } else { matrix };
     let full_range = full_range || src.video.full_range == Some(true);
     let reader = src.demux.describe();
+    let rotation = src.video.rotation;
     let mut st = stream_for(r.device(), src, f)?;
     shared.mark("decoder ready");
     let visible = st.dec.visible();
@@ -759,6 +760,11 @@ pub fn run(shared: &Shared) -> Result<(), String> {
     {
         let (texture, slices) = st.dec.source();
         r.set_source(texture, slices, st.dec.format(), &colour, (visible.2, visible.3))?;
+    }
+    let host = shared.win.frames.clone();
+    if host.is_some() && rotation != 0 {
+        // frames for the host come turned as the file says (a phone's upright video stands up)
+        r.set_turn(rotation)?;
     }
     let black = f & flags::BLACK != 0;
     if let Ok(mut s) = shared.stats.lock() {
@@ -778,11 +784,19 @@ pub fn run(shared: &Shared) -> Result<(), String> {
     st.skip_before = first.pts + st.frame / 2.0;
     st.dec.retain(first.surface);
     shared.mark("first frame decoded");
-    let (w, h) = render::client_size(hwnd);
-    r.attach(hwnd, w, h)?;
-    shared.mark("swap chain ready");
+    match host {
+        Some(out) => {
+            r.attach_host(out);
+            shared.mark("frames for the host");
+        }
+        None => {
+            let (w, h) = render::client_size(hwnd);
+            r.attach(hwnd, w, h)?;
+            shared.mark("swap chain ready");
+        }
+    }
     let slice = st.dec.present(&r.device().context, first.surface)?;
-    r.draw(if black { None } else { Some(slice) }, 0)?;
+    r.draw(if black { None } else { Some(slice) }, 0, first.pts)?;
     shared.trace.mark("first present returned");
     // paused or not from the first look on (the state is read as soon as the picture is up)
     if let Ok(mut s) = shared.stats.lock() {
@@ -795,7 +809,7 @@ pub fn run(shared: &Shared) -> Result<(), String> {
         unsafe { crate::sys::PostMessageW(hwnd, render::MSG_SHOW, 0, 0) };
     }
     let look = (matrix, full_range, bits, (visible.2, visible.3));
-    let mut p = Playback { st, clock: Clock::new(), shown: first, black, vsync: 1.0 / 60.0, last_wait: None, timer: crate::sys::Timer::new(), look, sound_gen: 0, held_counted: false };
+    let mut p = Playback { st, clock: Clock::new(), shown: first, black, vsync: 1.0 / 60.0, last_wait: None, timer: crate::sys::Timer::new(), look, sound_gen: 0, held_counted: false, pause_at: None };
     p.calibrate(&mut r);
     shared.mark(&format!("vertical blank every {:.2} ms", p.vsync * 1000.0));
     if let Ok(mut s) = shared.stats.lock() {
@@ -888,7 +902,12 @@ struct Playback {
     sound_gen: u64,
     /// The picture on screen was counted as held (shown on past the next one's time).
     held_counted: bool,
+    /// Pause on the first picture at or after this time (Command::PauseAt).
+    pause_at: Option<f64>,
 }
+
+/// A picture this close before the pause-at time counts as at it (times read from a file are rounded).
+const PAUSE_AT_SLACK: f64 = 1e-3;
 
 impl Playback {
     fn show(&mut self, r: &mut render::Renderer, pic: Pic, sync: u32) -> Result<(), String> {
@@ -902,7 +921,7 @@ impl Playback {
             self.look.3 = pic.size;
         }
         let slice = self.st.dec.present(&r.device().context, pic.surface)?;
-        r.draw(if self.black { None } else { Some(slice) }, sync)?;
+        r.draw(if self.black { None } else { Some(slice) }, sync, pic.pts)?;
         let old = std::mem::replace(&mut self.shown, pic);
         self.st.dec.release(old.surface);
         self.held_counted = false;
@@ -988,7 +1007,11 @@ impl Playback {
                 }
             }
             for c in commands {
+                if matches!(c, Command::Pause | Command::Seek(..) | Command::SeekFast(..) | Command::Step(_) | Command::Stop) {
+                    self.pause_at = None;
+                }
                 match c {
+                    Command::PauseAt(t) => self.pause_at = t,
                     Command::Pause => self.clock.pause(),
                     Command::Toggle if self.clock.running() => self.clock.pause(),
                     Command::Play | Command::Toggle => {
@@ -1019,9 +1042,10 @@ impl Playback {
                 }
             }
             if let Some((w, h)) = resize {
-                if w > 0 && h > 0 && r.resize(w, h)? {
+                // frames for the host: 0 is the video's own size
+                if (r.hosted() || (w > 0 && h > 0)) && r.resize(w, h)? {
                     let slice = self.st.dec.slice(self.shown.surface);
-                    r.draw(if self.black { None } else { Some(slice) }, 0)?;
+                    r.draw(if self.black { None } else { Some(slice) }, 0, self.shown.pts)?;
                     shared.mark(&format!("redrawn {w}x{h}"));
                 }
             }
@@ -1050,11 +1074,17 @@ impl Playback {
                 let mut dropped = 0;
                 let newest = shared.flags & flags::TEST_SHOW_NEWEST != 0;
                 let take = due_count(&self.st.queue, now, due, self.st.frame, self.vsync * pace, newest);
+                let mut stop = false;
                 for _ in 0..take {
                     let next = self.st.queue.pop_front().unwrap();
+                    // the pause-at picture is shown whatever came due after it, and nothing after it
+                    stop = self.pause_at.is_some_and(|t| next.pts >= t - PAUSE_AT_SLACK);
                     if let Some(old) = pick.replace(next) {
                         self.st.dec.release(old.surface);
                         dropped += 1;
+                    }
+                    if stop {
+                        break;
                     }
                 }
                 if let Some(pic) = pick {
@@ -1065,6 +1095,12 @@ impl Playback {
                         s.shown += 1;
                         s.dropped += dropped;
                         s.late += late as u64;
+                    }
+                    if stop {
+                        self.clock.pause();
+                        self.clock.set(pic.pts);
+                        self.pause_at = None;
+                        shared.mark(&format!("paused at {:.3} s (asked)", pic.pts));
                     }
                 }
             }
@@ -1227,6 +1263,136 @@ pub fn decode_frames(path: &Path, start: f64, count: u32, f: u32, mut each: impl
         } else {
             st.decode_next()?;
         }
+    }
+    Ok(n)
+}
+
+/// Videos longer than this (seconds) have their strip of pictures read by keyframes only.
+pub const STRIP_KEYFRAMES_ONLY: f64 = 60.0;
+
+/// A strip picture is drawn up to this many times its size each way, then averaged down.
+const STRIP_OVERDRAW: u32 = 4;
+
+/// Averages each `k` x `k` block of the BGRA picture `big` (rows `pitch` bytes apart) into one pixel of `out`
+/// (`width` x `height`, rows packed), rounding to nearest.
+fn shrink(big: &[u8], pitch: usize, k: usize, width: usize, height: usize, out: &mut [u8]) {
+    let n = (k * k) as u32;
+    for y in 0..height {
+        for x in 0..width {
+            let mut sum = [0u32; 4];
+            for dy in 0..k {
+                let at = (y * k + dy) * pitch + x * k * 4;
+                for px in big[at..at + k * 4].as_chunks::<4>().0 {
+                    for c in 0..4 {
+                        sum[c] += px[c] as u32;
+                    }
+                }
+            }
+            let o = (y * width + x) * 4;
+            for c in 0..4 {
+                out[o + c] = ((sum[c] + n / 2) / n) as u8;
+            }
+        }
+    }
+}
+
+/// The picture at `t` for a strip: the frame nearest `t` (decoded from the keyframe before it), or with
+/// `keys_only` the keyframe nearest `t` (the one before it or the one after, whichever is closer). The surface is
+/// retained for the caller.
+fn strip_picture(st: &mut Stream, t: f64, keys_only: bool) -> Result<Option<Pic>, String> {
+    if keys_only {
+        let mut key = st.restart_at(t)?;
+        let ahead = t + (t - key);
+        if t - key > st.frame && ahead < st.duration() {
+            // the next keyframe may be nearer: it is the one at or before a time as far past t as this one is before
+            let next = st.restart_at(ahead)?;
+            if next > t && next - t < t - key {
+                key = next;
+            } else {
+                key = st.restart_at(t)?;
+            }
+        }
+        st.skip_before = f64::INFINITY;
+        loop {
+            match st.decode_next()? {
+                Some(p) => {
+                    st.dec.retain(p.surface);
+                    return Ok(Some(Pic { surface: p.surface, pts: key, size: p.size }));
+                }
+                None if st.eos => return Ok(None),
+                None => {}
+            }
+        }
+    }
+    st.restart_at(t)?;
+    st.skip_before = t - st.frame / 2.0;
+    loop {
+        if let Some(p) = st.queue.pop_front() {
+            // the queue's hold on the surface passes to the caller
+            return Ok(Some(p));
+        }
+        if st.eos {
+            return Ok(None);
+        }
+        st.decode_next()?;
+    }
+}
+
+/// `count` pictures spread along a video with no window, `height` pixels tall (as wide as the picture's aspect
+/// gives, turned as the file says, made even), for a timeline: picture i is the frame nearest the middle of the
+/// i-th share of the length (videos over STRIP_KEYFRAMES_ONLY seconds: the keyframe nearest it). Each goes to
+/// `each` as BGRA (rows top down, no padding) with its time; returns how many were made.
+pub fn strip(path: &Path, count: u32, height: u32, f: u32, mut each: impl FnMut(u32, f64, &[u8], u32, u32) -> bool) -> Result<u32, String> {
+    // SAFETY: joins this thread to the multithreaded apartment (an error for a thread already in another one is
+    // harmless: nothing here needs an apartment)
+    unsafe { crate::sys::CoInitializeEx(std::ptr::null_mut(), crate::sys::COINIT_MULTITHREADED) };
+    let src = open(path, None, &|_| {})?;
+    let (matrix, full_range, bits) = src.book.colour();
+    let matrix = if matrix == 2 { src.video.matrix.unwrap_or(2) } else { matrix };
+    let full_range = full_range || src.video.full_range == Some(true);
+    let rotation = src.video.rotation;
+    let mut r = render::Renderer::new(render::create_device(f, &|_| {})?)?;
+    let mut st = stream_for(r.device(), src, f)?;
+    let visible = st.dec.visible();
+    let colour = render::colour_bits(matrix, full_range, visible, st.dec.coded(), if st.dec.format() == crate::sys::DXGI_FORMAT_P010 { bits.max(10) } else { 8 });
+    {
+        let (texture, slices) = st.dec.source();
+        r.set_source(texture, slices, st.dec.format(), &colour, (visible.2, visible.3))?;
+    }
+    if rotation != 0 {
+        r.set_turn(rotation)?;
+    }
+    let (sw, sh) = r.shown_size();
+    let width = (((height as f64 * sw as f64 / sh.max(1) as f64).round() as u32) / 2 * 2).max(2);
+    // drawn STRIP_OVERDRAW times as big (as far as the video has the pixels) and averaged down: one bilinear tap
+    // per pixel over a 15x shrink aliases (22-25 dB against FFmpeg's area scaling; 4x and averaged: 39-41 dB)
+    let k = (sh / height.max(1)).clamp(1, STRIP_OVERDRAW);
+    let size = (width * k, height * k);
+    let staging = render::staging(&r.device().device, size)?;
+    let mut keep = (crate::sys::Com::null(), crate::sys::Com::null(), (0, 0));
+    let duration = st.duration();
+    let keys_only = duration > STRIP_KEYFRAMES_ONLY;
+    let row = width as usize * 4;
+    let mut data = vec![0u8; row * height as usize];
+    let mut n = 0;
+    for i in 0..count {
+        let t = (i as f64 + 0.5) * duration / count as f64;
+        let Some(pic) = strip_picture(&mut st, t, keys_only)? else { continue };
+        let drawn = st.dec.present(&r.device().context, pic.surface).and_then(|slice| r.draw_off_screen(Some(slice), size, &staging, &mut keep));
+        st.dec.release(pic.surface);
+        drawn?;
+        // SAFETY: the staging texture was just copied into; it is unmapped again before the next draw
+        unsafe {
+            let ctx = &r.device().context;
+            let (p, pitch) = render::map_read(ctx, &staging)?;
+            let big = std::slice::from_raw_parts(p, pitch * (size.1 as usize - 1) + size.0 as usize * 4);
+            shrink(big, pitch, k as usize, width as usize, height as usize, &mut data);
+            render::unmap(ctx, &staging);
+        }
+        if !each(n, pic.pts, &data, width, height) {
+            break;
+        }
+        n += 1;
     }
     Ok(n)
 }
@@ -1420,7 +1586,7 @@ pub fn sound_thread(shared: Arc<Shared>) {
                         clock.set(0.0);
                         set_stopped(true);
                     }
-                    Command::Step(_) => {}
+                    Command::Step(_) | Command::PauseAt(_) => {}
                     Command::Snapshot(tx) => {
                         let _ = tx.send(Err("a sound file has no picture".into()));
                     }
@@ -1524,5 +1690,25 @@ mod tests {
         // nothing due, one due
         assert_eq!(due_count(&q, 0.9, 0.95, frame, refresh, false), 0);
         assert_eq!(due_count(&q, 0.998, 1.0098, frame, refresh, false), 1);
+    }
+
+    #[test]
+    fn strip_pictures_average_each_block_and_skip_the_row_padding() {
+        // 4 x 2 pixels averaged 2 x 2 into 2 x 1; rows 20 bytes apart (4 bytes of padding, 0xEE, never read)
+        let mut big = vec![0xEEu8; 20 * 2];
+        let px = [[0, 0, 0, 255], [4, 8, 12, 255], [100, 0, 0, 255], [101, 0, 0, 255], [8, 8, 8, 255], [0, 0, 1, 255], [100, 0, 0, 255], [102, 0, 0, 255]];
+        for (i, p) in px.iter().enumerate() {
+            let at = (i / 4) * 20 + (i % 4) * 4;
+            big[at..at + 4].copy_from_slice(p);
+        }
+        let mut out = [0u8; 8];
+        shrink(&big, 20, 2, 2, 1, &mut out);
+        // (0 + 4 + 8 + 0) / 4 = 3, (8 + 8) / 4 = 4, (12 + 8 + 1) / 4 = 5.25 -> 5; (100 + 101 + 100 + 102) / 4 = 100.75 -> 101
+        assert_eq!(out, [3, 4, 5, 255, 101, 0, 0, 255]);
+        // the control: k = 1 copies the top-left pixels, which differ from the averages
+        let mut one = [0u8; 8];
+        shrink(&big, 20, 1, 2, 1, &mut one);
+        assert_eq!(one, [0, 0, 0, 255, 4, 8, 12, 255]);
+        assert_ne!(one, out);
     }
 }

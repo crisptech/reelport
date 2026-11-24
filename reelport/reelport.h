@@ -61,7 +61,7 @@
 extern "C" {
 #endif
 
-#define RP_API_VERSION 4
+#define RP_API_VERSION 5
 
 /* ---- codes ---- */
 #define RP_OK              0
@@ -125,6 +125,8 @@ typedef void (*rp_event_cb)(void* ctx, const rp_event* ev);
 #define RP_ACCEPT_HANDOVER 32768u /* take paths other processes hand over (rp_handover) */
 #define RP_HOST_INPUT      65536u /* keys, double-clicks, mouse moves, the wheel, context menus and dropped files
                                      go to the host as INPUT events; Esc leaves full screen but never closes */
+#define RP_HOST_FRAMES     131072u /* no window: the pictures go to the host as BGRA frames (rp_frame_take,
+                                     interface version 5); rp_options.width and height are the box they fit */
 #define RP_SOFTWARE        2048u  /* decode H.264 on the processor even when the graphics card could */
 /* 1 to 1024: start-up experiments kept from the first milestones (see the README) */
 
@@ -187,7 +189,7 @@ size_t  rp_media_json(void* h, char* buf, size_t cap);  /* container, duration, 
                                                              note (how the file was read: an AVI index rebuilt...) */
 size_t  rp_tracks_json(void* h, char* buf, size_t cap); /* [{"kind","id","codec","language","name","default",
                                                             "playable","why","rate","channels","width","height",
-                                                            "fps","selected"}] */
+                                                            "fps","rotation","selected"}] */
 int32_t rp_select_track(void* h, int32_t kind, int64_t id); /* sound: changes in place; video: restarts the
                                                                picture at the position; a TRACKS event follows */
 int32_t rp_chapter_count(void* h);              /* Matroska chapters; MP4 chapter tracks (or Nero chpl) */
@@ -197,6 +199,49 @@ int32_t rp_chapter_get(void* h, int32_t i, double* start, double* end, char* tit
 /* The picture on screen as BGRA, 4 octets a pixel, rows top down, no padding. With buf NULL or too small:
    RP_E_BUFFER and the size in *width, *height (needs width * height * 4 octets). Video only. */
 int32_t rp_snapshot(void* h, uint8_t* buf, size_t cap, uint32_t* width, uint32_t* height);
+
+/* ---- frames for the host (interface version 5) ----
+   A session opened with RP_HOST_FRAMES makes no window. It decodes and keeps its sound clock as a window's session
+   does (play, pause, seek, steps, speed, rp_pause_at), and each picture it would show is scaled on the graphics card
+   to fit a box the host sets (aspect kept, never above the video's own size, turned as the file says) and handed
+   over: only the newest is kept, so a host slower than the video skips frames instead of falling behind. The
+   picture stays in graphics memory the processor can read until the host copies it out with rp_frame_take: that
+   copy is the only one on the processor. The window calls (rp_set_rect, full screen, overlay) give
+   RP_E_UNSUPPORTED; rp_window gives 0. */
+typedef struct rp_frame {
+    uint32_t size;    /* sizeof(rp_frame), set by the host */
+    uint32_t width;   /* BGRA, 4 octets a pixel, rows top down */
+    uint32_t height;
+    uint32_t stride;  /* octets from row to row in the host's buffer: width * 4 */
+    double pts;       /* the frame's time in seconds */
+    uint64_t seq;     /* 1, 2, 3, ... in the order the frames were drawn (it carries on over rp_load) */
+    uint64_t skipped; /* frames replaced by a newer one before the host took them, so far */
+} rp_frame;
+/* 1: the newest frame not taken yet is copied into buf; 0: none new since the last take; RP_E_BUFFER: buf is NULL
+   or smaller than width * height * 4 (info says the size; the frame stays waiting) */
+int32_t  rp_frame_take(void* h, uint8_t* buf, size_t cap, rp_frame* info);
+int32_t  rp_frames_size(void* h, uint32_t width, uint32_t height); /* the box (0: no limit); the frame on show is
+                                                                      drawn again when its size changes */
+intptr_t rp_frames_event(void* h);  /* an auto-reset event set when a new frame waits; valid until rp_close */
+int32_t  rp_frames_counts(void* h, uint64_t* drawn, uint64_t* skipped);
+/* while playing, pause on the first frame at or after `seconds` (negative: none); a seek, a step, a stop or a pause
+   clears it, and so does reaching it. Video only (any session, with or without a window) */
+int32_t  rp_pause_at(void* h, double seconds);
+
+/* ---- files without a session (interface version 5) ---- */
+typedef int32_t (*rp_frame_cb)(void* ctx, uint32_t index, double pts, const uint8_t* data, size_t len,
+                               uint32_t w, uint32_t h); /* a picture (rp_strip: BGRA; rp_decode_frames: NV12 or P010);
+                                                           return 0 to go on */
+/* rp_media_json's object for a file, read without a session or a graphics device (tracks also give "rotation":
+   counter-clockwise degrees, 0, 90, 180 or -90, as FFmpeg reports it); 0 when reelport can't read it
+   (rp_last_error says why) */
+size_t  rp_probe_json(const wchar_t* path, char* buf, size_t cap);
+/* `count` pictures spread along a video, `height` tall, for a timeline: picture i is the frame nearest the middle of
+   the i-th share of the length (a video over 60 s: the keyframe nearest it), BGRA to `cb` (data is width * height * 4
+   octets, rows top down) with its time; the graphics card decodes and scales (drawn up to 4 times as big each way and
+   averaged down, so small pictures do not alias), no window. Returns the pictures made, or
+   a negative code (RP_E_IO: reelport can't read or decode the file, rp_last_error says why) */
+int32_t rp_strip(const wchar_t* path, uint32_t count, uint32_t height, uint32_t flags, rp_frame_cb cb, void* ctx);
 
 /* ---- events ---- */
 int32_t rp_set_callback(void* h, rp_event_cb cb, void* ctx);   /* NULL: back to the queue */
@@ -261,8 +306,6 @@ size_t  rp_last_error(char* buf, size_t cap);   /* why this thread's last failed
 int32_t rp_debug_live(int64_t* out /* 4: sessions, playbacks, threads, windows */);
 int32_t rp_debug_commands(void* h, uint64_t* queued, uint64_t* taken, uint64_t* waiting);
 uint64_t rp_debug_lost_commands(void);       /* commands lost over every playback closed so far */
-typedef int32_t (*rp_frame_cb)(void* ctx, uint32_t index, double pts, const uint8_t* data, size_t len,
-                               uint32_t w, uint32_t h); /* NV12 or P010; return 0 to go on */
 int32_t rp_decode_frames(const wchar_t* video, double start, uint32_t count, uint32_t flags, rp_frame_cb cb,
                          void* ctx);           /* frames decoded with no window; -1 on failure */
 

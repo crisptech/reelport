@@ -45,6 +45,9 @@ pub struct Video {
     /// Colour as the container says it (Matroska's Colour element): matrix coefficients and full range.
     pub matrix: Option<u8>,
     pub full_range: Option<bool>,
+    /// How far the picture is turned for showing: counter-clockwise degrees (0, 90, 180, -90), from the MP4
+    /// track header's matrix or Matroska's ProjectionPoseRoll.
+    pub rotation: i32,
     pub container: &'static str,
     /// The file gives decoding times only (AVI): presentation times come from the pictures' order (H.264 POC).
     pub derive_pts: bool,
@@ -144,6 +147,7 @@ impl Demuxer {
             duration: track.duration_seconds(),
             matrix: None,
             full_range: None,
+            rotation: track.rotation,
             container: "MP4",
             derive_pts: false,
             chunk: track.frame_seconds(),
@@ -201,6 +205,7 @@ impl Demuxer {
             duration: m.seconds(&s),
             matrix: None,
             full_range: None,
+            rotation: 0,
             container: m.container(),
             derive_pts: true,
             chunk: frame,
@@ -246,6 +251,7 @@ impl Demuxer {
             duration: f.duration(),
             matrix: None,
             full_range: None,
+            rotation: 0,
             container: "FLV",
             derive_pts: false,
             chunk: frame,
@@ -303,6 +309,7 @@ impl Demuxer {
                 Some(2) => Some(true),
                 _ => None,
             },
+            rotation: v.rotation,
             container: if m.doc_type == "webm" { "WebM" } else { "Matroska" },
             derive_pts: false,
             chunk: frame,
@@ -379,6 +386,7 @@ impl Demuxer {
             duration: (s.start as f64 + s.chunks.len() as f64) * unit,
             matrix: None,
             full_range: None,
+            rotation: 0,
             container: "AVI",
             derive_pts: true,
             chunk: unit,

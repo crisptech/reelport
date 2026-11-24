@@ -7,6 +7,7 @@ use crate::flags;
 use crate::sys::*;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
+use std::sync::{Condvar, Mutex, MutexGuard};
 
 static VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nv12_vs.cso"));
 static PS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nv12_ps.cso"));
@@ -280,6 +281,39 @@ pub fn colour_bits(matrix: u8, full_range: bool, visible: (u32, u32, u32, u32), 
     }
 }
 
+/// The picture's turn for showing, as the vertex shader's constant buffer (`Turn` in nv12.hlsl): picture uv =
+/// (dot(m.xy, uv), dot(m.zw, uv)) + at.xy for uv in the turned picture.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Turn {
+    pub m: [f32; 4],
+    pub at: [f32; 4],
+}
+
+impl Turn {
+    /// For a picture shown turned `degrees` counter-clockwise (0, 90, 180, -90; anything else: not turned).
+    pub fn of(degrees: i32) -> Turn {
+        match degrees {
+            // the turned picture's left column is the stored picture's top row, read from its right end
+            90 => Turn { m: [0.0, -1.0, 1.0, 0.0], at: [1.0, 0.0, 0.0, 0.0] },
+            -90 | 270 => Turn { m: [0.0, 1.0, -1.0, 0.0], at: [0.0, 1.0, 0.0, 0.0] },
+            180 | -180 => Turn { m: [-1.0, 0.0, 0.0, -1.0], at: [1.0, 1.0, 0.0, 0.0] },
+            _ => Turn { m: [1.0, 0.0, 0.0, 1.0], at: [0.0; 4] },
+        }
+    }
+
+    /// Where uv of the turned picture comes from in the stored one.
+    #[cfg(test)]
+    pub fn apply(&self, u: f32, v: f32) -> (f32, f32) {
+        (self.m[0] * u + self.m[1] * v + self.at[0], self.m[2] * u + self.m[3] * v + self.at[1])
+    }
+}
+
+/// A turn of a quarter or three (90, -90): the shown picture's width is the stored height.
+pub fn sideways(degrees: i32) -> bool {
+    matches!(degrees, 90 | -90 | 270)
+}
+
 pub struct Renderer {
     vs: Com,
     ps: Com,
@@ -287,12 +321,286 @@ pub struct Renderer {
     /// Per decode surface: (luma view, chroma view).
     views: Vec<(Com, Com)>,
     constants: Com,
+    /// The vertex shader's turn (identity unless set_turn says otherwise) and the turn in degrees.
+    turn: Com,
+    degrees: i32,
     frame_size: (u32, u32),
     swap: Com,
     output: Com,
+    /// No output to wait on for the vertical blank (frames for the host on an adapter without a screen).
+    no_output: bool,
     size: (u32, u32),
+    /// Frames for the host (RP_HOST_FRAMES) instead of a swap chain.
+    host: Option<Host>,
     /// Last, so it is dropped after everything made on it (it goes back to the pool).
     pub dev: Device,
+}
+
+// ---- frames for the host (RP_HOST_FRAMES) -------------------------------------------------------------------------
+
+/// Staging textures the frames for the host go through: one the host may be copying out of, the newest one
+/// waiting, and one being drawn, so neither side ever waits for the other's copy.
+pub const RING: usize = 3;
+
+#[derive(Clone, Copy)]
+struct Slot {
+    /// The mapped staging texture's first row (null: nothing readable) and the octets from row to row.
+    data: *const u8,
+    pitch: usize,
+    size: (u32, u32),
+    pts: f64,
+    seq: u64,
+}
+
+impl Slot {
+    const EMPTY: Slot = Slot { data: null(), pitch: 0, size: (0, 0), pts: 0.0, seq: 0 };
+}
+
+struct Slots {
+    ring: [Slot; RING],
+    /// The newest frame, and the one the host is copying out of right now.
+    latest: Option<usize>,
+    reading: Option<usize>,
+    /// Frames published so far (the last one's number), the number of the last one the host took, and how many
+    /// were replaced by a newer one before the host took them.
+    seq: u64,
+    taken: u64,
+    skipped: u64,
+}
+
+// SAFETY: the pointers point into staging textures the render thread keeps mapped for as long as they are listed
+// here; the host reads one only while it is marked `reading`, and the render thread neither draws into nor unmaps
+// that one (`begin` skips it, `retire` waits for the mark to go)
+unsafe impl Send for Slots {}
+
+/// A frame for the host: its size (BGRA, rows top down, width * 4 octets each), time and number (1, 2, 3, ... in
+/// the order they were drawn), and how many frames were replaced by newer ones before the host took them so far.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FrameInfo {
+    pub width: u32,
+    pub height: u32,
+    pub pts: f64,
+    pub seq: u64,
+    pub skipped: u64,
+}
+
+/// The frames a session hands its host: only the newest is kept (a slow host skips frames, it never falls
+/// behind). The render thread draws each picture scaled into a staging texture and leaves it mapped; the host's
+/// copy out of it (`take`) is the only copy on the processor.
+pub struct FrameOut {
+    /// Auto-reset: set whenever a new frame waits.
+    pub event: Event,
+    slots: Mutex<Slots>,
+    done: Condvar,
+    /// The box frames are scaled to fit, aspect kept and never above the video's own size (0: no limit).
+    pub size: Mutex<(u32, u32)>,
+}
+
+impl FrameOut {
+    pub fn new(size: (u32, u32)) -> FrameOut {
+        FrameOut {
+            event: Event::new(),
+            slots: Mutex::new(Slots { ring: [Slot::EMPTY; RING], latest: None, reading: None, seq: 0, taken: 0, skipped: 0 }),
+            done: Condvar::new(),
+            size: Mutex::new(size),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Slots> {
+        self.slots.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn box_size(&self) -> (u32, u32) {
+        *self.size.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A ring slot the render thread may draw into (neither the newest frame nor the one being copied); what it
+    /// held stops being readable.
+    fn begin(&self) -> usize {
+        let mut s = self.lock();
+        let k = (0..RING).find(|&k| Some(k) != s.latest && Some(k) != s.reading).unwrap_or(0);
+        s.ring[k] = Slot::EMPTY;
+        k
+    }
+
+    fn publish(&self, k: usize, data: *const u8, pitch: usize, size: (u32, u32), pts: f64) {
+        {
+            let mut s = self.lock();
+            s.seq += 1;
+            if let Some(j) = s.latest {
+                if s.ring[j].seq > s.taken && !s.ring[j].data.is_null() {
+                    s.skipped += 1;
+                }
+            }
+            s.ring[k] = Slot { data, pitch, size, pts, seq: s.seq };
+            s.latest = Some(k);
+        }
+        self.event.set();
+    }
+
+    /// Nothing is readable any more (the render thread unmaps next): waits for a copy in progress to end.
+    fn retire(&self) {
+        let mut s = self.lock();
+        while s.reading.is_some() {
+            s = self.done.wait(s).unwrap_or_else(|e| e.into_inner());
+        }
+        s.latest = None;
+        s.ring = [Slot::EMPTY; RING];
+    }
+
+    fn waiting(s: &Slots) -> Option<(usize, Slot)> {
+        let k = s.latest?;
+        let slot = s.ring[k];
+        (!slot.data.is_null() && slot.seq > s.taken).then_some((k, slot))
+    }
+
+    /// The newest frame not taken yet, without taking it.
+    #[cfg(test)]
+    pub fn peek(&self) -> Option<FrameInfo> {
+        let s = self.lock();
+        Self::waiting(&s).map(|(_, f)| FrameInfo { width: f.size.0, height: f.size.1, pts: f.pts, seq: f.seq, skipped: s.skipped })
+    }
+
+    /// Frames drawn so far, and how many of them were replaced before the host took them.
+    pub fn counts(&self) -> (u64, u64) {
+        let s = self.lock();
+        (s.seq, s.skipped)
+    }
+
+    /// Copies the newest frame not taken yet into `buf` (rows top down, width * 4 octets each, no padding).
+    /// Ok(Some): copied and taken; Ok(None): no new frame; Err: `buf` is null or smaller than width * height * 4
+    /// (the frame stays waiting).
+    ///
+    /// # Safety
+    /// `buf` is null or has room for `cap` octets.
+    pub unsafe fn take(&self, buf: *mut u8, cap: usize) -> Result<Option<FrameInfo>, FrameInfo> {
+        let (slot, info) = {
+            let mut s = self.lock();
+            let Some((k, slot)) = Self::waiting(&s) else { return Ok(None) };
+            let info = FrameInfo { width: slot.size.0, height: slot.size.1, pts: slot.pts, seq: slot.seq, skipped: s.skipped };
+            if buf.is_null() || cap < slot.size.0 as usize * slot.size.1 as usize * 4 {
+                return Err(info);
+            }
+            s.reading = Some(k);
+            (slot, info)
+        };
+        let row = slot.size.0 as usize * 4;
+        for y in 0..slot.size.1 as usize {
+            std::ptr::copy_nonoverlapping(slot.data.add(y * slot.pitch), buf.add(y * row), row);
+        }
+        {
+            let mut s = self.lock();
+            s.reading = None;
+            s.taken = s.taken.max(slot.seq);
+        }
+        self.done.notify_all();
+        Ok(Some(info))
+    }
+}
+
+/// The render thread's side of the frames for the host: the render target the pictures are scaled into and the
+/// ring of staging textures they are copied to (each with its size and whether it is mapped).
+struct Host {
+    out: std::sync::Arc<FrameOut>,
+    target: Com,
+    rtv: Com,
+    size: (u32, u32),
+    staging: [(Com, (u32, u32), bool); RING],
+    /// A reference to the device's context (to unmap when dropped).
+    context: Com,
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        self.out.retire();
+        for (tex, _, mapped) in &mut self.staging {
+            if *mapped {
+                // SAFETY: a staging texture this thread mapped; nothing points into it any more (retired)
+                unsafe { unmap(&self.context, tex) };
+                *mapped = false;
+            }
+        }
+    }
+}
+
+/// The largest size inside `boxed` (0: no limit) with the aspect of `frame`, never above `frame` itself.
+pub fn fit_size(frame: (u32, u32), boxed: (u32, u32)) -> (u32, u32) {
+    let (fw, fh) = (frame.0.max(1), frame.1.max(1));
+    let bw = if boxed.0 == 0 { fw } else { boxed.0.min(fw) };
+    let bh = if boxed.1 == 0 { fh } else { boxed.1.min(fh) };
+    let s = (bw as f64 / fw as f64).min(bh as f64 / fh as f64).min(1.0);
+    (((fw as f64 * s).round() as u32).clamp(1, fw), ((fh as f64 * s).round() as u32).clamp(1, fh))
+}
+
+/// A BGRA 2D texture.
+fn texture(device: &Com, size: (u32, u32), usage: u32, bind: u32, cpu: u32) -> Result<Com, String> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: size.0.max(1),
+        Height: size.1.max(1),
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: usage,
+        BindFlags: bind,
+        CPUAccessFlags: cpu,
+        MiscFlags: 0,
+    };
+    let mut t = Com::null();
+    // SAFETY: CreateTexture2D on a live device with a valid description and no initial data
+    unsafe {
+        let make: unsafe extern "system" fn(*mut c_void, *const D3D11_TEXTURE2D_DESC, *const c_void, *mut *mut c_void) -> i32 =
+            device.method(slot::DEV_CREATE_TEXTURE2D);
+        check(make(device.0, &desc, null(), &mut t.0), "CreateTexture2D (frames)")?;
+    }
+    Ok(t)
+}
+
+/// A BGRA texture the processor reads (a picture drawn off the screen is copied into it).
+pub fn staging(device: &Com, size: (u32, u32)) -> Result<Com, String> {
+    texture(device, size, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ)
+}
+
+/// Maps a staging texture for reading (waits for the copy into it): its first row and the octets between rows.
+///
+/// # Safety
+/// `tex` is a staging texture of the context's device, not mapped yet; only the render thread calls this.
+pub unsafe fn map_read(context: &Com, tex: &Com) -> Result<(*const u8, usize), String> {
+    let map: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, u32, *mut D3D11_MAPPED_SUBRESOURCE) -> i32 = context.method(slot::CTX_MAP);
+    let mut m = D3D11_MAPPED_SUBRESOURCE { pData: null_mut(), RowPitch: 0, DepthPitch: 0 };
+    check(map(context.0, tex.0, 0, D3D11_MAP_READ, 0, &mut m), "Map (frames)")?;
+    if m.pData.is_null() {
+        return Err("Map (frames) gave no memory".into());
+    }
+    Ok((m.pData as *const u8, m.RowPitch as usize))
+}
+
+/// # Safety
+/// `tex` is mapped by this context; nothing reads through the mapping any more.
+pub unsafe fn unmap(context: &Com, tex: &Com) {
+    let unmap: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) = context.method(slot::CTX_UNMAP);
+    unmap(context.0, tex.0, 0);
+}
+
+/// The vertex shader's turn as an immutable constant buffer.
+fn turn_buffer(device: &Com, turn: &Turn) -> Result<Com, String> {
+    let desc = D3D11_BUFFER_DESC {
+        ByteWidth: std::mem::size_of::<Turn>() as u32,
+        Usage: D3D11_USAGE_IMMUTABLE,
+        BindFlags: D3D11_BIND_CONSTANT_BUFFER,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+        StructureByteStride: 0,
+    };
+    let data = D3D11_SUBRESOURCE_DATA { pSysMem: (turn as *const Turn).cast(), SysMemPitch: 0, SysMemSlicePitch: 0 };
+    let mut cb = Com::null();
+    // SAFETY: CreateBuffer with a 32-octet description and its initial data
+    unsafe {
+        let make: unsafe extern "system" fn(*mut c_void, *const D3D11_BUFFER_DESC, *const D3D11_SUBRESOURCE_DATA, *mut *mut c_void) -> i32 =
+            device.method(slot::DEV_CREATE_BUFFER);
+        check(make(device.0, &desc, &data, &mut cb.0), "CreateBuffer (turn)")?;
+    }
+    Ok(cb)
 }
 
 impl Renderer {
@@ -324,6 +632,7 @@ impl Renderer {
                 dev.device.method(slot::DEV_CREATE_SAMPLER_STATE);
             check(make_sampler(dev.device.0, &desc, &mut sampler.0), "CreateSamplerState")?;
         }
+        let turn = turn_buffer(&dev.device, &Turn::of(0))?;
         Ok(Renderer {
             dev,
             vs,
@@ -331,11 +640,142 @@ impl Renderer {
             sampler,
             views: Vec::new(),
             constants: Com::null(),
+            turn,
+            degrees: 0,
             frame_size: (0, 0),
             swap: Com::null(),
             output: Com::null(),
+            no_output: false,
             size: (0, 0),
+            host: None,
         })
+    }
+
+    /// Frames for the host instead of a window: drawn scaled to fit the box `out` holds, handed over through it.
+    pub fn attach_host(&mut self, out: std::sync::Arc<FrameOut>) {
+        self.size = out.box_size();
+        let context = self.dev.context.share();
+        let staging = [(); RING].map(|_| (Com::null(), (0, 0), false));
+        self.host = Some(Host { out, target: Com::null(), rtv: Com::null(), size: (0, 0), staging, context });
+    }
+
+    pub fn hosted(&self) -> bool {
+        self.host.is_some()
+    }
+
+    /// The picture is shown turned `degrees` counter-clockwise (0, 90, 180, -90).
+    pub fn set_turn(&mut self, degrees: i32) -> Hr {
+        self.turn = turn_buffer(&self.dev.device, &Turn::of(degrees))?;
+        self.degrees = degrees;
+        Ok(())
+    }
+
+    /// The picture's size as shown (turned).
+    pub fn shown_size(&self) -> (u32, u32) {
+        let (w, h) = self.frame_size;
+        if sideways(self.degrees) { (h, w) } else { (w, h) }
+    }
+
+    /// Draws decode surface `surface` (black for None) into `rtv` within the viewport (x, y, w, h).
+    fn draw_picture(&self, rtv: &Com, surface: Option<u32>, vp: (f32, f32, f32, f32)) {
+        let ctx = &self.dev.context;
+        // SAFETY: device context methods on objects made by this device; arrays live across each call
+        unsafe {
+            let set_rt: unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void, *mut c_void) = ctx.method(slot::CTX_OM_SET_RENDER_TARGETS);
+            set_rt(ctx.0, 1, &rtv.0, null_mut());
+            let clear: unsafe extern "system" fn(*mut c_void, *mut c_void, *const [f32; 4]) = ctx.method(slot::CTX_CLEAR_RENDER_TARGET_VIEW);
+            clear(ctx.0, rtv.0, &[0.0, 0.0, 0.0, 1.0]);
+            if let Some((luma, chroma)) = surface.and_then(|s| self.views.get(s as usize)) {
+                let (x, y, w, h) = vp;
+                let vp = D3D11_VIEWPORT { TopLeftX: x, TopLeftY: y, Width: w, Height: h, MinDepth: 0.0, MaxDepth: 1.0 };
+                let viewports: unsafe extern "system" fn(*mut c_void, u32, *const D3D11_VIEWPORT) = ctx.method(slot::CTX_RS_SET_VIEWPORTS);
+                viewports(ctx.0, 1, &vp);
+                let topology: unsafe extern "system" fn(*mut c_void, u32) = ctx.method(slot::CTX_IA_SET_PRIMITIVE_TOPOLOGY);
+                topology(ctx.0, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                let layout: unsafe extern "system" fn(*mut c_void, *mut c_void) = ctx.method(slot::CTX_IA_SET_INPUT_LAYOUT);
+                layout(ctx.0, null_mut());
+                let vs: unsafe extern "system" fn(*mut c_void, *mut c_void, *const *mut c_void, u32) = ctx.method(slot::CTX_VS_SET_SHADER);
+                vs(ctx.0, self.vs.0, null(), 0);
+                let vcbs: unsafe extern "system" fn(*mut c_void, u32, u32, *const *mut c_void) = ctx.method(slot::CTX_VS_SET_CONSTANT_BUFFERS);
+                vcbs(ctx.0, 1, 1, &self.turn.0);
+                let ps: unsafe extern "system" fn(*mut c_void, *mut c_void, *const *mut c_void, u32) = ctx.method(slot::CTX_PS_SET_SHADER);
+                ps(ctx.0, self.ps.0, null(), 0);
+                let views = [luma.0, chroma.0];
+                let srv: unsafe extern "system" fn(*mut c_void, u32, u32, *const *mut c_void) = ctx.method(slot::CTX_PS_SET_SHADER_RESOURCES);
+                srv(ctx.0, 0, 2, views.as_ptr());
+                let samplers: unsafe extern "system" fn(*mut c_void, u32, u32, *const *mut c_void) = ctx.method(slot::CTX_PS_SET_SAMPLERS);
+                samplers(ctx.0, 0, 1, &self.sampler.0);
+                let cbs: unsafe extern "system" fn(*mut c_void, u32, u32, *const *mut c_void) = ctx.method(slot::CTX_PS_SET_CONSTANT_BUFFERS);
+                cbs(ctx.0, 0, 1, &self.constants.0);
+                let draw: unsafe extern "system" fn(*mut c_void, u32, u32) = ctx.method(slot::CTX_DRAW);
+                draw(ctx.0, 3, 0);
+                // the decoder writes into these surfaces next: no view of them may stay bound
+                let none = [null_mut::<c_void>(); 2];
+                srv(ctx.0, 0, 2, none.as_ptr());
+            }
+        }
+    }
+
+    /// Draws decode surface `surface` scaled to `size` (all of it, the picture turned) into a render target of
+    /// that size and copies it to `staging` (a BGRA staging texture of the same size). The render target is kept
+    /// for the next call of the same size.
+    pub fn draw_off_screen(&mut self, surface: Option<u32>, size: (u32, u32), staging: &Com, keep: &mut (Com, Com, (u32, u32))) -> Hr {
+        if keep.0.is_null() || keep.2 != size {
+            let tex = texture(&self.dev.device, size, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0)?;
+            let mut rtv = Com::null();
+            // SAFETY: a render target view of a texture made with the render target binding
+            unsafe {
+                let make_rtv: unsafe extern "system" fn(*mut c_void, *mut c_void, *const c_void, *mut *mut c_void) -> i32 =
+                    self.dev.device.method(slot::DEV_CREATE_RENDER_TARGET_VIEW);
+                check(make_rtv(self.dev.device.0, tex.0, null(), &mut rtv.0), "CreateRenderTargetView (frames)")?;
+            }
+            *keep = (tex, rtv, size);
+        }
+        self.draw_picture(&keep.1, surface, (0.0, 0.0, size.0 as f32, size.1 as f32));
+        let ctx = &self.dev.context;
+        // SAFETY: both textures are this device's, of the same size and format; the target is unbound first
+        unsafe {
+            let set_rt: unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void, *mut c_void) = ctx.method(slot::CTX_OM_SET_RENDER_TARGETS);
+            set_rt(ctx.0, 0, null(), null_mut());
+            let copy: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) = ctx.method(slot::CTX_COPY_RESOURCE);
+            copy(ctx.0, staging.0, keep.0.0);
+        }
+        Ok(())
+    }
+
+    /// A picture for the host: scaled to fit its box, copied to a free staging texture of the ring, mapped, and
+    /// published with its time.
+    fn draw_host(&mut self, surface: Option<u32>, pts: f64) -> Hr {
+        let Some(mut host) = self.host.take() else { return Ok(()) };
+        let r = self.host_frame(&mut host, surface, pts);
+        self.host = Some(host);
+        r
+    }
+
+    fn host_frame(&mut self, host: &mut Host, surface: Option<u32>, pts: f64) -> Hr {
+        let size = fit_size(self.shown_size(), self.size);
+        let k = host.out.begin();
+        {
+            let (tex, made, mapped) = &mut host.staging[k];
+            if *mapped {
+                // SAFETY: mapped by this thread; `begin` made it unreadable and it is not being copied
+                unsafe { unmap(&self.dev.context, tex) };
+                *mapped = false;
+            }
+            if tex.is_null() || *made != size {
+                *tex = staging(&self.dev.device, size)?;
+                *made = size;
+            }
+        }
+        let mut keep = (std::mem::replace(&mut host.target, Com::null()), std::mem::replace(&mut host.rtv, Com::null()), host.size);
+        let drawn = self.draw_off_screen(surface, size, &host.staging[k].0, &mut keep);
+        (host.target, host.rtv, host.size) = keep;
+        drawn?;
+        // SAFETY: the staging texture was just copied into and is not mapped
+        let (data, pitch) = unsafe { map_read(&self.dev.context, &host.staging[k].0)? };
+        host.staging[k].2 = true;
+        host.out.publish(k, data, pitch, size, pts);
+        Ok(())
     }
 
     /// Views of every slice of the decoder's texture array, and the colour constants.
@@ -432,10 +872,14 @@ impl Renderer {
     }
 
     /// Clears to black and draws decode surface `surface` scaled to fit (only the black for None), then
-    /// presents (`sync` 1: on the next vertical blank).
-    pub fn draw(&mut self, surface: Option<u32>, sync: u32) -> Hr {
+    /// presents (`sync` 1: on the next vertical blank). Frames for the host: the picture goes to the host instead,
+    /// with its time `pts`.
+    pub fn draw(&mut self, surface: Option<u32>, sync: u32, pts: f64) -> Hr {
+        if self.host.is_some() {
+            return self.draw_host(surface, pts);
+        }
         let (dev, ctx) = (&self.dev.device, &self.dev.context);
-        // SAFETY: device context methods on objects made by this device; arrays live across each call
+        // SAFETY: device context methods on objects made by this device
         unsafe {
             let mut buffer = Com::null();
             let get: unsafe extern "system" fn(*mut c_void, u32, *const GUID, *mut *mut c_void) -> i32 = self.swap.method(slot::SC_GET_BUFFER);
@@ -444,53 +888,43 @@ impl Renderer {
             let make_rtv: unsafe extern "system" fn(*mut c_void, *mut c_void, *const c_void, *mut *mut c_void) -> i32 =
                 dev.method(slot::DEV_CREATE_RENDER_TARGET_VIEW);
             check(make_rtv(dev.0, buffer.0, null(), &mut rtv.0), "CreateRenderTargetView")?;
-            let set_rt: unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void, *mut c_void) = ctx.method(slot::CTX_OM_SET_RENDER_TARGETS);
-            set_rt(ctx.0, 1, &rtv.0, null_mut());
-            let clear: unsafe extern "system" fn(*mut c_void, *mut c_void, *const [f32; 4]) = ctx.method(slot::CTX_CLEAR_RENDER_TARGET_VIEW);
-            clear(ctx.0, rtv.0, &[0.0, 0.0, 0.0, 1.0]);
-            if let Some((luma, chroma)) = surface.and_then(|s| self.views.get(s as usize)) {
-                let (x, y, w, h) = fit(self.frame_size.0, self.frame_size.1, self.size.0, self.size.1);
-                let vp = D3D11_VIEWPORT { TopLeftX: x, TopLeftY: y, Width: w, Height: h, MinDepth: 0.0, MaxDepth: 1.0 };
-                let viewports: unsafe extern "system" fn(*mut c_void, u32, *const D3D11_VIEWPORT) = ctx.method(slot::CTX_RS_SET_VIEWPORTS);
-                viewports(ctx.0, 1, &vp);
-                let topology: unsafe extern "system" fn(*mut c_void, u32) = ctx.method(slot::CTX_IA_SET_PRIMITIVE_TOPOLOGY);
-                topology(ctx.0, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-                let layout: unsafe extern "system" fn(*mut c_void, *mut c_void) = ctx.method(slot::CTX_IA_SET_INPUT_LAYOUT);
-                layout(ctx.0, null_mut());
-                let vs: unsafe extern "system" fn(*mut c_void, *mut c_void, *const *mut c_void, u32) = ctx.method(slot::CTX_VS_SET_SHADER);
-                vs(ctx.0, self.vs.0, null(), 0);
-                let ps: unsafe extern "system" fn(*mut c_void, *mut c_void, *const *mut c_void, u32) = ctx.method(slot::CTX_PS_SET_SHADER);
-                ps(ctx.0, self.ps.0, null(), 0);
-                let views = [luma.0, chroma.0];
-                let srv: unsafe extern "system" fn(*mut c_void, u32, u32, *const *mut c_void) = ctx.method(slot::CTX_PS_SET_SHADER_RESOURCES);
-                srv(ctx.0, 0, 2, views.as_ptr());
-                let samplers: unsafe extern "system" fn(*mut c_void, u32, u32, *const *mut c_void) = ctx.method(slot::CTX_PS_SET_SAMPLERS);
-                samplers(ctx.0, 0, 1, &self.sampler.0);
-                let cbs: unsafe extern "system" fn(*mut c_void, u32, u32, *const *mut c_void) = ctx.method(slot::CTX_PS_SET_CONSTANT_BUFFERS);
-                cbs(ctx.0, 0, 1, &self.constants.0);
-                let draw: unsafe extern "system" fn(*mut c_void, u32, u32) = ctx.method(slot::CTX_DRAW);
-                draw(ctx.0, 3, 0);
-                // the decoder writes into these surfaces next: no view of them may stay bound
-                let none = [null_mut::<c_void>(); 2];
-                srv(ctx.0, 0, 2, none.as_ptr());
-            }
+            let (sw, sh) = self.shown_size();
+            self.draw_picture(&rtv, surface, fit(sw, sh, self.size.0, self.size.1));
             let present: unsafe extern "system" fn(*mut c_void, u32, u32) -> i32 = self.swap.method(slot::SC_PRESENT);
             check(present(self.swap.0, sync, 0), "Present")?;
             // the back buffer's view must not outlive this frame (ResizeBuffers needs every reference gone)
+            let set_rt: unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void, *mut c_void) = ctx.method(slot::CTX_OM_SET_RENDER_TARGETS);
             set_rt(ctx.0, 0, null(), null_mut());
         }
         Ok(())
     }
 
-    /// Waits for the next vertical blank of the window's monitor (false when that can't be done).
+    /// Waits for the next vertical blank of the window's monitor (frames for the host: of the adapter's first
+    /// screen, the host's most likely); false when that can't be done.
     pub fn wait_vblank(&mut self) -> bool {
-        // SAFETY: IDXGISwapChain::GetContainingOutput and IDXGIOutput::WaitForVBlank on live objects
+        // SAFETY: IDXGISwapChain::GetContainingOutput, IDXGIAdapter::EnumOutputs and IDXGIOutput::WaitForVBlank on
+        // live objects
         unsafe {
             if self.output.is_null() && !self.swap.is_null() {
                 let get: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 = self.swap.method(slot::SC_GET_CONTAINING_OUTPUT);
                 let mut o = Com::null();
                 if get(self.swap.0, &mut o.0) >= 0 {
                     self.output = o;
+                }
+            }
+            if self.output.is_null() && self.host.is_some() && !self.no_output {
+                self.no_output = true;
+                if let Ok(dxgi_device) = self.dev.device.query(&IID_IDXGIDEVICE) {
+                    let mut adapter = Com::null();
+                    let get_adapter: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 = dxgi_device.method(slot::DXGIDEV_GET_ADAPTER);
+                    if get_adapter(dxgi_device.0, &mut adapter.0) >= 0 {
+                        let outputs: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32 = adapter.method(slot::ADAPTER_ENUM_OUTPUTS);
+                        let mut o = Com::null();
+                        if outputs(adapter.0, 0, &mut o.0) >= 0 && !o.is_null() {
+                            self.output = o;
+                            self.no_output = false;
+                        }
+                    }
                 }
             }
             if self.output.is_null() {
@@ -501,8 +935,14 @@ impl Renderer {
         }
     }
 
-    /// Resizes the swap chain's buffers; false when the size is unchanged (nothing to redraw).
+    /// Resizes the swap chain's buffers (frames for the host: the box they fit, 0 for no limit); false when
+    /// the size is unchanged (nothing to redraw).
     pub fn resize(&mut self, w: u32, h: u32) -> Result<bool, String> {
+        if self.host.is_some() {
+            let before = fit_size(self.shown_size(), self.size);
+            self.size = (w, h);
+            return Ok(fit_size(self.shown_size(), self.size) != before);
+        }
         let (w, h) = (w.max(1), h.max(1));
         if (w, h) == self.size {
             return Ok(false);
@@ -611,6 +1051,87 @@ impl Upload {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frames_fit_their_box_never_above_the_video() {
+        assert_eq!(fit_size((1280, 720), (960, 540)), (960, 540));
+        assert_eq!(fit_size((1920, 1080), (960, 960)), (960, 540));
+        assert_eq!(fit_size((1080, 1920), (960, 540)), (304, 540));
+        // a box bigger than the video, or none: the video's own size
+        assert_eq!(fit_size((1280, 720), (4000, 4000)), (1280, 720));
+        assert_eq!(fit_size((1280, 720), (0, 0)), (1280, 720));
+        assert_eq!(fit_size((1280, 720), (0, 360)), (640, 360));
+        // the control: a box that fits the width only is not taken whole
+        assert_ne!(fit_size((1280, 720), (960, 300)), (960, 300));
+        assert_eq!(fit_size((1280, 720), (960, 300)), (533, 300));
+    }
+
+    #[test]
+    fn turns_take_each_corner_where_it_shows() {
+        let near = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6;
+        // shown turned 90 counter-clockwise: the shown top left is the stored top right, the shown bottom left
+        // the stored top left
+        let t = Turn::of(90);
+        assert!(near(t.apply(0.0, 0.0), (1.0, 0.0)) && near(t.apply(0.0, 1.0), (0.0, 0.0)) && near(t.apply(1.0, 0.0), (1.0, 1.0)));
+        // 90 clockwise (-90): the shown top left is the stored bottom left
+        let t = Turn::of(-90);
+        assert!(near(t.apply(0.0, 0.0), (0.0, 1.0)) && near(t.apply(1.0, 0.0), (0.0, 0.0)) && near(t.apply(0.0, 1.0), (1.0, 1.0)));
+        assert!(near(Turn::of(180).apply(0.25, 0.0), (0.75, 1.0)));
+        assert!(near(Turn::of(0).apply(0.25, 0.5), (0.25, 0.5)));
+        // the control: the two quarter turns are not the same
+        assert!(!near(Turn::of(90).apply(0.0, 0.0), Turn::of(-90).apply(0.0, 0.0)));
+        assert!(sideways(90) && sideways(-90) && !sideways(180) && !sideways(0));
+        // the constant buffer is two float4s, as nv12.hlsl's Turn
+        assert_eq!(std::mem::size_of::<Turn>(), 32);
+    }
+
+    /// The hand-over ring with memory standing in for mapped staging textures.
+    #[test]
+    fn frames_for_the_host_keep_the_newest_and_count_what_was_replaced() {
+        let out = FrameOut::new((0, 0));
+        let pics: Vec<Vec<u8>> = (0..6u8).map(|i| vec![i; 4 * 3 * 2]).collect();
+        let mut buf = vec![0u8; 4 * 3 * 2];
+        // SAFETY: `buf` has room for `cap` octets; the slot memory lives in `pics` for the whole test
+        unsafe {
+            assert_eq!(out.take(buf.as_mut_ptr(), buf.len()), Ok(None), "nothing drawn yet");
+            let k = out.begin();
+            out.publish(k, pics[1].as_ptr(), 4 * 3, (3, 2), 0.5);
+            // a buffer too small: told the size, the frame stays waiting
+            assert_eq!(out.take(buf.as_mut_ptr(), 5).unwrap_err().width, 3);
+            assert_eq!(out.peek().map(|f| f.seq), Some(1));
+            let got = out.take(buf.as_mut_ptr(), buf.len()).unwrap().unwrap();
+            assert_eq!((got.width, got.height, got.pts, got.seq, got.skipped), (3, 2, 0.5, 1, 0));
+            assert!(buf.iter().all(|&b| b == 1));
+            assert_eq!(out.take(buf.as_mut_ptr(), buf.len()), Ok(None), "taken once only");
+            // three drawn before the host looks: it gets the newest, two were replaced
+            for (i, p) in pics.iter().enumerate().skip(2).take(3) {
+                let k = out.begin();
+                out.publish(k, p.as_ptr(), 4 * 3, (3, 2), i as f64);
+            }
+            let got = out.take(buf.as_mut_ptr(), buf.len()).unwrap().unwrap();
+            assert_eq!((got.seq, got.skipped, got.pts), (4, 2, 4.0));
+            assert!(buf.iter().all(|&b| b == 4), "the newest frame's octets");
+            // rows are copied by pitch: a slot with padding between rows
+            let padded: Vec<u8> = (0..2).flat_map(|y| [vec![9 + y as u8; 12], vec![0xEE; 4]].concat()).collect();
+            let k = out.begin();
+            out.publish(k, padded.as_ptr(), 16, (3, 2), 5.0);
+            out.take(buf.as_mut_ptr(), buf.len()).unwrap().unwrap();
+            assert_eq!((&buf[..12], &buf[12..]), (&[9u8; 12][..], &[10u8; 12][..]));
+        }
+        // the slot being copied and the newest are never handed out for drawing
+        {
+            let mut s = out.lock();
+            s.reading = Some(0);
+            s.latest = Some(1);
+        }
+        assert_eq!(out.begin(), 2);
+        out.lock().reading = None;
+        // retire: nothing readable afterwards; the control: before it, the newest is there
+        assert!(out.lock().latest.is_some());
+        out.retire();
+        assert_eq!(out.peek(), None);
+        assert_eq!(out.counts(), (5, 2));
+    }
 
     #[test]
     fn fit_keeps_the_aspect_and_centres() {

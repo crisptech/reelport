@@ -446,6 +446,7 @@ pub const D3D11_USAGE_DYNAMIC: u32 = 2;
 pub const D3D11_USAGE_STAGING: u32 = 3;
 pub const D3D11_BIND_CONSTANT_BUFFER: u32 = 0x4;
 pub const D3D11_BIND_SHADER_RESOURCE: u32 = 0x8;
+pub const D3D11_BIND_RENDER_TARGET: u32 = 0x20;
 pub const D3D11_BIND_DECODER: u32 = 0x200;
 pub const D3D11_CPU_ACCESS_READ: u32 = 0x20000;
 pub const D3D11_CPU_ACCESS_WRITE: u32 = 0x10000;
@@ -664,6 +665,7 @@ pub mod slot {
     pub const DEV_GET_DEVICE_REMOVED_REASON: usize = 39;
     pub const DXGIDEV3_TRIM: usize = 17;
     // ID3D11DeviceContext
+    pub const CTX_VS_SET_CONSTANT_BUFFERS: usize = 7;
     pub const CTX_PS_SET_SHADER_RESOURCES: usize = 8;
     pub const CTX_PS_SET_SHADER: usize = 9;
     pub const CTX_PS_SET_SAMPLERS: usize = 10;
@@ -674,6 +676,7 @@ pub mod slot {
     pub const CTX_PS_SET_CONSTANT_BUFFERS: usize = 16;
     pub const CTX_IA_SET_INPUT_LAYOUT: usize = 17;
     pub const CTX_COPY_SUBRESOURCE_REGION: usize = 46;
+    pub const CTX_COPY_RESOURCE: usize = 47;
     pub const CTX_IA_SET_PRIMITIVE_TOPOLOGY: usize = 24;
     pub const CTX_OM_SET_RENDER_TARGETS: usize = 33;
     pub const CTX_RS_SET_VIEWPORTS: usize = 44;
@@ -685,7 +688,8 @@ pub mod slot {
     // IDXGIDevice, IDXGIDevice1
     pub const DXGIDEV_GET_ADAPTER: usize = 7;
     pub const DXGIDEV1_SET_MAXIMUM_FRAME_LATENCY: usize = 12;
-    // IDXGIAdapter1
+    // IDXGIAdapter, IDXGIAdapter1
+    pub const ADAPTER_ENUM_OUTPUTS: usize = 7;
     pub const ADAPTER_GET_DESC1: usize = 10;
     // IDXGIOutput
     pub const OUTPUT_WAIT_FOR_VBLANK: usize = 10;

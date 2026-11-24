@@ -66,7 +66,7 @@ pub const RP_TRACK_VIDEO: i32 = 1;
 pub const RP_TRACK_SOUND: i32 = 2;
 
 /// Bumped when a call is added or changes.
-pub const RP_API_VERSION: i32 = 4;
+pub const RP_API_VERSION: i32 = 5;
 
 /// Mouse moves are sent at most this often (a moving mouse makes hundreds of them a second).
 const MOVE_EVERY: Duration = Duration::from_millis(50);
@@ -89,6 +89,8 @@ const MSG_TITLE: u32 = WM_APP + 4;
 const CLASS_NAME: &str = "reelport-video";
 const OVERLAY_CLASS: &str = "reelport-overlay";
 const HANDOVER_CLASS: &str = "reelport-handover";
+/// What the window calls say in a session whose pictures go to the host.
+const NO_WINDOW: &str = "the pictures go to the host (RP_HOST_FRAMES): there is no window";
 
 // ---- counts of live objects (leak checks) --------------------------------------------------------------------------
 pub static LIVE_SESSIONS: AtomicUsize = AtomicUsize::new(0);
@@ -429,6 +431,9 @@ pub struct Win {
     events: Arc<Events>,
     /// The window thread's own input bookkeeping (only it touches this).
     input: Mutex<InputState>,
+    /// RP_HOST_FRAMES: there is no window; the pictures go to the host through this (it outlives the files
+    /// loaded, so the box and the frame numbers carry on).
+    pub(crate) frames: Option<Arc<crate::render::FrameOut>>,
     _live: Live,
 }
 
@@ -459,8 +464,27 @@ impl Win {
             handover: AtomicIsize::new(0),
             events,
             input: Mutex::new(InputState { seen: (i32::MIN, i32::MIN), moved: Instant::now(), sent: None, cursor_hidden: false }),
+            frames: (flags & flags::HOST_FRAMES != 0).then(|| {
+                let (w, h) = rect.map_or((0, 0), |r| (r.2.max(0) as u32, r.3.max(0) as u32));
+                Arc::new(crate::render::FrameOut::new((w, h)))
+            }),
             _live: Live::new(&LIVE_WINDOWS),
         }
+    }
+
+    /// RP_HOST_FRAMES: no window will be made; the playback goes on without one.
+    fn set_hosted(&self) {
+        let cur = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        self.lock_st().made = true;
+        self.cv.notify_all();
+        if let Some(s) = cur.as_ref() {
+            s.set_window(0);
+            s.set_shown();
+        }
+    }
+
+    fn hosted(&self) -> bool {
+        self.frames.is_some()
     }
 
     fn host_input(&self) -> bool {
@@ -526,7 +550,7 @@ impl Win {
         if st.made {
             let hwnd = if st.closed { 0 } else { self.hwnd.load(Ordering::Acquire) };
             shared.set_window(hwnd);
-            if hwnd != 0 {
+            if hwnd != 0 || (self.hosted() && !st.closed) {
                 shared.set_shown();
             }
         }
@@ -565,7 +589,10 @@ impl Win {
             st.close_asked = true;
             st.made
         };
-        if made {
+        if self.hosted() {
+            // no window to destroy: closed now
+            self.set_destroyed();
+        } else if made {
             self.post(WM_CLOSE, 0);
         }
     }
@@ -1218,8 +1245,12 @@ impl Session {
             win.attach(&shared);
             *s.playback.lock().unwrap_or_else(|e| e.into_inner()) = crate::spawn_playback(&shared);
         }
-        let w = win.clone();
-        *s.window_thread.lock().unwrap_or_else(|e| e.into_inner()) = spawn("reelport-window", Box::new(move || window_thread(w)));
+        if win.hosted() {
+            win.set_hosted();
+        } else {
+            let w = win.clone();
+            *s.window_thread.lock().unwrap_or_else(|e| e.into_inner()) = spawn("reelport-window", Box::new(move || window_thread(w)));
+        }
         let (w, e) = (win, events);
         *s.event_thread.lock().unwrap_or_else(|e| e.into_inner()) = spawn("reelport-events", Box::new(move || event_thread(w, e)));
         Ok(s)
@@ -1464,7 +1495,7 @@ pub unsafe extern "C" fn rp_quickstart(video: *const u16, reserved: *const u16, 
 pub unsafe extern "C" fn rp_load(h: *mut c_void, path: *const u16, start: f64, flags: u32) -> i32 {
     let s = session!(h);
     let Some(path) = wstr(path) else { return fail(RP_E_ARG, "no path") };
-    let flags = flags | (s.flags & (flags::HIDDEN | flags::ACCEPT_HANDOVER));
+    let flags = flags | (s.flags & (flags::HIDDEN | flags::ACCEPT_HANDOVER | flags::HOST_FRAMES));
     if flags & flags::START_MUTED != 0 {
         s.set_controls(|c| c.mute = true);
     }
@@ -2020,6 +2051,157 @@ pub unsafe extern "C" fn rp_snapshot(h: *mut c_void, buf: *mut u8, cap: usize, w
     RP_OK
 }
 
+// ---- frames for the host, pause at a time (interface version 5) ---------------------------------------------------
+/// A frame's description (`rp_frame` in reelport.h).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct RpFrame {
+    /// sizeof(rp_frame), set by the host.
+    pub size: u32,
+    pub width: u32,
+    pub height: u32,
+    /// Octets from one row to the next in the host's buffer: width * 4.
+    pub stride: u32,
+    pub pts: f64,
+    pub seq: u64,
+    pub skipped: u64,
+}
+
+unsafe fn write_frame(info: *mut RpFrame, f: &crate::render::FrameInfo) {
+    if !info.is_null() && (*info).size as usize >= std::mem::size_of::<RpFrame>() {
+        *info = RpFrame { size: (*info).size, width: f.width, height: f.height, stride: f.width * 4, pts: f.pts, seq: f.seq, skipped: f.skipped };
+    }
+}
+
+/// Copies the newest frame not taken yet (RP_HOST_FRAMES) into `buf`: BGRA, rows top down, width * 4 octets each.
+/// 1: copied (`info` says what it is); 0: no new frame since the last one taken; RP_E_BUFFER: `buf` is null or
+/// smaller than width * height * 4 (`info` says the size; the frame stays waiting).
+///
+/// # Safety
+/// As rp_play; `buf` has room for `cap` octets (or is null); `info` is null or an rp_frame whose `size` is set.
+#[no_mangle]
+pub unsafe extern "C" fn rp_frame_take(h: *mut c_void, buf: *mut u8, cap: usize, info: *mut RpFrame) -> i32 {
+    let s = session!(h);
+    let Some(out) = s.win.frames.as_ref() else { return fail(RP_E_UNSUPPORTED, "the session was not opened with RP_HOST_FRAMES") };
+    match out.take(buf, cap) {
+        Ok(Some(f)) => {
+            write_frame(info, &f);
+            1
+        }
+        Ok(None) => 0,
+        Err(f) => {
+            write_frame(info, &f);
+            fail(RP_E_BUFFER, &format!("the frame needs {} octets", f.width as usize * f.height as usize * 4))
+        }
+    }
+}
+
+/// The box frames for the host are scaled to fit (aspect kept, never above the video's own size; 0 for no
+/// limit). The frame on show is drawn again at the new size when its size changes.
+///
+/// # Safety
+/// As rp_play.
+#[no_mangle]
+pub unsafe extern "C" fn rp_frames_size(h: *mut c_void, width: u32, height: u32) -> i32 {
+    let s = session!(h);
+    let Some(out) = s.win.frames.as_ref() else { return fail(RP_E_UNSUPPORTED, "the session was not opened with RP_HOST_FRAMES") };
+    *out.size.lock().unwrap_or_else(|e| e.into_inner()) = (width, height);
+    if let Some(p) = s.shared() {
+        p.resize(width, height);
+    }
+    RP_OK
+}
+
+/// An auto-reset event set whenever a new frame waits (RP_HOST_FRAMES; 0 otherwise). The session owns it: it is
+/// valid until rp_close.
+///
+/// # Safety
+/// As rp_play.
+#[no_mangle]
+pub unsafe extern "C" fn rp_frames_event(h: *mut c_void) -> isize {
+    lookup(h).ok().and_then(|s| s.win.frames.as_ref().map(|f| f.event.0)).unwrap_or(0)
+}
+
+/// Frames drawn for the host so far and how many of them were replaced before it took them.
+///
+/// # Safety
+/// As rp_play; the pointers are null or writable.
+#[no_mangle]
+pub unsafe extern "C" fn rp_frames_counts(h: *mut c_void, drawn: *mut u64, skipped: *mut u64) -> i32 {
+    let s = session!(h);
+    let Some(out) = s.win.frames.as_ref() else { return fail(RP_E_UNSUPPORTED, "the session was not opened with RP_HOST_FRAMES") };
+    let (d, k) = out.counts();
+    if !drawn.is_null() {
+        *drawn = d;
+    }
+    if !skipped.is_null() {
+        *skipped = k;
+    }
+    RP_OK
+}
+
+/// While playing, pauses on the first frame at or after `seconds` (a negative time: no such pause). A seek, a
+/// step, a stop or a pause clears it, and so does reaching it. Video only.
+///
+/// # Safety
+/// As rp_play.
+#[no_mangle]
+pub unsafe extern "C" fn rp_pause_at(h: *mut c_void, seconds: f64) -> i32 {
+    if seconds.is_nan() {
+        return fail(RP_E_ARG, "the time is not a time");
+    }
+    let s = session!(h);
+    let p = playing!(s);
+    if p.sound_only {
+        return fail(RP_E_UNSUPPORTED, "a sound file has no frames to pause on");
+    }
+    p.command(Command::PauseAt((seconds >= 0.0).then_some(seconds)));
+    RP_OK
+}
+
+// ---- files without a session: probe and timeline pictures (interface version 5) -----------------------------------
+/// What the file at `path` holds, as rp_media_json gives it (container, duration, title, tags, chapters, tracks
+/// with codec, size, frame rate, rotation, sound rate and channels, whether reelport plays each and why not), read
+/// without a session or a graphics device. 0 when reelport can't read the file (rp_last_error says why).
+///
+/// # Safety
+/// `path` is a NUL-terminated UTF-16 path; `buf` has room for `cap` octets (or is null with cap 0).
+#[no_mangle]
+pub unsafe extern "C" fn rp_probe_json(path: *const u16, buf: *mut u8, cap: usize) -> usize {
+    let Some(p) = wstr(path) else {
+        set_error("no path");
+        return 0;
+    };
+    match media::probe(std::path::Path::new(&p)) {
+        Ok(m) => copy_out(&m.to_json(), buf, cap),
+        Err(e) => {
+            set_error(&format!("reelport can't read this file: {e}"));
+            0
+        }
+    }
+}
+
+/// `count` pictures spread along a video, `height` pixels tall, for a timeline (no window; the graphics card
+/// decodes and scales): picture i is the frame nearest the middle of the i-th share of the length, or for a video
+/// over 60 s the keyframe nearest it. Each goes to `cb` (on this thread, the buffer valid for the call) as BGRA,
+/// rows top down, width * 4 octets each, with its time; return 0 from it to go on. Returns how many were made, or a
+/// negative code (RP_E_IO: reelport can't read or decode the file; rp_last_error says why).
+///
+/// # Safety
+/// `path` is a NUL-terminated UTF-16 path; `cb` is a valid callback for `ctx`.
+#[no_mangle]
+pub unsafe extern "C" fn rp_strip(path: *const u16, count: u32, height: u32, flags: u32, cb: FrameCallback, ctx: *mut c_void) -> i32 {
+    let Some(p) = wstr(path) else { return fail(RP_E_ARG, "no path") };
+    if count == 0 || count > 1000 || !(2..=4320).contains(&height) {
+        return fail(RP_E_ARG, "count is 1 to 1000 and height 2 to 4320");
+    }
+    let r = player::strip(std::path::Path::new(&p), count, height, flags, |i, pts, data, w, h| cb(ctx, i, pts, data.as_ptr(), data.len(), w, h) == 0);
+    match r {
+        Ok(n) => n as i32,
+        Err(e) => fail(RP_E_IO, &format!("reelport can't make this file's pictures: {e}")),
+    }
+}
+
 // ---- the visualizer ------------------------------------------------------------------------------------------------
 /// Draws the visualizer into `hwnd` (a window of the host's, kept and sized by it; reelport only makes a swap chain
 /// on it), from the sound the session plays; `flags`: RP_VISUAL_LOG. Again with another window moves it there;
@@ -2263,6 +2445,9 @@ pub unsafe extern "C" fn rp_set_rect(h: *mut c_void, x: i32, y: i32, width: i32,
         return fail(RP_E_ARG, "the size is not above 0");
     }
     let s = session!(h);
+    if s.win.hosted() {
+        return fail(RP_E_UNSUPPORTED, NO_WINDOW);
+    }
     let hwnd = s.win.wait_made(Duration::from_secs(5));
     if hwnd == 0 || s.win.closed() {
         return fail(RP_E_STATE, "there is no window");
@@ -2279,6 +2464,9 @@ pub unsafe extern "C" fn rp_set_rect(h: *mut c_void, x: i32, y: i32, width: i32,
 #[no_mangle]
 pub unsafe extern "C" fn rp_set_fullscreen(h: *mut c_void, on: i32) -> i32 {
     let s = session!(h);
+    if s.win.hosted() {
+        return fail(RP_E_UNSUPPORTED, NO_WINDOW);
+    }
     if !s.win.top_level() {
         return fail(RP_E_UNSUPPORTED, "a child window follows its host: size it with rp_set_rect");
     }
@@ -2313,6 +2501,9 @@ pub unsafe extern "C" fn rp_set_overlay(h: *mut c_void, x: i32, y: i32, width: i
         return fail(RP_E_ARG, "the size is below 0");
     }
     let s = session!(h);
+    if s.win.hosted() {
+        return fail(RP_E_UNSUPPORTED, NO_WINDOW);
+    }
     if s.win.wait_made(Duration::from_secs(5)) == 0 || s.win.closed() {
         return fail(RP_E_STATE, "there is no window");
     }

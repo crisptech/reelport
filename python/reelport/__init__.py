@@ -35,11 +35,12 @@ from pathlib import Path
 from typing import Any, final
 
 __all__ = [
-    "Chapter", "Event", "EventKind", "Flag", "Input", "Player", "ReelportError", "State", "Theme", "Track", "TrackKind",
-    "Visual", "VisualColours", "api_version", "debug_live", "devices", "dll_path", "eq_bands", "eq_presets", "handover",
+    "Chapter", "Event", "EventKind", "Flag", "FrameInfo", "Input", "Picture", "Player", "ReelportError", "State", "Theme",
+    "Track", "TrackKind", "Visual", "VisualColours", "api_version", "debug_live", "devices", "dll_path", "eq_bands",
+    "eq_presets", "handover", "probe", "strip",
 ]
 
-API_VERSION = 4
+API_VERSION = 5
 
 
 class Code(IntEnum):
@@ -100,6 +101,7 @@ class Flag(IntEnum):
     START_MUTED = 16384
     ACCEPT_HANDOVER = 32768
     HOST_INPUT = 65536
+    HOST_FRAMES = 131072
 
 
 class Visual(IntEnum):
@@ -192,6 +194,41 @@ class Track:
     height: int
     fps: float | None
     selected: bool
+    rotation: int = 0
+
+
+class _Frame(Structure):
+    _fields_ = [("size", c_uint32), ("width", c_uint32), ("height", c_uint32), ("stride", c_uint32), ("pts", c_double),
+                ("seq", c_uint64), ("skipped", c_uint64)]
+
+
+@dataclass(frozen=True)
+class FrameInfo:
+    """A frame for the host (rp_frame): BGRA, rows top down, `width * 4` octets each; its time, its number (1, 2,
+    3, ... as drawn), the frames replaced before the host took them so far, and whether it was copied (False: the
+    buffer was too small; the frame is still waiting, take it again into one of `width * height * 4` octets)."""
+    width: int
+    height: int
+    pts: float
+    seq: int
+    skipped: int
+    copied: bool = True
+
+    @property
+    def nbytes(self) -> int:
+        return self.width * self.height * 4
+
+
+@dataclass(frozen=True)
+class Picture:
+    """A timeline picture (strip): BGRA, rows top down, `width * 4` octets each, and the frame's time."""
+    pts: float
+    width: int
+    height: int
+    bgra: bytes
+
+
+_STRIP_CB = ctypes.CFUNCTYPE(c_int32, c_void_p, c_uint32, c_double, POINTER(c_uint8), c_size_t, c_uint32, c_uint32)
 
 
 class ReelportError(RuntimeError):
@@ -266,6 +303,13 @@ _SIGS: dict[str, tuple[Any, list[Any]]] = {
     "rp_visual_stats": (c_size_t, [c_void_p, c_void_p, c_size_t]),
     "rp_visual_log": (c_size_t, [c_void_p, c_void_p, c_size_t]),
     "rp_visual_snapshot": (c_int32, [c_void_p, c_void_p, c_size_t, POINTER(c_uint32), POINTER(c_uint32)]),
+    "rp_frame_take": (c_int32, [c_void_p, c_void_p, c_size_t, POINTER(_Frame)]),
+    "rp_frames_size": (c_int32, [c_void_p, c_uint32, c_uint32]),
+    "rp_frames_event": (c_void_p, [c_void_p]),
+    "rp_frames_counts": (c_int32, [c_void_p, POINTER(c_uint64), POINTER(c_uint64)]),
+    "rp_pause_at": (c_int32, [c_void_p, c_double]),
+    "rp_probe_json": (c_size_t, [c_wchar_p, c_void_p, c_size_t]),
+    "rp_strip": (c_int32, [c_wchar_p, c_uint32, c_uint32, c_uint32, _STRIP_CB, c_void_p]),
     "rp_last_error": (c_size_t, [c_void_p, c_size_t]),
     "rp_debug_live": (c_int32, [POINTER(c_int64)]),
     "rp_debug_commands": (c_int32, [c_void_p, POINTER(c_uint64), POINTER(c_uint64), POINTER(c_uint64)]),
@@ -361,6 +405,36 @@ def handover(path: str | os.PathLike[str], timeout_ms: int = 2000) -> bool:
     return True
 
 
+def probe(path: str | os.PathLike[str]) -> dict[str, Any]:
+    """What a file holds, read by reelport without a session or a graphics device (rp_probe_json): container,
+    duration, title, tags, chapters, tracks (codec, width and height as stored, fps, rotation, rate, channels,
+    playable and why not). ReelportError (IO) when reelport can't read it."""
+    cap = 64 << 10
+    for _ in range(4):
+        buf = ctypes.create_string_buffer(cap)
+        n = lib().rp_probe_json(os.fspath(path), buf, cap)
+        if n == 0:
+            raise ReelportError(Code.IO, _last_error())
+        if n < cap:
+            return dict(json.loads(buf.raw[:n].decode("utf-8", "replace")))
+        cap = n + 256
+    raise ReelportError(Code.BUFFER, "the media info kept growing")
+
+
+def strip(path: str | os.PathLike[str], count: int = 24, height: int = 48, flags: int = 0) -> list[Picture]:
+    """`count` pictures spread along a video, `height` pixels tall, for a timeline (rp_strip): picture i is the
+    frame nearest the middle of the i-th share of the length (over 60 s: the keyframe nearest it). Decoded and
+    scaled on the graphics card, no window. ReelportError (IO) when reelport can't read or decode the file."""
+    out: list[Picture] = []
+
+    def each(_ctx: Any, _i: int, pts: float, data: Any, n: int, w: int, h: int) -> int:
+        out.append(Picture(pts, w, h, ctypes.string_at(data, n)))
+        return 0
+    cb = _STRIP_CB(each)
+    _check(lib().rp_strip(os.fspath(path), count, height, flags, cb, None))
+    return out
+
+
 _open_players: weakref.WeakSet[Player] = weakref.WeakSet()
 
 
@@ -392,15 +466,22 @@ class Player:
         muted: bool = False,
         accept_handover: bool = False,
         host_input: bool = False,
+        host_frames: bool = False,
+        frames_box: tuple[int, int] | None = None,
         flags: int = 0,
     ) -> None:
+        """`host_frames`: no window; the pictures come to the host (take_frame_into), scaled to fit `frames_box`
+        (width, height; None: the video's own size)."""
         d = lib()
         flags |= (Flag.HIDDEN if hidden else 0) | (Flag.START_PAUSED if paused else 0) | (Flag.START_MUTED if muted else 0)
         flags |= (Flag.ACCEPT_HANDOVER if accept_handover else 0) | (Flag.HOST_INPUT if host_input else 0)
+        flags |= Flag.HOST_FRAMES if host_frames else 0
         o = _Options(size=ctypes.sizeof(_Options), flags=flags, parent=parent or None, start=start, video_track=video_track,
                      sound_track=sound_track, volume=volume, speed=speed)
         if rect:
             o.x, o.y, o.width, o.height = rect
+        if host_frames and frames_box:
+            o.width, o.height = frames_box
         h = d.rp_open(None if path is None else os.fspath(path), byref(o))
         if not h:
             raise ReelportError(Code.IO, _last_error())
@@ -600,6 +681,61 @@ class Player:
         buf = (c_uint8 * (w.value * h.value * 4))()
         _check(lib().rp_snapshot(self.handle, buf, len(buf), byref(w), byref(h)))
         return w.value, h.value, bytes(buf)
+
+    # ---- frames for the host (host_frames=True) ----
+    def frames_size(self, width: int, height: int) -> None:
+        """The box frames are scaled to fit (aspect kept, never above the video's own size; 0: no limit)."""
+        _check(lib().rp_frames_size(self.handle, max(0, width), max(0, height)))
+
+    @property
+    def frames_event(self) -> int:
+        """A Windows auto-reset event set whenever a new frame waits (QWinEventNotifier can watch it); 0 when the
+        player was not opened with host_frames. Valid until close()."""
+        return int(lib().rp_frames_event(self.handle) or 0)
+
+    def take_frame_into(self, buffer: Any) -> FrameInfo | None:
+        """Copies the newest frame not taken yet into `buffer` (anything writable with the buffer interface: a
+        QImage's bits(), a bytearray; BGRA rows of width * 4 octets). None when no new frame waits; a FrameInfo
+        with copied False when `buffer` is too small (the frame keeps waiting: take it again into a big enough one)."""
+        info = _Frame(size=ctypes.sizeof(_Frame))
+        if buffer is None:
+            code = lib().rp_frame_take(self.handle, None, 0, byref(info))
+        else:
+            view = memoryview(buffer).cast("B")
+            room = len(view)
+            ptr = ctypes.addressof((c_char * room).from_buffer(view)) if room else None
+            code = lib().rp_frame_take(self.handle, ptr, room, byref(info))
+        if code == 0:
+            return None
+        if code == Code.BUFFER:
+            return FrameInfo(info.width, info.height, info.pts, info.seq, info.skipped, copied=False)
+        _check(code)
+        return FrameInfo(info.width, info.height, info.pts, info.seq, info.skipped)
+
+    def take_frame(self) -> tuple[FrameInfo, bytes] | None:
+        """The newest frame not taken yet as (FrameInfo, BGRA octets), or None."""
+        for _ in range(4):
+            peek = self.take_frame_into(None)
+            if peek is None:
+                return None
+            buf = bytearray(peek.nbytes)
+            got = self.take_frame_into(buf)
+            if got is None:
+                return None
+            if got.copied:
+                return got, bytes(buf)
+        raise ReelportError(Code.BUFFER, "the frames kept changing size")
+
+    def frames_counts(self) -> tuple[int, int]:
+        """Frames drawn for the host so far, and how many were replaced before it took them."""
+        d, k = c_uint64(), c_uint64()
+        _check(lib().rp_frames_counts(self.handle, byref(d), byref(k)))
+        return d.value, k.value
+
+    def pause_at(self, seconds: float | None) -> None:
+        """While playing, pause on the first frame at or after `seconds` (None: no such pause). A seek, a step, a
+        stop or a pause clears it; so does reaching it."""
+        _check(lib().rp_pause_at(self.handle, -1.0 if seconds is None else float(seconds)))
 
     # ---- events ----
     def next_event(self, timeout: float = 0.0) -> Event | None:

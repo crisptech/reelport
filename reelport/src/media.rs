@@ -68,11 +68,14 @@ pub struct TrackInfo {
     pub width: u32,
     pub height: u32,
     pub fps: f64,
+    /// Video: how far the picture is turned for showing, counter-clockwise degrees (0, 90, 180, -90; the sign as
+    /// FFmpeg reports it). width and height are the stored picture's, before the turn.
+    pub rotation: i32,
 }
 
 impl TrackInfo {
     fn new(kind: Kind, id: u64) -> TrackInfo {
-        TrackInfo { kind, id, codec: String::new(), language: String::new(), name: String::new(), default: false, playable: false, why: String::new(), rate: 0, channels: 0, width: 0, height: 0, fps: 0.0 }
+        TrackInfo { kind, id, codec: String::new(), language: String::new(), name: String::new(), default: false, playable: false, why: String::new(), rate: 0, channels: 0, width: 0, height: 0, fps: 0.0, rotation: 0 }
     }
 }
 
@@ -339,7 +342,7 @@ fn probe_mkv<R: Read + Seek>(path: &Path, r: &mut R) -> Result<Media> {
         t.codec = e.codec_id.clone();
         if kind == Kind::Video {
             let v = e.video.clone().unwrap_or_default();
-            (t.width, t.height) = (v.width, v.height);
+            (t.width, t.height, t.rotation) = (v.width, v.height, v.rotation);
             t.fps = e.default_duration.map_or(0.0, |ns| 1e9 / ns as f64);
             match demux::mkv_codec(&e.codec_id) {
                 Some(c) => t.codec = c.name().into(),
@@ -387,7 +390,7 @@ fn probe_mp4<R: Read + Seek>(path: &Path, r: &mut R) -> Result<Media> {
         t.name = tr.name.clone();
         t.codec = fourcc(&tr.codec);
         if kind == Kind::Video {
-            (t.width, t.height) = (tr.width as u32, tr.height as u32);
+            (t.width, t.height, t.rotation) = (tr.width as u32, tr.height as u32, tr.rotation);
             let fs = tr.frame_seconds();
             t.fps = if fs > 0.0 { 1.0 / fs } else { 0.0 };
             match &tr.config {
@@ -459,7 +462,7 @@ impl Media {
 impl TrackInfo {
     pub fn to_json(&self, selected: bool) -> String {
         format!(
-            "{{\"kind\":{},\"id\":{},\"codec\":{},\"language\":{},\"name\":{},\"default\":{},\"playable\":{},\"why\":{},\"rate\":{},\"channels\":{},\"width\":{},\"height\":{},\"fps\":{},\"selected\":{}}}",
+            "{{\"kind\":{},\"id\":{},\"codec\":{},\"language\":{},\"name\":{},\"default\":{},\"playable\":{},\"why\":{},\"rate\":{},\"channels\":{},\"width\":{},\"height\":{},\"fps\":{},\"rotation\":{},\"selected\":{}}}",
             json_str(if self.kind == Kind::Video { "video" } else { "sound" }),
             self.id,
             json_str(&self.codec),
@@ -473,6 +476,7 @@ impl TrackInfo {
             self.width,
             self.height,
             json_num(self.fps),
+            self.rotation,
             selected
         )
     }
@@ -510,6 +514,24 @@ mod tests {
             let j = m.to_json();
             assert!(j.contains("\"title\":\"Middle part\"") && j.contains("\"name\":\"Second tone\""), "{j}");
         }
+    }
+
+    /// b64-r90.mp4, b64-r180.mp4, b64-r270.mkv: b64.mp4's streams copied by FFmpeg with -display_rotation 90, 180
+    /// and 270 (ffprobe reads 90, -180 and -90); work/fixturegen/make-turned.ps1.
+    #[test]
+    fn the_turn_comes_from_the_track_header_or_the_projection() {
+        for (name, want) in [("b64.mp4", 0), ("b64-r90.mp4", 90), ("b64-r180.mp4", 180), ("b64-r270.mkv", -90), ("b64.mkv", 0)] {
+            let m = probe(&fixture(name)).unwrap();
+            let v = m.tracks.iter().find(|t| t.kind == Kind::Video).unwrap();
+            assert_eq!((v.rotation, v.width, v.height), (want, 64, 48), "{name}");
+            assert!(m.to_json().contains(&format!("\"rotation\":{want},")), "{name}");
+        }
+        // the matrix: FFmpeg's 90 is (0, -1, 1, 0); the control: its mirror is not a turn
+        let one = 1 << 16;
+        assert_eq!((crate::mp4::matrix_rotation(0, -one, one, 0), crate::mp4::matrix_rotation(0, one, -one, 0)), (90, -90));
+        assert_eq!(crate::mp4::matrix_rotation(-one, 0, 0, -one), 180);
+        assert_eq!(crate::mp4::matrix_rotation(-one, 0, 0, one), 0);
+        assert_eq!([90.0, -90.0, 270.0, 180.0, -180.0, 45.0, f64::NAN].map(crate::mp4::quarter_turn), [90, -90, -90, 180, 180, 0, 0]);
     }
 
     #[test]

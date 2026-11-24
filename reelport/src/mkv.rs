@@ -68,6 +68,9 @@ pub mod id {
     pub const BITS_PER_CHANNEL: u32 = 0x55B2;
     pub const RANGE: u32 = 0x55B9;
     pub const TRANSFER_CHARACTERISTICS: u32 = 0x55BA;
+    pub const PROJECTION: u32 = 0x7670;
+    pub const PROJECTION_TYPE: u32 = 0x7671;
+    pub const PROJECTION_POSE_ROLL: u32 = 0x7675;
     pub const AUDIO: u32 = 0xE1;
     pub const SAMPLING_FREQUENCY: u32 = 0xB5;
     pub const CHANNELS: u32 = 0x9F;
@@ -334,6 +337,9 @@ pub struct VideoInfo {
     pub range: Option<u8>,
     pub transfer: Option<u8>,
     pub bits: Option<u8>,
+    /// How far the picture is turned for showing, counter-clockwise degrees (0, 90, 180, -90): the
+    /// Projection's ProjectionPoseRoll for a rectangular projection (RFC 9559 5.1.4.1.32.6).
+    pub rotation: i32,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -810,6 +816,20 @@ fn parse_video(d: &[u8], m: &Matroska, depth: u32) -> Result<VideoInfo> {
                         id::BITS_PER_CHANNEL => v.bits = byte()?,
                         _ => {}
                     }
+                }
+            }
+            id::PROJECTION => {
+                let (mut kind, mut roll) = (0, 0.0);
+                for (k, c) in children(x, m.max_id, m.max_size)? {
+                    match k {
+                        id::PROJECTION_TYPE => kind = uint(c)?,
+                        id::PROJECTION_POSE_ROLL => roll = float(c)?,
+                        _ => {}
+                    }
+                }
+                // 0: rectangular (a flat picture); the spherical kinds are not turned pictures
+                if kind == 0 {
+                    v.rotation = crate::mp4::quarter_turn(roll);
                 }
             }
             _ => {}
