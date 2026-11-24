@@ -40,9 +40,6 @@ unsafe fn blob(p: *mut c_void) -> Vec<u8> {
 fn main() {
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
-    let src_path = manifest.join("shaders").join("nv12.hlsl");
-    println!("cargo:rerun-if-changed={}", src_path.display());
-    let src = std::fs::read(&src_path).expect("shaders/nv12.hlsl");
     let name: Vec<u16> = "d3dcompiler_47.dll\0".encode_utf16().collect();
     // SAFETY: a system DLL loaded by name; D3DCompile is called with valid buffers and its blobs released
     unsafe {
@@ -51,25 +48,30 @@ fn main() {
         let f = GetProcAddress(module, c"D3DCompile".as_ptr().cast());
         assert!(!f.is_null(), "D3DCompile not found in d3dcompiler_47.dll");
         let compile: D3DCompile = std::mem::transmute(f);
-        for (entry, target, file) in [("vs_main\0", "vs_4_0\0", "nv12_vs.cso"), ("ps_main\0", "ps_4_0\0", "nv12_ps.cso")]
-        {
-            let (mut code, mut errors) = (std::ptr::null_mut(), std::ptr::null_mut());
-            let hr = compile(
-                src.as_ptr().cast(),
-                src.len(),
-                c"nv12.hlsl".as_ptr().cast(),
-                std::ptr::null(),
-                std::ptr::null(),
-                entry.as_ptr(),
-                target.as_ptr(),
-                OPTIMIZATION_LEVEL3,
-                0,
-                &mut code,
-                &mut errors,
-            );
-            let message = if errors.is_null() { String::new() } else { String::from_utf8_lossy(&blob(errors)).into_owned() };
-            assert!(hr >= 0 && !code.is_null(), "{entry} failed to compile ({hr:#x}): {message}");
-            std::fs::write(out.join(file), blob(code)).unwrap();
+        // the video's NV12 conversion and the visualizer
+        for (shader, stem) in [("nv12.hlsl\0", "nv12"), ("visual.hlsl\0", "visual")] {
+            let src_path = manifest.join("shaders").join(&shader[..shader.len() - 1]);
+            println!("cargo:rerun-if-changed={}", src_path.display());
+            let src = std::fs::read(&src_path).expect("a shader in shaders/");
+            for (entry, target, kind) in [("vs_main\0", "vs_4_0\0", "vs"), ("ps_main\0", "ps_4_0\0", "ps")] {
+                let (mut code, mut errors) = (std::ptr::null_mut(), std::ptr::null_mut());
+                let hr = compile(
+                    src.as_ptr().cast(),
+                    src.len(),
+                    shader.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    entry.as_ptr(),
+                    target.as_ptr(),
+                    OPTIMIZATION_LEVEL3,
+                    0,
+                    &mut code,
+                    &mut errors,
+                );
+                let message = if errors.is_null() { String::new() } else { String::from_utf8_lossy(&blob(errors)).into_owned() };
+                assert!(hr >= 0 && !code.is_null(), "{stem} {entry} failed to compile ({hr:#x}): {message}");
+                std::fs::write(out.join(format!("{stem}_{kind}.cso")), blob(code)).unwrap();
+            }
         }
     }
 }

@@ -38,6 +38,7 @@ pub mod soft;
 pub mod sound;
 mod sys;
 mod trace;
+pub mod visual;
 pub mod vp9;
 
 use std::path::PathBuf;
@@ -272,6 +273,8 @@ pub struct Shared {
     /// Commands queued and taken, for the storm test's count.
     pub queued: AtomicU64,
     pub taken: AtomicU64,
+    /// The sound output being played to (its tap is what the visualizer draws from).
+    tap: Mutex<Option<Arc<clock::Sound>>>,
 }
 
 #[derive(Default)]
@@ -335,7 +338,20 @@ impl Shared {
             split_commands: start.flags & flags::TEST_SPLIT_COMMANDS != 0,
             queued: AtomicU64::new(0),
             taken: AtomicU64::new(0),
+            tap: Mutex::new(None),
         }
+    }
+
+    /// The sound output the sound thread now writes to (None: none).
+    pub fn set_tap(&self, snd: Option<Arc<clock::Sound>>) {
+        if let Ok(mut t) = self.tap.lock() {
+            *t = snd;
+        }
+    }
+
+    /// The sound output being played to, for the visualizer.
+    pub fn tap(&self) -> Option<Arc<clock::Sound>> {
+        self.tap.lock().ok().and_then(|t| t.clone())
     }
 
     pub fn mark(&self, name: &str) {

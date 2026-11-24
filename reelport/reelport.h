@@ -19,6 +19,8 @@
  *     rp_load        until the old file's threads have ended (as rp_close);
  *     rp_window, rp_set_rect, rp_set_fullscreen, rp_set_overlay: up to 5 s for the window to be made;
  *     rp_snapshot    up to 5 s for the picture (RP_E_TIMEOUT);
+ *     rp_visual_snapshot  up to 2 s for a frame; rp_visual_attach (another window: no wait; 0 or new
+ *                    flags) until the old drawing thread has ended (one frame at most);
  *     rp_wait, rp_next_event: up to the time given;
  *     rp_set_callback: until a callback running on another thread returns;
  *     rp_handover    up to the time given per receiving session.
@@ -59,7 +61,7 @@
 extern "C" {
 #endif
 
-#define RP_API_VERSION 3
+#define RP_API_VERSION 4
 
 /* ---- codes ---- */
 #define RP_OK              0
@@ -215,6 +217,44 @@ int32_t rp_fullscreen(void* h);                 /* 1 when full screen was asked 
    window of its own as it moves; a host moving a child video window calls rp_set_overlay again. */
 int32_t  rp_set_overlay(void* h, int32_t x, int32_t y, int32_t width, int32_t height);
 intptr_t rp_overlay_window(void* h);            /* 0 until made (on the window thread, just after) */
+
+/* ---- the visualizer (interface version 4) ----
+   What a sound file shows with no picture: drawn on the graphics card by a thread of its own into a window the
+   host gives (the host keeps and sizes it; reelport makes a swap chain on it and draws its whole client area: a
+   rounded card on the background colour, the bars or meters inside), from the sound sent to the sound device
+   (before the volume, so a muted or quiet file still shows), each frame drawn for the moment DXGI says it
+   reaches the screen, by the device's position. Bars: a spectrum in 1/6-octave bands (1/3 in a narrow window)
+   from 50 Hz to 16 kHz, centred on 1 kHz, -66 to -6 dB (0 dB: a full-scale sine). Levels: a meter per channel,
+   -60 to 0 dBFS, the peak held 1.5 s. It draws only while a file plays and the window is visible (a style, colour
+   or size change while paused is drawn once); paused, ended, hidden or minimised, it does no graphics work. */
+#define RP_VISUAL_OFF    0
+#define RP_VISUAL_BARS   1 /* the default */
+#define RP_VISUAL_LEVELS 2
+#define RP_THEME_SYSTEM  0 /* Windows' app theme, dark or light */
+#define RP_THEME_LIGHT   1
+#define RP_THEME_DARK    2
+#define RP_VISUAL_LOG    1u /* rp_visual_attach: keep a log of the frames drawn (rp_visual_log), for measuring */
+typedef struct rp_visual_colours { /* 0xRRGGBB each */
+    uint32_t background; /* around the card (the host's own background) */
+    uint32_t surface;    /* the card */
+    uint32_t border;
+    uint32_t bar;        /* the bars, the meters' fill */
+    uint32_t bar_low;    /* the bars' foot, the meters' track */
+    uint32_t peak;       /* the peak marks */
+    uint32_t hot;        /* a meter past -6 dBFS */
+} rp_visual_colours;
+int32_t rp_visual_attach(void* h, intptr_t hwnd, uint32_t flags); /* draw into hwnd (again: move there); 0: stop
+                                                   and let the graphics device go. The window must outlive it */
+int32_t rp_visual_style(void* h, int32_t style);  /* RP_VISUAL_...; RP_E_STATE before rp_visual_attach */
+int32_t rp_visual_colours(void* h, const rp_visual_colours* light, const rp_visual_colours* dark,
+                          int32_t theme);         /* NULL: Latheport's own palette; theme: RP_THEME_... */
+size_t  rp_visual_stats(void* h, char* buf, size_t cap); /* JSON: style, frames, redraws, drawing, size, rate,
+                                                   channels, band centres and levels (dB), channel peaks (dBFS),
+                                                   ahead_ms, adapter, error */
+size_t  rp_visual_log(void* h, char* buf, size_t cap);   /* with RP_VISUAL_LOG: the frames drawn since the last call,
+                                                   one JSON object a line (taken out of the log) */
+int32_t rp_visual_snapshot(void* h, uint8_t* buf, size_t cap, uint32_t* width, uint32_t* height); /* the next
+                                                   frame drawn (one is drawn for it), BGRA as rp_snapshot */
 
 /* ---- errors and test aids ---- */
 size_t  rp_last_error(char* buf, size_t cap);   /* why this thread's last failed call failed */

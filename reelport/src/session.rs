@@ -13,7 +13,7 @@
 //! queued for rp_next_event.
 
 use crate::sys::*;
-use crate::{clock, flags, media, player, sound, Command, Shared, SoundCmd, Start};
+use crate::{clock, flags, media, player, sound, visual, Command, Shared, SoundCmd, Start};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_char, c_void, CStr};
 use std::path::PathBuf;
@@ -66,7 +66,7 @@ pub const RP_TRACK_VIDEO: i32 = 1;
 pub const RP_TRACK_SOUND: i32 = 2;
 
 /// Bumped when a call is added or changes.
-pub const RP_API_VERSION: i32 = 3;
+pub const RP_API_VERSION: i32 = 4;
 
 /// Mouse moves are sent at most this often (a moving mouse makes hundreds of them a second).
 const MOVE_EVERY: Duration = Duration::from_millis(50);
@@ -646,7 +646,7 @@ unsafe fn program_icons(instance: isize) -> (isize, isize) {
 }
 
 /// Whether Windows' apps are set to the dark theme (Settings, Personalisation, Colours).
-fn apps_dark() -> bool {
+pub(crate) fn apps_dark() -> bool {
     let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
     let value = wide("AppsUseLightTheme");
     let mut data = 1u32;
@@ -1100,6 +1100,8 @@ pub struct Session {
     controls: Mutex<sound::Controls>,
     device: Mutex<Option<String>>,
     media: Mutex<Option<(PathBuf, Arc<media::Media>)>>,
+    /// The visualizer (rp_visual_attach) and its drawing thread.
+    visual: Mutex<Option<(Arc<visual::Ctl>, JoinHandle<()>)>>,
     closed: AtomicBool,
     _live: Live,
 }
@@ -1202,6 +1204,7 @@ impl Session {
             controls: Mutex::new(controls),
             device: Mutex::new(None),
             media: Mutex::new(None),
+            visual: Mutex::new(None),
             closed: AtomicBool::new(false),
             _live: Live::new(&LIVE_SESSIONS),
         });
@@ -1277,6 +1280,7 @@ impl Session {
 
     fn close(&self) {
         self.closed.store(true, Ordering::Release);
+        self.stop_visual();
         {
             let _g = self.load_lock.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(old) = self.win.detach() {
@@ -1296,6 +1300,21 @@ impl Session {
                 let _ = t.join();
             }
         }
+    }
+
+    /// Ends the visualizer's thread (its graphics device goes back to the pool).
+    fn stop_visual(&self) {
+        let v = self.visual.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some((ctl, thread)) = v {
+            ctl.stop.store(true, Ordering::Release);
+            ctl.kick.set();
+            let _ = thread.join();
+        }
+    }
+
+    fn visual_ctl(&self) -> Result<Arc<visual::Ctl>, i32> {
+        let v = self.visual.lock().unwrap_or_else(|e| e.into_inner());
+        v.as_ref().map(|(c, _)| c.clone()).ok_or_else(|| fail(RP_E_STATE, "no visualizer (rp_visual_attach first)"))
     }
 
     /// Changes the controls of the playing file and of the files loaded after it.
@@ -1998,6 +2017,152 @@ pub unsafe extern "C" fn rp_snapshot(h: *mut c_void, buf: *mut u8, cap: usize, w
         return fail(RP_E_BUFFER, &format!("the picture needs {} octets", snap.bgra.len()));
     }
     std::ptr::copy_nonoverlapping(snap.bgra.as_ptr(), buf, snap.bgra.len());
+    RP_OK
+}
+
+// ---- the visualizer ------------------------------------------------------------------------------------------------
+/// Draws the visualizer into `hwnd` (a window of the host's, kept and sized by it; reelport only makes a swap chain
+/// on it), from the sound the session plays; `flags`: RP_VISUAL_LOG. Again with another window moves it there;
+/// with 0 it stops and lets its graphics device go. It draws only while a file plays and the window is visible.
+///
+/// # Safety
+/// As rp_play; `hwnd` is 0 or a window that outlives the visualizer (or rp_visual_attach(h, 0, 0) comes first).
+#[no_mangle]
+pub unsafe extern "C" fn rp_visual_attach(h: *mut c_void, hwnd: isize, flags: u32) -> i32 {
+    let s = session!(h);
+    if s.closed.load(Ordering::Acquire) {
+        return fail(RP_E_CLOSED, code_text(RP_E_CLOSED));
+    }
+    if hwnd == 0 {
+        s.stop_visual();
+        return RP_OK;
+    }
+    if IsWindow(hwnd) == 0 {
+        return fail(RP_E_ARG, "not a window");
+    }
+    let mut v = s.visual.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((ctl, _)) = v.as_ref() {
+        if ctl.flags == flags {
+            ctl.hwnd.store(hwnd, Ordering::Release);
+            ctl.changed();
+            return RP_OK;
+        }
+    }
+    let old = v.take();
+    let ctl = Arc::new(visual::Ctl::new(hwnd, flags));
+    if let Some((c, t)) = old {
+        // the same choices carry over to the new one
+        ctl.style.store(c.style.load(Ordering::Acquire), Ordering::Release);
+        *ctl.colours.lock().unwrap_or_else(|e| e.into_inner()) = *c.colours.lock().unwrap_or_else(|e| e.into_inner());
+        c.stop.store(true, Ordering::Release);
+        c.kick.set();
+        let _ = t.join();
+    }
+    let (c, w) = (ctl.clone(), s.win.clone());
+    match spawn("reelport-visual", Box::new(move || visual::run(c, w))) {
+        Some(t) => {
+            *v = Some((ctl, t));
+            RP_OK
+        }
+        None => fail(RP_E_DEVICE, "the visualizer's thread could not start"),
+    }
+}
+
+/// RP_VISUAL_OFF, RP_VISUAL_BARS or RP_VISUAL_LEVELS.
+///
+/// # Safety
+/// As rp_play.
+#[no_mangle]
+pub unsafe extern "C" fn rp_visual_style(h: *mut c_void, style: i32) -> i32 {
+    if !(visual::OFF..=visual::LEVELS).contains(&style) {
+        return fail(RP_E_ARG, "the style is 0 (off), 1 (bars) or 2 (levels)");
+    }
+    let s = session!(h);
+    let ctl = match s.visual_ctl() {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    ctl.style.store(style, Ordering::Release);
+    ctl.changed();
+    RP_OK
+}
+
+/// The colours, light and dark (null: Latheport's own), and which to use (RP_THEME_SYSTEM follows Windows'
+/// app theme, RP_THEME_LIGHT, RP_THEME_DARK).
+///
+/// # Safety
+/// As rp_play; `light` and `dark` are null or point at an rp_visual_colours.
+#[no_mangle]
+pub unsafe extern "C" fn rp_visual_colours(h: *mut c_void, light: *const visual::Colours, dark: *const visual::Colours, theme: i32) -> i32 {
+    if !(visual::THEME_SYSTEM..=visual::THEME_DARK).contains(&theme) {
+        return fail(RP_E_ARG, "the theme is 0 (Windows' own), 1 (light) or 2 (dark)");
+    }
+    let s = session!(h);
+    let ctl = match s.visual_ctl() {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let l = if light.is_null() { visual::Colours::LIGHT } else { *light };
+    let d = if dark.is_null() { visual::Colours::DARK } else { *dark };
+    *ctl.colours.lock().unwrap_or_else(|e| e.into_inner()) = (l, d, theme);
+    ctl.changed();
+    RP_OK
+}
+
+/// JSON: the style, frames drawn (and redraws while paused), whether it is drawing, the window's size, the
+/// sound's rate and channels, the bands (centres in Hz) and the last frame's band levels (dB) and channel peaks
+/// (dBFS), the look-ahead, the graphics adapter, the last error.
+///
+/// # Safety
+/// As rp_stats.
+#[no_mangle]
+pub unsafe extern "C" fn rp_visual_stats(h: *mut c_void, buf: *mut u8, cap: usize) -> usize {
+    let Ok(s) = lookup(h) else { return 0 };
+    let Ok(ctl) = s.visual_ctl() else { return 0 };
+    copy_out(&ctl.stats_json(), buf, cap)
+}
+
+/// With RP_VISUAL_LOG: the frames drawn since the last call, a JSON object a line (n, present count, when drawn
+/// and the sound clock then, the media time the drawn sound ends at, the look-ahead, the frame's peak and loudest
+/// band, when DXGI says it reached the screen). Taken frames leave the log; a call with buf NULL takes none.
+///
+/// # Safety
+/// As rp_stats.
+#[no_mangle]
+pub unsafe extern "C" fn rp_visual_log(h: *mut c_void, buf: *mut u8, cap: usize) -> usize {
+    let Ok(s) = lookup(h) else { return 0 };
+    let Ok(ctl) = s.visual_ctl() else { return 0 };
+    if buf.is_null() || cap == 0 {
+        return 0;
+    }
+    copy_out(&ctl.take_log(), buf, cap)
+}
+
+/// The next frame the visualizer draws (one is drawn for it, also while paused), as BGRA like rp_snapshot.
+///
+/// # Safety
+/// As rp_snapshot.
+#[no_mangle]
+pub unsafe extern "C" fn rp_visual_snapshot(h: *mut c_void, buf: *mut u8, cap: usize, width: *mut u32, height: *mut u32) -> i32 {
+    let s = session!(h);
+    let ctl = match s.visual_ctl() {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let (w, hh, px) = match ctl.snapshot(Duration::from_secs(2)) {
+        Ok(v) => v,
+        Err(e) => return fail(RP_E_TIMEOUT, &e),
+    };
+    if !width.is_null() {
+        *width = w;
+    }
+    if !height.is_null() {
+        *height = hh;
+    }
+    if buf.is_null() || cap < px.len() {
+        return fail(RP_E_BUFFER, &format!("the picture needs {} octets", px.len()));
+    }
+    std::ptr::copy_nonoverlapping(px.as_ptr(), buf, px.len());
     RP_OK
 }
 

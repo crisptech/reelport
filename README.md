@@ -885,6 +885,43 @@ Seeks into the middle of a keyframe interval (the exact frame needs the pictures
 Decoded frames are bit-exact with FFmpeg's (450 frames on the RTX 4060, 120 on the Intel UHD 770). On the Intel
 UHD 770: first frame 460 ms, 2.7 % of a core, 0 dropped on 1080p30.
 
+## The visualizer
+
+A sound file can be shown as it plays: `rp_visual_attach(h, hwnd, flags)` makes a swap chain on a window of the
+host's (a child window, say, where a song's cover would be) and draws there on the graphics card from a thread of
+its own, with its own graphics device (no video decoding). Two styles, set with `rp_visual_style`:
+
+- **Bars**: a spectrum in bands a sixth of an octave wide, centred on 1 kHz, from 56 Hz to 16 kHz (50 bands; 25
+  bands a third of an octave wide in narrow windows), from a 4096-point FFT under a Hann window. Bands narrower
+  than two FFT bins are measured at their centre (Goertzel). Bars rise at once and fall at 96 dB a second, and a cap
+  holds each peak for half a second.
+- **Levels**: a meter a channel, from -60 to 0 dBFS in 3 dB steps, its top 6 dB in the hot colour, with a peak mark held for 1.5 s.
+
+The sound shown is the sound sent to the device (after the speed and the equalizer, before the volume, so a muted
+player still shows it), and each frame shows the sound the device plays at the moment the frame reaches the
+screen: the device's clock (`IAudioClock`) gives the position, and how long a frame takes from drawing to the
+screen is learned from DXGI's frame statistics. It draws at most about 60 frames a second, on the screen's vertical
+blank, and only while the file plays and the window is visible: paused, stopped or minimized, it waits without
+drawing. The colours come from the host (`rp_visual_colours`: a light and a dark set, and whether to follow
+Windows' app theme or use one). `rp_visual_stats` gives the band and channel levels as numbers, and
+`rp_visual_snapshot` the last frame drawn.
+
+### Checked
+
+- **In time with the sound**: a click track (50 clicks spaced unevenly against the frames) played with the frame
+  log on; each click's frame reached the screen within one frame of the click's time on the device's clock on all
+  50 clicks, twice (median offset -1.0 and +0.5 ms, at most 8.8 and 11.4 ms; a frame was 17.6 ms, on a 170 Hz
+  screen). Control: the same clicks 100 ms later, graded against the first times, fail 50 of 50 (median +97 ms).
+- **The right bar**: a 1 kHz sine at -6 dBFS lights the 1 kHz band (-6.7 dB) with its neighbours 53.9 dB lower,
+  and the bar drawn is 254 pixels against 24 and 17; a 100 Hz sine lights the 99 Hz band (-6.1 dB, neighbours
+  5.6 dB lower: bands a sixth of an octave wide are closer together than the FFT's bins there). Control: the
+  1 kHz sine graded on the 100 Hz bar fails (-138 dB, 2 pixels).
+- **Its cost** (in Latheport, built, against VLC 3.0.24's `--audio-visual=visual --effect-list=spectrum` on a 60 s
+  MP3 with no cover, taking turns, 3 runs of 30 s each, medians): drawing adds 2.5 % of one CPU core (VLC: 2.9 %),
+  0.08 % of the 3D engine by Windows' GPU counters (VLC: 3.3 %) and 9.4 MB of private memory (VLC: 32.6 MB).
+- **No work when it cannot be seen**: in the tests no frame is drawn while paused or while the window is hidden,
+  and drawing starts again when it plays or shows.
+
 ## Interface
 
 A plain C interface, usable from C, Rust and Python's ctypes. [reelport/reelport.h](reelport/reelport.h) is the
@@ -904,6 +941,8 @@ contract: every function, code, flag, structure and thread rule is written there
   restarts at the same position), `rp_chapter_count`, `rp_chapter_get`, `rp_media_json` (container, duration,
   title, tags, chapters and tracks with their languages and names).
 - **Pictures**: `rp_snapshot` copies the picture on screen to the caller's buffer (BGRA, 8 bits a channel).
+- **The visualizer** (sound files): `rp_visual_attach`, `rp_visual_style`, `rp_visual_colours`,
+  `rp_visual_stats`, `rp_visual_snapshot`, `rp_visual_log`.
 - **Events**: state changes, ticks (4 a second while playing), the end, errors, track, device, handover and input
   events, either from a queue (`rp_next_event`, waiting up to a time given) or through a callback on the
   session's own event thread (`rp_set_callback`). The callback is never called while reelport holds a lock and

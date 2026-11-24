@@ -35,11 +35,11 @@ from pathlib import Path
 from typing import Any, final
 
 __all__ = [
-    "Chapter", "Event", "EventKind", "Flag", "Input", "Player", "ReelportError", "State", "Track", "TrackKind",
-    "api_version", "debug_live", "devices", "dll_path", "eq_bands", "eq_presets", "handover",
+    "Chapter", "Event", "EventKind", "Flag", "Input", "Player", "ReelportError", "State", "Theme", "Track", "TrackKind",
+    "Visual", "VisualColours", "api_version", "debug_live", "devices", "dll_path", "eq_bands", "eq_presets", "handover",
 ]
 
-API_VERSION = 3
+API_VERSION = 4
 
 
 class Code(IntEnum):
@@ -100,6 +100,44 @@ class Flag(IntEnum):
     START_MUTED = 16384
     ACCEPT_HANDOVER = 32768
     HOST_INPUT = 65536
+
+
+class Visual(IntEnum):
+    """The visualizer's styles (rp_visual_style)."""
+    OFF = 0
+    BARS = 1
+    LEVELS = 2
+
+
+class Theme(IntEnum):
+    """Which of the visualizer's palettes is used: Windows' app theme, or one of them."""
+    SYSTEM = 0
+    LIGHT = 1
+    DARK = 2
+
+
+VISUAL_LOG = 1
+
+
+@dataclass(frozen=True)
+class VisualColours:
+    """A visualizer palette, 0xRRGGBB each (rp_visual_colours)."""
+    background: int
+    surface: int
+    border: int
+    bar: int
+    bar_low: int
+    peak: int
+    hot: int
+
+    @classmethod
+    def from_hex(cls, **colours: str) -> VisualColours:
+        """From "#rrggbb" strings by field name."""
+        return cls(**{k: int(v.lstrip("#"), 16) for k, v in colours.items()})
+
+
+class _VisualColours(Structure):
+    _fields_ = [(name, c_uint32) for name in ("background", "surface", "border", "bar", "bar_low", "peak", "hot")]
 
 
 EVENT_TEXT = 4096
@@ -222,6 +260,12 @@ _SIGS: dict[str, tuple[Any, list[Any]]] = {
     "rp_fullscreen": (c_int32, [c_void_p]),
     "rp_set_overlay": (c_int32, [c_void_p, c_int32, c_int32, c_int32, c_int32]),
     "rp_overlay_window": (c_void_p, [c_void_p]),
+    "rp_visual_attach": (c_int32, [c_void_p, c_void_p, c_uint32]),
+    "rp_visual_style": (c_int32, [c_void_p, c_int32]),
+    "rp_visual_colours": (c_int32, [c_void_p, POINTER(_VisualColours), POINTER(_VisualColours), c_int32]),
+    "rp_visual_stats": (c_size_t, [c_void_p, c_void_p, c_size_t]),
+    "rp_visual_log": (c_size_t, [c_void_p, c_void_p, c_size_t]),
+    "rp_visual_snapshot": (c_int32, [c_void_p, c_void_p, c_size_t, POINTER(c_uint32), POINTER(c_uint32)]),
     "rp_last_error": (c_size_t, [c_void_p, c_size_t]),
     "rp_debug_live": (c_int32, [POINTER(c_int64)]),
     "rp_debug_commands": (c_int32, [c_void_p, POINTER(c_uint64), POINTER(c_uint64), POINTER(c_uint64)]),
@@ -646,6 +690,51 @@ class Player:
     @property
     def overlay_window(self) -> int:
         return int(lib().rp_overlay_window(self.handle) or 0)
+
+    # ---- the visualizer ----
+    def visual_attach(self, hwnd: int, log: bool = False) -> None:
+        """Draws the visualizer into window `hwnd` (the host's own; 0 stops it). `log` keeps a frame log."""
+        _check(lib().rp_visual_attach(self.handle, hwnd or None, VISUAL_LOG if log else 0))
+
+    def visual_style(self, style: Visual) -> None:
+        _check(lib().rp_visual_style(self.handle, int(style)))
+
+    def visual_colours(self, light: VisualColours | None, dark: VisualColours | None, theme: Theme = Theme.SYSTEM) -> None:
+        """The palettes (None: Latheport's own) and which to use."""
+        def make(c: VisualColours | None) -> Any:
+            if c is None:
+                return None
+            return byref(_VisualColours(c.background, c.surface, c.border, c.bar, c.bar_low, c.peak, c.hot))
+        _check(lib().rp_visual_colours(self.handle, make(light), make(dark), int(theme)))
+
+    def visual_stats(self) -> dict[str, Any]:
+        """The visualizer's state: frames drawn, redraws while paused, bands and levels of the last frame, ..."""
+        text = _text(lambda b, n: lib().rp_visual_stats(self.handle, b, n))
+        return json.loads(text) if text else {}
+
+    def visual_log(self) -> list[dict[str, Any]]:
+        """Frames drawn since the last call (opened with log=True); each leaves the log."""
+        cap = 8 << 20
+        buf = ctypes.create_string_buffer(cap)
+        n = lib().rp_visual_log(self.handle, buf, cap)
+        text = buf.raw[:min(n, cap - 1)].decode("utf-8", "replace")
+        return [json.loads(line) for line in text.splitlines() if line.strip()]
+
+    def visual_snapshot(self) -> tuple[int, int, bytes]:
+        """The next frame the visualizer draws: (width, height, BGRA)."""
+        w, h = c_uint32(), c_uint32()
+        code = lib().rp_visual_snapshot(self.handle, None, 0, byref(w), byref(h))
+        if code != Code.BUFFER:
+            _check(code)
+        for _ in range(3):
+            size = w.value * h.value * 4
+            buf = (c_uint8 * max(size, 1))()
+            code = lib().rp_visual_snapshot(self.handle, buf, size, byref(w), byref(h))
+            if code == Code.OK:
+                return w.value, h.value, bytes(buf)[:size]
+            if code != Code.BUFFER:
+                _check(code)
+        raise ReelportError(Code.BUFFER, "the visualizer's window kept changing size")
 
     def command_counts(self) -> tuple[int, int, int]:
         """Storm-test aid: commands queued, taken and waiting."""

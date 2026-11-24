@@ -187,6 +187,10 @@ extern "system" {
     pub fn InvalidateRect(hwnd: HWND, rect: *const RECT, erase: i32) -> i32;
     pub fn LoadImageW(instance: isize, name: *const u16, kind: u32, cx: i32, cy: i32, flags: u32) -> isize;
     pub fn GetSystemMetrics(index: i32) -> i32;
+    pub fn IsWindow(hwnd: HWND) -> i32;
+    pub fn IsWindowVisible(hwnd: HWND) -> i32;
+    pub fn IsIconic(hwnd: HWND) -> i32;
+    pub fn GetDpiForWindow(hwnd: HWND) -> u32;
 }
 
 #[link(name = "gdi32")]
@@ -624,6 +628,15 @@ pub struct D3D11_VIEWPORT {
 }
 
 #[repr(C)]
+pub struct DXGI_FRAME_STATISTICS {
+    pub PresentCount: u32,
+    pub PresentRefreshCount: u32,
+    pub SyncRefreshCount: u32,
+    pub SyncQPCTime: i64,
+    pub SyncGPUTime: i64,
+}
+
+#[repr(C)]
 pub struct DXGI_SWAP_CHAIN_DESC1 {
     pub Width: u32,
     pub Height: u32,
@@ -685,6 +698,8 @@ pub mod slot {
     pub const SC_GET_BUFFER: usize = 9;
     pub const SC_RESIZE_BUFFERS: usize = 13;
     pub const SC_GET_CONTAINING_OUTPUT: usize = 15;
+    pub const SC_GET_FRAME_STATISTICS: usize = 16;
+    pub const SC_GET_LAST_PRESENT_COUNT: usize = 17;
     // ID3D11VideoDevice
     pub const VDEV_CREATE_VIDEO_DECODER: usize = 3;
     pub const VDEV_CREATE_VIDEO_DECODER_OUTPUT_VIEW: usize = 7;

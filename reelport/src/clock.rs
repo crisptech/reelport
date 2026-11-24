@@ -10,6 +10,7 @@ use crate::sys::*;
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 /// Buffer asked for: 200 ms, in 100 ns units.
@@ -202,6 +203,82 @@ struct Mark {
     speed: f64,
 }
 
+/// The last frames written to the device, before the volume (what the visualizer is drawn from), kept by their
+/// frame index since the stream's last reset.
+#[derive(Default)]
+struct Tap {
+    epoch: u64,
+    /// Frame index just after the last frame kept, and of the first kept since the last reset or jump.
+    end: u64,
+    begin: u64,
+    channels: usize,
+    /// Frames kept (a power of two): over 0.6 s, more than the device buffer (0.2 s) and the visualizer's window.
+    cap: usize,
+    /// `cap` frames, interleaved; frame i is at (i % cap) * channels.
+    data: Vec<f32>,
+}
+
+impl Tap {
+    /// Keeps `frames` (interleaved, `ch` channels) as frames `first`.. of `epoch`; a new epoch or a frame
+    /// index that doesn't follow the last empties what was kept (it no longer lines up).
+    fn keep(&mut self, rate: u32, epoch: u64, first: u64, ch: usize, frames: &[f32]) {
+        let ch = ch.max(1);
+        if self.channels != ch || self.data.is_empty() {
+            self.cap = (rate as usize * 6 / 10).max(1024).next_power_of_two();
+            self.channels = ch;
+            self.data = vec![0.0; self.cap * ch];
+            self.end = first;
+            self.begin = first;
+        }
+        if self.epoch != epoch || self.end != first {
+            self.data.iter_mut().for_each(|v| *v = 0.0);
+            self.epoch = epoch;
+            self.begin = first;
+        }
+        let cap = self.cap;
+        let n = frames.len() / ch;
+        for i in n.saturating_sub(cap)..n {
+            let at = ((first as usize + i) % cap) * ch;
+            self.data[at..at + ch].copy_from_slice(&frames[i * ch..(i + 1) * ch]);
+        }
+        self.end = first + n as u64;
+    }
+
+    /// Frames up to (not including) frame `end` of `epoch` into `out` (`ch` channels; silence where nothing
+    /// was kept). Returns how many were found.
+    fn read(&self, epoch: u64, end: i64, ch: usize, out: &mut [f32]) -> usize {
+        out.iter_mut().for_each(|v| *v = 0.0);
+        let ch = ch.max(1);
+        if self.epoch != epoch || self.data.is_empty() || ch != self.channels {
+            return 0;
+        }
+        let n = out.len() / ch;
+        let start = end - n as i64;
+        let oldest = (self.end as i64 - self.cap as i64).max(self.begin as i64);
+        let mut found = 0;
+        for i in 0..n {
+            let f = start + i as i64;
+            if f < 0 || f < oldest || f >= self.end as i64 {
+                continue;
+            }
+            let at = (f as usize % self.cap) * ch;
+            out[i * ch..(i + 1) * ch].copy_from_slice(&self.data[at..at + ch]);
+            found += 1;
+        }
+        found
+    }
+}
+
+/// What the tap read: the media time the device is playing, and the frame that stands for (since the reset).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TapRead {
+    pub media: f64,
+    pub played: f64,
+    pub running: bool,
+    /// Frames of the window that were in the tap (the rest is silence: before the start, or not yet written).
+    pub found: usize,
+}
+
 /// A shared-mode output stream in the device's mix format.
 pub struct Sound {
     client: Com,
@@ -214,6 +291,9 @@ pub struct Sound {
     line: Mutex<Line>,
     /// Set on every play, seek and resume: wakes the writer.
     pub wake: Event,
+    /// The visualizer reads the tap: the writer keeps what it writes there (nothing is kept while this is off).
+    pub tapping: AtomicBool,
+    tap: Mutex<Tap>,
 }
 
 // SAFETY: WASAPI's IAudioClient, IAudioRenderClient and IAudioClock are free-threaded in the multithreaded
@@ -255,7 +335,19 @@ impl Sound {
             if freq == 0 {
                 return Err("the sound device reports a clock frequency of 0".into());
             }
-            Ok(Sound { client, render, clock, freq, frames, rate: fmt.rate, format: fmt, line: Mutex::new(Line::default()), wake: Event::new() })
+            Ok(Sound {
+                client,
+                render,
+                clock,
+                freq,
+                frames,
+                rate: fmt.rate,
+                format: fmt,
+                line: Mutex::new(Line::default()),
+                wake: Event::new(),
+                tapping: AtomicBool::new(false),
+                tap: Mutex::new(Tap::default()),
+            })
         }
     }
 
@@ -405,6 +497,12 @@ impl Sound {
     /// As `write`, with the media time line of the frames (`segs`, in order; none: media time runs with the
     /// device from the reset's time).
     pub fn write_timed(&self, epoch: u64, data: &[f32], segs: &[crate::sound::Seg]) -> u32 {
+        self.write_tapped(epoch, data, segs, &[])
+    }
+
+    /// As `write_timed`, keeping `tap` (the same frames before the volume; empty: `data` itself) for the
+    /// visualizer while `tapping` is on.
+    pub fn write_tapped(&self, epoch: u64, data: &[f32], segs: &[crate::sound::Seg], tap: &[f32]) -> u32 {
         let mut l = self.lock();
         if l.epoch != epoch {
             return 0;
@@ -464,12 +562,37 @@ impl Sound {
             }
             release(self.render.0, n as u32, if silent { SILENT } else { 0 });
         }
+        if self.tapping.load(Ordering::Acquire) {
+            let kept = if tap.len() >= n * ch { &tap[..n * ch] } else { &data[..n * ch] };
+            self.keep(l.epoch, first, ch, kept);
+        }
         l.written += n as u64;
         if l.start_pending && l.running {
             l.start_pending = false;
             self.call(slot::AC_START);
         }
         n as u32
+    }
+
+    /// Keeps `frames` (interleaved, `ch` channels) as frames `first`.. of `epoch` in the tap.
+    fn keep(&self, epoch: u64, first: u64, ch: usize, frames: &[f32]) {
+        self.tap.lock().unwrap_or_else(|e| e.into_inner()).keep(self.rate, epoch, first, ch, frames);
+    }
+
+    /// The `out.len() / channels` frames the device plays up to `ahead` seconds from now (interleaved in the
+    /// device's channels; silence where the tap has nothing: before the start, not yet written, another epoch).
+    pub fn tap_read(&self, ahead: f64, out: &mut [f32]) -> TapRead {
+        let (epoch, played, media, running) = {
+            let mut l = self.lock();
+            let running = l.running;
+            let played = if running { self.position().unwrap_or(0.0) * self.rate as f64 } else { (l.paused_at - l.base).max(0.0) * self.rate as f64 };
+            let media = self.now_locked(&mut l);
+            (l.epoch, played, media, running)
+        };
+        let end = (played + ahead.max(0.0) * self.rate as f64).floor() as i64;
+        let t = self.tap.lock().unwrap_or_else(|e| e.into_inner());
+        let found = t.read(epoch, end, self.format.channels as usize, out);
+        TapRead { media, played, running, found }
     }
 
     /// Whether the device has played `frame` (a frame index since the last reset) in epoch `epoch`.
@@ -682,6 +805,36 @@ impl Drop for Loopback {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_tap_gives_back_frames_by_their_device_index() {
+        // frames 0.. of epoch 3 written in blocks of 480, each sample holding its frame index (and -index)
+        let mut t = Tap::default();
+        for b in 0..20u64 {
+            let block: Vec<f32> = (0..480).flat_map(|i| {
+                let f = (b * 480 + i) as f32;
+                [f, -f]
+            }).collect();
+            t.keep(48000, 3, b * 480, 2, &block);
+        }
+        let mut out = vec![0.0f32; 2 * 100];
+        assert_eq!(t.read(3, 5000, 2, &mut out), 100);
+        assert_eq!((out[0], out[1], out[198]), (4900.0, -4900.0, 4999.0));
+        // not written yet: silence after the last frame
+        assert_eq!(t.read(3, 9650, 2, &mut out), 50);
+        assert_eq!((out[98], out[100]), (9599.0, 0.0));
+        // another epoch (a seek since): nothing
+        assert_eq!(t.read(4, 5000, 2, &mut out), 0);
+        assert!(out.iter().all(|&v| v == 0.0));
+        // the control: read as if by frames written instead of played (one device buffer, 0.2 s, off), the click at
+        // frame 4950 is not where the window ends
+        t.read(3, 5000 + 9600, 2, &mut out);
+        assert!(!out.contains(&4950.0));
+        // a block that doesn't follow the last empties the tap
+        t.keep(48000, 3, 20_000, 2, &[1.0, 1.0]);
+        assert_eq!(t.read(3, 5000, 2, &mut out), 0);
+        assert!(out.iter().all(|&v| v == 0.0), "old frames survived a jump");
+    }
 
     #[test]
     fn counter_clock_runs_pauses_and_jumps() {

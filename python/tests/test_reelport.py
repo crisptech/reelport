@@ -76,7 +76,8 @@ def test_every_function_in_the_header_is_exported_and_the_structs_match():
     missing = [n for n in names if not hasattr(rp.lib(), n)]
     assert not missing and len(names) >= 50, missing
     assert ctypes.sizeof(rp._Options) == 72 and ctypes.sizeof(rp._Event) == 24 + rp.EVENT_TEXT
-    assert rp.api_version() == 3
+    assert ctypes.sizeof(rp._VisualColours) == 28
+    assert rp.api_version() == 4
     # the control: a name that is not there is reported missing
     assert not hasattr(rp.lib(), "rp_not_a_function")
 
@@ -567,3 +568,160 @@ def test_the_interpreter_exits_with_players_open_and_a_handler_running():
     r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60, check=False)
     assert r.returncode == 0 and "leaving" in r.stdout, (r.returncode, r.stderr[-400:])
     assert time.monotonic() - t0 < 30
+
+
+# ---- the visualizer ----------------------------------------------------------------------------------------------
+user32.CreateWindowExW.restype = wintypes.HWND
+user32.CreateWindowExW.argtypes = [wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_int, ctypes.c_int,
+                                   ctypes.c_int, ctypes.c_int, wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID]
+user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
+user32.PostThreadMessageW.argtypes = [wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+
+
+class HostWindow:
+    """A window of the test's own for the visualizer to draw into: a shown pop-up far off the screen (nothing of it
+    is seen, yet Windows counts it visible), made and served on a thread with its own message loop, as a host's."""
+
+    def __init__(self, width: int = 640, height: int = 240):
+        self.hwnd = 0
+        self._tid = 0
+        self._ready = threading.Event()
+        self._t = threading.Thread(target=self._run, args=(width, height), daemon=True)
+        self._t.start()
+        assert self._ready.wait(5) and self.hwnd
+
+    def _run(self, width: int, height: int) -> None:
+        self._tid = ctypes.windll.kernel32.GetCurrentThreadId()
+        ex = 0x00000080 | 0x08000000  # WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+        self.hwnd = user32.CreateWindowExW(ex, "Static", "reelport visualizer test", 0x80000000 | 0x10000000,  # popup, visible
+                                           -4000, -4000, width, height, None, None, None, None) or 0
+        self._ready.set()
+        msg = wintypes.MSG()
+        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            user32.TranslateMessage(ctypes.byref(msg))
+            user32.DispatchMessageW(ctypes.byref(msg))
+
+    def show(self, on: bool) -> None:
+        user32.ShowWindow(self.hwnd, 4 if on else 0)  # SW_SHOWNOACTIVATE, SW_HIDE
+
+    def close(self) -> None:
+        user32.PostMessageW(self.hwnd, 0x0010, 0, 0)  # WM_CLOSE: the Static class's own procedure destroys it
+        user32.PostThreadMessageW(self._tid, 0x0012, 0, 0)  # WM_QUIT
+        self._t.join(5)
+
+
+def sine_wav(path: Path, freq: float, seconds: float = 6.0, rate: int = 48000, amp: float = 0.5) -> Path:
+    import array
+    import math
+    import wave
+
+    a = array.array("h")
+    for i in range(int(seconds * rate)):
+        v = round(amp * 32767 * math.sin(2 * math.pi * freq * i / rate))
+        a.extend((v, v))
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(a.tobytes())
+    return path
+
+
+def frames_in(p: rp.Player, seconds: float) -> int:
+    """Frames the visualizer draws over `seconds` (after a moment for what was asked to take hold)."""
+    time.sleep(0.25)
+    f0 = p.visual_stats()["frames"]
+    time.sleep(seconds)
+    return p.visual_stats()["frames"] - f0
+
+
+def drawn_bar_heights(st: dict, w: int, h: int, px: bytes) -> list[int]:
+    """Each bar's height in pixels, read from the picture: per column, the pixels unlike the card's colour."""
+    left, top, right, bottom = (round(v) for v in st["inner"])
+    n = len(st["centres"])
+    pitch = (right - left) / n
+
+    def at(x: int, y: int) -> bytes:
+        return px[(y * w + x) * 4:(y * w + x) * 4 + 3]
+
+    card = at(w // 2, max(top - 4, 1))
+    heights = [0] * n
+    for x in range(left, right):
+        i = min(n - 1, int((x - left) / pitch))
+        heights[i] = max(heights[i], sum(at(x, y) != card for y in range(top, bottom)))
+    return heights
+
+
+def test_the_visualizer_needs_attaching_and_checks_its_arguments():
+    win = HostWindow()
+    try:
+        with player(SOUND) as p:
+            with pytest.raises(rp.ReelportError) as e:
+                p.visual_style(rp.Visual.BARS)
+            assert e.value.code == rp.Code.STATE
+            with pytest.raises(rp.ReelportError) as e:
+                p.visual_attach(0x7FFF0000)
+            assert e.value.code == rp.Code.ARG
+            p.visual_attach(win.hwnd)
+            with pytest.raises(rp.ReelportError) as e:
+                p.visual_style(3)
+            assert e.value.code == rp.Code.ARG
+            with pytest.raises(rp.ReelportError) as e:
+                p.visual_colours(None, None, 3)
+            assert e.value.code == rp.Code.ARG
+            p.visual_colours(rp.VisualColours.from_hex(background="#000000", surface="#101010", border="#202020", bar="#ff0000",
+                                                        bar_low="#400000", peak="#ffffff", hot="#ffff00"), None, rp.Theme.LIGHT)
+            p.visual_attach(0)
+            with pytest.raises(rp.ReelportError) as e:
+                p.visual_style(rp.Visual.LEVELS)
+            assert e.value.code == rp.Code.STATE
+    finally:
+        win.close()
+
+
+def test_the_visualizer_shows_a_sine_in_its_band_and_draws_only_while_playing_and_visible(tmp_path):
+    wav = sine_wav(tmp_path / "sine1k.wav", 1000.0)
+    win = HostWindow()
+    try:
+        with player(wav) as p:  # muted: the visualizer reads the sound before the volume
+            assert p.wait_state(rp.State.PLAYING) == rp.State.PLAYING
+            p.visual_attach(win.hwnd)
+            assert until(lambda: p.visual_stats().get("frames", 0) >= 20), p.visual_stats()
+            st = p.visual_stats()
+            c, b = st["centres"], st["bands_db"]
+            k = max(range(len(b)), key=b.__getitem__)
+            assert abs(c[k] - 1000.0) < 1e-6, (c[k], b[k])
+            assert b[k] - max(b[k - 1], b[k + 1]) >= 30, b[k - 2:k + 3]
+            assert abs(b[k] + 6.0) < 1.5, b[k]  # amplitude 0.5 is -6 dB
+            # what was drawn: the tallest bar of the picture is the 1 kHz one, its neighbours far lower
+            w, h, px = p.visual_snapshot()
+            assert (w, h) == (640, 240)
+            heights = drawn_bar_heights(p.visual_stats(), w, h, px)
+            tallest = max(range(len(heights)), key=heights.__getitem__)
+            assert tallest == k and heights[k] - max(heights[k - 1], heights[k + 1]) >= 60, heights
+            # the control: graded against the 100 Hz bar, the same picture fails
+            k100 = min(range(len(c)), key=lambda i: abs(c[i] - 100.0))
+            assert tallest != k100 and heights[k100] < heights[k] / 3
+            # paused: nothing drawn; playing again (the control): it draws
+            p.pause()
+            assert p.wait_state(rp.State.PAUSED) == rp.State.PAUSED
+            assert frames_in(p, 0.6) == 0
+            p.play()
+            assert p.wait_state(rp.State.PLAYING) == rp.State.PLAYING
+            assert frames_in(p, 0.6) >= 10
+            # hidden (as minimised): nothing drawn; shown again: it draws
+            win.show(False)
+            assert frames_in(p, 0.6) == 0
+            win.show(True)
+            assert frames_in(p, 0.6) >= 10
+            # levels: both channels at -6 dBFS
+            p.visual_style(rp.Visual.LEVELS)
+            assert until(lambda: len(p.visual_stats()["levels_db"]) == 2 and all(abs(v + 6.02) < 0.3 for v in p.visual_stats()["levels_db"]))
+            # off: nothing drawn
+            p.visual_style(rp.Visual.OFF)
+            assert frames_in(p, 0.6) == 0
+            p.visual_attach(0)
+    finally:
+        win.close()

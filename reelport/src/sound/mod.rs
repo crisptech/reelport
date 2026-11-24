@@ -1794,6 +1794,10 @@ pub struct Pipeline {
     pub restart_on_change: bool,
     /// Frames of silence handed out past the end since the last seek.
     pub padded: u64,
+    /// When on, `pre_gain` gets each take's frames after the speed and the equalizer but before the volume (the
+    /// visualizer shows the sound as played, at any volume or muted).
+    pub keep_pre_gain: bool,
+    pub pre_gain: Vec<f32>,
 }
 
 /// Silence inserted for a gap is capped (a damaged time stamp must not stall the sound).
@@ -1832,6 +1836,8 @@ impl Pipeline {
             gain: eq::Gain::new(rate, channels as usize),
             restart_on_change: false,
             padded: 0,
+            keep_pre_gain: false,
+            pre_gain: Vec::new(),
         }
     }
 
@@ -2059,6 +2065,10 @@ impl Pipeline {
         }
         let boosting = self.eq.boosts();
         self.eq.run(&mut out[start..]);
+        self.pre_gain.clear();
+        if self.keep_pre_gain {
+            self.pre_gain.extend_from_slice(&out[start..]);
+        }
         self.gain.run(&mut out[start..], boosting);
     }
 

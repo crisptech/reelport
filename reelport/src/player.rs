@@ -1278,6 +1278,7 @@ pub fn sound_thread(shared: Arc<Shared>) {
         }
     };
     let mut f = snd.format;
+    shared.set_tap(Some(snd.clone()));
     shared.mark(&format!("sound device ready ({} Hz, {} channels, {})", f.rate, f.channels, if f.float { "float" } else { "integer" }));
     let mut pipe = crate::sound::Pipeline::new(track, f.rate, f.channels, f.mask);
     pipe.stretch.start_onset = shared.flags & flags::TEST_START_ONSET != 0;
@@ -1376,6 +1377,7 @@ pub fn sound_thread(shared: Arc<Shared>) {
                             });
                         }
                         snd = new;
+                        shared.set_tap(Some(snd.clone()));
                         epoch = u64::MAX;
                         let name = id.clone().unwrap_or_default();
                         shared.mark(&format!("sound device {} ({} Hz, {} channels)", if name.is_empty() { "default" } else { &name }, f.rate, f.channels));
@@ -1434,9 +1436,10 @@ pub fn sound_thread(shared: Arc<Shared>) {
         if free > 0 {
             buf.clear();
             segs.clear();
+            pipe.keep_pre_gain = snd.tapping.load(Ordering::Acquire);
             pipe.take_timed(free as usize, &mut buf, &mut segs);
             let written_before = snd.line().0;
-            let n = snd.write_timed(e, &buf, &segs);
+            let n = snd.write_tapped(e, &buf, &segs, &pipe.pre_gain);
             if n > 0 && first_sound.is_none() && snd.running() {
                 if let Some(i) = buf.iter().position(|&v| v != 0.0) {
                     first_sound = Some((e, written_before + (i / f.channels as usize) as u64));
@@ -1492,6 +1495,7 @@ pub fn sound_thread(shared: Arc<Shared>) {
             timer.wait_or(wait, &snd.wake);
         }
     }
+    shared.set_tap(None);
     clock.pause();
 }
 
