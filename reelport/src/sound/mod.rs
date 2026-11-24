@@ -720,25 +720,33 @@ impl Track {
         let mut meta = flac::Metadata::default();
         flac::add_block(&mut meta, d[13] & 0x7F, &d[17..17 + 34], true)?;
         let mut last = d[13] & 0x80 != 0;
+        // the count of header packets after this one; 0 is "unknown": then the block marked last ends them
         let mut headers = u16::from_be_bytes([d[7], d[8]]) as usize;
-        while !last && headers > 0 {
+        let counted = headers > 0;
+        while !last && (headers > 0 || !counted) {
             let p = s.packet()?.ok_or("damaged Ogg FLAC file: the metadata ends early")?;
             if p.data.len() < 4 {
                 return Err("damaged Ogg FLAC file: a metadata packet is short".into());
             }
             flac::add_block(&mut meta, p.data[0] & 0x7F, &p.data[4..], false)?;
             last = p.data[0] & 0x80 != 0;
-            headers -= 1;
+            headers = headers.saturating_sub(1);
         }
         s.data_start = s.pages.pos;
         let mut info = flac_info(&meta)?;
         info.container = "Ogg";
         info.tags = meta.comments.clone();
         let dec = Dec::Flac(Box::new(flac::Decoder::new(meta.info)));
-        Ok(Track::new(None, Reader::Ogg(Box::new(s)), dec, info))
+        let mut t = Track::new(None, Reader::Ogg(Box::new(s)), dec, info);
+        if meta.info.total == 0 {
+            // total samples unknown (RFC 9639 8.2; FFmpeg writes 0 in Ogg): the last granule position counts
+            // the samples through the last frame (RFC 9639 10.1)
+            t.info.duration = t.ogg_duration();
+        }
+        Ok(t)
     }
 
-    /// The last page's granule position over the rate (Vorbis in Ogg).
+    /// The last page's granule position over the rate (Vorbis, Opus and FLAC in Ogg).
     fn ogg_duration(&mut self) -> f64 {
         let Reader::Ogg(s) = &mut self.reader else { return 0.0 };
         let keep = s.pages.pos;
@@ -2371,6 +2379,64 @@ mod tests {
             // (the Ogg fixture is one page: its seek lands on the start)
             assert!(b.pos <= 9600 - 3840 && b.pos >= -120, "{} starts at {}", t.info.container, b.pos);
         }
+    }
+
+    /// FLAC in Ogg (RFC 9639 10.1 and Xiph's mapping): FFmpeg writes STREAMINFO's total samples as 0 ("unknown",
+    /// RFC 9639 8.2), so the length comes from the last granule position; the count of header packets may be 0
+    /// ("unknown") too, and the metadata then ends at the block marked last. The samples are those of the native
+    /// FLAC fixture made from the same source, and seeks give the source's samples from round(t x rate) on.
+    /// Controls: one sample changed, a one-sample shift and the Vorbis fixture must all differ.
+    #[test]
+    fn flac_in_ogg_has_its_length_tags_and_seeks() {
+        let f = |n: &str| std::fs::read(format!("{}/fixtures/{n}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let oga = f("s64-flac.oga");
+        let (_, want, _) = decode_ints(&f("s64.flac"));
+        // the first page (79 octets: one segment of 51) with the header count set to 0, its CRC made right again
+        let mut unknown = oga.clone();
+        assert_eq!((&unknown[28..33], unknown[26], unknown[27], &unknown[35..37]), (&b"\x7FFLAC"[..], 1, 51, &[0, 1][..]));
+        unknown[35..37].fill(0);
+        unknown[22..26].fill(0);
+        let c = ogg::crc32(&unknown[..79], 0);
+        unknown[22..26].copy_from_slice(&c.to_le_bytes());
+        for (name, file) in [("as written", &oga), ("header count 0", &unknown)] {
+            let (t, got, first) = decode_ints(file);
+            let ch = t.info.channels as usize;
+            let rate = t.info.rate as f64;
+            assert_eq!((t.info.codec, t.info.container, t.info.float, first), ("FLAC", "Ogg", false, 0), "{name}");
+            assert!((t.info.duration - (want.len() / ch) as f64 / rate).abs() < 1e-9, "{name}: duration {}", t.info.duration);
+            assert!(t.info.tags.iter().any(|(k, _)| k == "ENCODER"), "{name}: tags {:?}", t.info.tags);
+            assert_eq!(got.len(), want.len(), "{name}: sample count");
+            assert!(got == want, "{name}: not bit-exact");
+            // controls
+            let mut changed = got.clone();
+            changed[want.len() / 2] ^= 1 << 16;
+            assert!(changed != want, "{name}: the changed control must differ");
+            assert!(got[ch..] != want[..want.len() - ch], "{name}: the shifted control must differ");
+            // seeks, the blocks before the target skipped as the player does (one target lands on a half)
+            assert_eq!((0.100_062_5 * rate).fract(), 0.5);
+            for s in [0.05, 0.100_062_5, 0.2] {
+                let mut t = Track::open(Box::new(Cursor::new(file.to_vec()))).unwrap();
+                t.seek(s).unwrap();
+                let k = (s * rate).round() as i64;
+                let mut out = Out::default();
+                let mut from = Vec::new();
+                while let Some(b) = t.next(&mut out).unwrap() {
+                    if b.pos + b.frames as i64 > k {
+                        assert!(b.pos <= k || !from.is_empty(), "{name} at {s}: the first block starts at {} after {k}", b.pos);
+                        let lo = (k - b.pos).max(0) as usize;
+                        from.extend_from_slice(&out.int[lo * ch..b.frames * ch]);
+                    }
+                    out.clear();
+                }
+                assert!(from[..] == want[k as usize * ch..], "{name} at {s}: not the source's samples from {k}");
+                assert!(from[..] != want[(k as usize + 1) * ch..], "{name} at {s}: the shifted control must differ");
+            }
+        }
+        // a file that is not FLAC: the same tone in Vorbis, its floats taken to left-justified integers
+        let (t, s, _) = decode_all(&f("s64.ogg"));
+        let s: Vec<i32> = s.iter().map(|&v| (v as f64 * 2_147_483_648.0).clamp(i32::MIN as f64, i32::MAX as f64) as i32).collect();
+        assert_eq!((t.info.codec, t.info.container), ("Vorbis", "Ogg"));
+        assert!(s != want, "the Vorbis control must differ");
     }
 
     #[test]

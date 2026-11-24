@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- FLAC in Ogg (.oga, .ogg) made by FFmpeg plays: its clock no longer stays at 0. Such files leave the total sample count unknown, so the length now comes from the last page (3.0 s for a 3 s file, was 0), and tags are read when the file leaves the count of header packets unknown. The samples equal FFmpeg's decode exactly (mono 44.1 kHz 16-bit, stereo 48 kHz 24-bit and 5.1), and 9 of 9 seeks land on the exact sample.
 - A frame step back (`rp_frame_step(h, -1)`) shows only the frame before: it no longer shows the keyframe it decodes from first, which flashed an earlier picture between the two frames (a step back now shows 1 picture, not 2, by `rp_stats` `shown`). Seeks still show the keyframe first.
 - New flag `RP_HOST_INPUT` (65536): the window's keys, double-clicks, mouse moves (at most every 50 ms), wheel, context menu and dropped files reach the host as `RP_EVENT_INPUT` events, and full screen coming on or off is reported too. The window still answers Space by itself and Esc leaves full screen; with the flag, Esc no longer closes the window. Interface version 3.
 - The video window takes the program's own icon, its title bar follows Windows' dark or light app theme, and a sound file's window is painted in that theme's grey instead of black.
