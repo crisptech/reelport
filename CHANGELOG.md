@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A frame step back (`rp_frame_step(h, -1)`) shows only the frame before: it no longer shows the keyframe it decodes from first, which flashed an earlier picture between the two frames (a step back now shows 1 picture, not 2, by `rp_stats` `shown`). Seeks still show the keyframe first.
 - New flag `RP_HOST_INPUT` (65536): the window's keys, double-clicks, mouse moves (at most every 50 ms), wheel, context menu and dropped files reach the host as `RP_EVENT_INPUT` events, and full screen coming on or off is reported too. The window still answers Space by itself and Esc leaves full screen; with the flag, Esc no longer closes the window. Interface version 3.
 - The video window takes the program's own icon, its title bar follows Windows' dark or light app theme, and a sound file's window is painted in that theme's grey instead of black.
 - In full screen the pointer hides after 3 s without moving over the picture.

@@ -823,7 +823,7 @@ pub fn run(shared: &Shared) -> Result<(), String> {
     }
     // a start after the keyframe: on to the exact frame
     if shared.start > first.pts + p.st.frame / 2.0 {
-        p.seek(shared, &mut r, shared.start, Instant::now(), true)?;
+        p.seek(shared, &mut r, shared.start, Instant::now(), true, true)?;
     }
     p.run(shared, &mut r, sound_pending)
 }
@@ -937,13 +937,14 @@ impl Playback {
         Ok(Snapshot { width: w, height: h, pts: pic.pts, bgra: to_bgra(&data, w, h, p010, matrix, full_range) })
     }
 
-    /// One frame on (paused), or back (an exact seek to the frame before).
+    /// One frame on (paused), or back (an exact seek to the frame before, showing nothing on the way: the
+    /// keyframe a seek shows first would flash an earlier picture between the two frames).
     fn step(&mut self, shared: &Shared, r: &mut render::Renderer, n: i32) -> Result<(), String> {
         self.clock.pause();
         self.set_stopped(shared, false);
         if n < 0 {
             let t = (self.shown.pts - self.st.frame).max(0.0);
-            return self.seek(shared, r, t, Instant::now(), true);
+            return self.seek(shared, r, t, Instant::now(), true, false);
         }
         while self.st.queue.is_empty() && !self.st.eos {
             self.st.decode_next()?;
@@ -993,23 +994,23 @@ impl Playback {
                     Command::Play | Command::Toggle => {
                         // at the end, playing again starts from the start
                         if self.at_end() {
-                            self.seek(shared, r, 0.0, Instant::now(), true)?;
+                            self.seek(shared, r, 0.0, Instant::now(), true, true)?;
                         }
                         self.clock.resume();
                         self.set_stopped(shared, false);
                     }
                     Command::Seek(t, at) => {
-                        self.seek(shared, r, t, at, true)?;
+                        self.seek(shared, r, t, at, true, true)?;
                         self.set_stopped(shared, false);
                     }
                     Command::SeekFast(t, at) => {
-                        self.seek(shared, r, t, at, false)?;
+                        self.seek(shared, r, t, at, false, true)?;
                         self.set_stopped(shared, false);
                     }
                     Command::Step(n) => self.step(shared, r, n)?,
                     Command::Stop => {
                         self.clock.pause();
-                        self.seek(shared, r, 0.0, Instant::now(), true)?;
+                        self.seek(shared, r, 0.0, Instant::now(), true, true)?;
                         self.set_stopped(shared, true);
                     }
                     Command::Snapshot(tx) => {
@@ -1132,7 +1133,9 @@ impl Playback {
     }
 
     /// Shows the keyframe at or before `t` at once, then (`exact`) decodes on to the frame for `t` and shows that.
-    fn seek(&mut self, shared: &Shared, r: &mut render::Renderer, t: f64, at: Instant, exact: bool) -> Result<(), String> {
+    /// `show_preview`: show the keyframe the decoding starts from at once (a seek feels quick); without it only the
+    /// exact frame is shown (a step back).
+    fn seek(&mut self, shared: &Shared, r: &mut render::Renderer, t: f64, at: Instant, exact: bool, show_preview: bool) -> Result<(), String> {
         let t = t.clamp(0.0, (self.st.duration() - self.st.frame).max(0.0));
         let key = self.st.restart_at(t)?;
         self.st.skip_before = if exact { t } else { key } - self.st.frame / 2.0;
@@ -1143,8 +1146,12 @@ impl Playback {
                 None => {}
             }
         };
-        self.st.dec.retain(preview.surface);
-        self.show(r, Pic { surface: preview.surface, pts: key, size: preview.size }, 0)?;
+        let first = Pic { surface: preview.surface, pts: key, size: preview.size };
+        let shown_first = show_preview || !exact;
+        if shown_first {
+            self.st.dec.retain(first.surface);
+            self.show(r, first, 0)?;
+        }
         let first_ms = ms_since(at);
         // on to the exact frame: earlier pictures are decoded but not shown
         while exact && self.st.queue.is_empty() && !(self.st.eos) {
@@ -1152,7 +1159,7 @@ impl Playback {
         }
         let exact = if exact { self.st.queue.pop_front() } else { None };
         let exact_ms = match exact {
-            Some(p) if p.surface == preview.surface && p.pts == key => {
+            Some(p) if shown_first && p.surface == preview.surface && p.pts == key => {
                 self.st.dec.release(p.surface);
                 first_ms
             }
@@ -1160,7 +1167,14 @@ impl Playback {
                 self.show(r, p, 0)?;
                 ms_since(at)
             }
-            None => first_ms,
+            None => {
+                if !shown_first {
+                    // nothing came out after it: the keyframe is the picture after all
+                    self.st.dec.retain(first.surface);
+                    self.show(r, first, 0)?;
+                }
+                first_ms
+            }
         };
         // a few pictures ready before the clock runs on, so playback does not start by dropping
         while self.st.queue.len() < AHEAD && !self.st.eos && self.st.dec.free_surfaces() > 1 {
@@ -1173,7 +1187,7 @@ impl Playback {
             s.seek_first_ms = first_ms;
             s.seek_exact_ms = exact_ms;
             s.seek_landed = self.shown.pts;
-            s.shown += 1 + (exact_ms != first_ms) as u64;
+            s.shown += if shown_first { 1 + (exact_ms != first_ms) as u64 } else { 1 };
         }
         Ok(())
     }
