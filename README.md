@@ -1123,7 +1123,7 @@ development: `pip install -e python` and `pytest` in `python\` (the tests play t
   calls each, then closes them: no crash, no call stuck, nothing left alive, the slowest close 53 ms (250 played,
   350 ended in an error state). A panic put in on purpose ends the process with 0xc0000409 and a kept session
   is reported.
-- **The Python package**: 36 tests on real playback, all passing (the 25 from before interface version 5 also
+- **The Python package**: 38 tests on real playback, all passing (the 25 from before interface version 5 also
   all failing, as they must, against the DLL before them).
 - **Start-up** is unchanged by the new interface: in host B, taking turns with the previous build 6 times each,
   the first frame of a 1080p30 H.264 file came at 231.8 ms (before 231.2), its sound at 272.2 ms (270.3), and a

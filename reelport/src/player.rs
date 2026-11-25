@@ -782,6 +782,13 @@ pub fn run(shared: &Shared) -> Result<(), String> {
         }
     };
     st.skip_before = first.pts + st.frame / 2.0;
+    // a stream with no reordering outputs its picture as it decodes it, so the first picture is also queued
+    // (before skip_before rose): it is the one on screen, not the next, or the first step on showed it again
+    while st.queue.front().is_some_and(|q| q.pts < st.skip_before) {
+        if let Some(q) = st.queue.pop_front() {
+            st.dec.release(q.surface);
+        }
+    }
     st.dec.retain(first.surface);
     shared.mark("first frame decoded");
     match host {

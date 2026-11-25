@@ -883,6 +883,21 @@ def test_host_frames_seek_step_speed_and_newest_only():
         assert got and got[-1].pts >= 1.0 and 0.35 < wall < 0.75, (wall, got[-1].pts if got else None)
 
 
+def test_a_step_on_right_after_opening_shows_the_next_frame():
+    # k64-h264.ts has no B-frames, so each picture comes out as it is decoded (the first one was queued as well as
+    # shown, and the first step on showed it again); b64.mp4 reorders (the control, right before and after)
+    for path in (FX / "k64-h264.ts", B64):
+        with player(path, host_frames=True, paused=True) as p:
+            first = frames_until(p, lambda g: g)
+            assert first, path.name
+            p.frame_step(1)
+            nxt = frames_until(p, lambda g: g)
+            assert nxt and nxt[-1].pts > first[-1].pts + 1e-6, (path.name, first[-1].pts, [f.pts for f in nxt])
+            p.frame_step(1)
+            then = frames_until(p, lambda g: g)
+            assert then and then[-1].pts > nxt[-1].pts + 1e-6, (path.name, [f.pts for f in then])
+
+
 def test_pause_at_stops_on_its_frame_and_a_seek_clears_it():
     with player(T64, host_frames=True, paused=True) as p:
         frames_until(p, lambda g: g)
