@@ -201,20 +201,26 @@ class Track:
 
 class _Frame(Structure):
     _fields_ = [("size", c_uint32), ("width", c_uint32), ("height", c_uint32), ("stride", c_uint32), ("pts", c_double),
-                ("seq", c_uint64), ("skipped", c_uint64)]
+                ("seq", c_uint64), ("skipped", c_uint64), ("flags", c_uint32), ("reserved", c_uint32)]
+
+
+FRAME_PREVIEW = 1  # rp_frame.flags: a seek's keyframe, shown on the way to the seek's own frame
 
 
 @dataclass(frozen=True)
 class FrameInfo:
     """A frame for the host (rp_frame): BGRA, rows top down, `width * 4` octets each; its time, its number (1, 2,
-    3, ... as drawn), the frames replaced before the host took them so far, and whether it was copied (False: the
-    buffer was too small; the frame is still waiting, take it again into one of `width * height * 4` octets)."""
+    3, ... as drawn), the frames replaced before the host took them so far, whether it was copied (False: the
+    buffer was too small; the frame is still waiting, take it again into one of `width * height * 4` octets), and
+    whether it is a preview: a seek's keyframe, shown while the seek decodes on to its own frame (which follows,
+    unless a newer seek replaces it)."""
     width: int
     height: int
     pts: float
     seq: int
     skipped: int
     copied: bool = True
+    preview: bool = False
 
     @property
     def nbytes(self) -> int:
@@ -566,6 +572,9 @@ class Player:
         _check(lib().rp_stop(self.handle))
 
     def seek(self, seconds: float, exact: bool = True) -> None:
+        """To the frame for `seconds` (exact: the keyframe before it is shown first, as a preview), or to that keyframe
+        only. A newer seek (or stop) replaces one still on its way, and from the moment it returns no frame drawn for
+        an earlier position is handed over (host_frames)."""
         _check((lib().rp_seek if exact else lib().rp_seek_fast)(self.handle, seconds))
 
     def frame_step(self, n: int = 1) -> None:
@@ -719,10 +728,11 @@ class Player:
             code = lib().rp_frame_take(self.handle, ptr, room, byref(info))
         if code == 0:
             return None
+        preview = bool(info.flags & FRAME_PREVIEW)
         if code == Code.BUFFER:
-            return FrameInfo(info.width, info.height, info.pts, info.seq, info.skipped, copied=False)
+            return FrameInfo(info.width, info.height, info.pts, info.seq, info.skipped, copied=False, preview=preview)
         _check(code)
-        return FrameInfo(info.width, info.height, info.pts, info.seq, info.skipped)
+        return FrameInfo(info.width, info.height, info.pts, info.seq, info.skipped, preview=preview)
 
     def take_frame(self) -> tuple[FrameInfo, bytes] | None:
         """The newest frame not taken yet as (FrameInfo, BGRA octets), or None."""

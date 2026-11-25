@@ -1585,7 +1585,9 @@ fn seek_time(t: f64) -> Result<f64, i32> {
     }
 }
 
-/// Seeks to the exact frame: the keyframe at or before `seconds` is shown at once, then the frame for it.
+/// Seeks to the exact frame: the keyframe at or before `seconds` is shown at once, then the frame for it. A newer
+/// seek or stop replaces one still on its way (left out when queued behind it, or given up while it decodes on), and
+/// once this returns no frame for the host drawn for an earlier position is handed over.
 ///
 /// # Safety
 /// As rp_play.
@@ -2065,12 +2067,33 @@ pub struct RpFrame {
     pub pts: f64,
     pub seq: u64,
     pub skipped: u64,
+    /// RP_FRAME_PREVIEW: a seek's keyframe, shown on the way to the seek's own frame (which follows).
+    pub flags: u32,
+    pub reserved: u32,
 }
 
+pub const RP_FRAME_PREVIEW: u32 = 1;
+
+/// An rp_frame without `flags` (the first interface 5 builds): it is filled up to `skipped`.
+const RP_FRAME_SHORT: usize = std::mem::offset_of!(RpFrame, flags);
+
 unsafe fn write_frame(info: *mut RpFrame, f: &crate::render::FrameInfo) {
-    if !info.is_null() && (*info).size as usize >= std::mem::size_of::<RpFrame>() {
-        *info = RpFrame { size: (*info).size, width: f.width, height: f.height, stride: f.width * 4, pts: f.pts, seq: f.seq, skipped: f.skipped };
+    if info.is_null() || ((*info).size as usize) < RP_FRAME_SHORT {
+        return;
     }
+    let full = RpFrame {
+        size: (*info).size,
+        width: f.width,
+        height: f.height,
+        stride: f.width * 4,
+        pts: f.pts,
+        seq: f.seq,
+        skipped: f.skipped,
+        flags: if f.preview { RP_FRAME_PREVIEW } else { 0 },
+        reserved: 0,
+    };
+    let n = ((*info).size as usize).min(std::mem::size_of::<RpFrame>());
+    std::ptr::copy_nonoverlapping((&full as *const RpFrame).cast::<u8>(), info.cast::<u8>(), n);
 }
 
 /// Copies the newest frame not taken yet (RP_HOST_FRAMES) into `buf`: BGRA, rows top down, width * 4 octets each.

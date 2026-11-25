@@ -307,6 +307,57 @@ fn due_count(queue: &VecDeque<Pic>, now: f64, due: f64, frame: f64, refresh: f64
     n
 }
 
+/// A command of a batch as the render thread runs it. `stamp`: the newest seek asked by then (Shared::asked's
+/// count), which the frames drawn from it on are for; `may_give_up`: nothing after it in the batch reads the
+/// position, so a seek it makes may give up to a newer one asked meanwhile.
+pub struct Planned {
+    pub c: Command,
+    pub stamp: u64,
+    pub may_give_up: bool,
+}
+
+/// One batch of commands, taken with `asked` (the seeks asked up to its last): a Seek, SeekFast or Stop that a
+/// later one in the batch replaces, with nothing but Pause and PauseAt between (neither reads the position), is left
+/// out (a Stop leaves its pause behind). Also how many were left out.
+pub fn plan(commands: Vec<Command>, asked: u64) -> (Vec<Planned>, u64) {
+    let seeks = commands.iter().filter(|c| c.seeks()).count() as u64;
+    let mut stamp = asked.saturating_sub(seeks);
+    let mut out: Vec<Option<Planned>> = commands
+        .into_iter()
+        .map(|c| {
+            stamp += c.seeks() as u64;
+            Some(Planned { c, stamp, may_give_up: false })
+        })
+        .collect();
+    // from the end: whether a later seek replaces this one, and whether anything after it reads the position
+    let (mut replaced, mut free, mut dropped) = (false, true, 0);
+    for slot in out.iter_mut().rev() {
+        let Some(p) = slot.as_mut() else { continue };
+        p.may_give_up = free;
+        let gone = match p.c {
+            Command::Pause | Command::PauseAt(_) => false,
+            Command::Seek(..) | Command::SeekFast(..) | Command::Stop if replaced => true,
+            Command::Seek(..) | Command::SeekFast(..) | Command::Stop => {
+                replaced = true;
+                false
+            }
+            _ => {
+                (replaced, free) = (false, false);
+                false
+            }
+        };
+        if gone {
+            dropped += 1;
+            if matches!(p.c, Command::Stop) {
+                p.c = Command::Pause;
+            } else {
+                *slot = None;
+            }
+        }
+    }
+    (out.into_iter().flatten().collect(), dropped)
+}
+
 /// Decoding state: the reader's position, the codec's bookkeeping, the decoder and the display queue.
 pub struct Stream {
     pub src: Source,
@@ -808,6 +859,9 @@ pub fn run(shared: &Shared) -> Result<(), String> {
             shared.mark("swap chain ready");
         }
     }
+    // a start after the keyframe: the keyframe is a preview, the exact frame follows
+    let to_exact = shared.start > first.pts + st.frame / 2.0;
+    r.preview = to_exact;
     let slice = st.dec.present(&r.device().context, first.surface)?;
     r.draw(if black { None } else { Some(slice) }, 0, first.pts)?;
     shared.trace.mark("first present returned");
@@ -822,7 +876,21 @@ pub fn run(shared: &Shared) -> Result<(), String> {
         unsafe { crate::sys::PostMessageW(hwnd, render::MSG_SHOW, 0, 0) };
     }
     let look = (matrix, full_range, bits, (visible.2, visible.3));
-    let mut p = Playback { st, clock: Clock::new(), shown: first, black, vsync: 1.0 / 60.0, last_wait: None, timer: crate::sys::Timer::new(), look, sound_gen: 0, held_counted: false, pause_at: None };
+    let mut p = Playback {
+        st,
+        clock: Clock::new(),
+        shown: first,
+        black,
+        vsync: 1.0 / 60.0,
+        last_wait: None,
+        timer: crate::sys::Timer::new(),
+        look,
+        sound_gen: 0,
+        held_counted: false,
+        pause_at: None,
+        seen: 0,
+        may_give_up: true,
+    };
     p.calibrate(&mut r);
     shared.mark(&format!("vertical blank every {:.2} ms", p.vsync * 1000.0));
     if let Ok(mut s) = shared.stats.lock() {
@@ -848,9 +916,11 @@ pub fn run(shared: &Shared) -> Result<(), String> {
     } else {
         p.clock.play_from(from);
     }
-    // a start after the keyframe: on to the exact frame
-    if shared.start > first.pts + p.st.frame / 2.0 {
-        p.seek(shared, &mut r, shared.start, Instant::now(), true, true)?;
+    // a start after the keyframe: on from it (it is decoded and on show already) to the exact frame
+    if to_exact {
+        let t = shared.start.min((p.st.duration() - p.st.frame).max(0.0));
+        p.st.skip_before = t - p.st.frame / 2.0;
+        p.land(shared, &mut r, t, Instant::now(), true, Key { pts: first.pts, pic: first, shown: true, ms: 0.0 })?;
     }
     p.run(shared, &mut r, sound_pending)
 }
@@ -911,13 +981,38 @@ struct Playback {
     held_counted: bool,
     /// Pause on the first picture at or after this time (Command::PauseAt).
     pause_at: Option<f64>,
+    /// Shared::asked when the commands being run were taken: once it moves on, a newer seek (or closing) waits.
+    seen: u64,
+    /// Nothing after the command being run (in its batch) reads the position: a seek it makes may give up.
+    may_give_up: bool,
+}
+
+/// A seek's keyframe: its time, the picture it was decoded into, whether that is on show, and when it was (ms
+/// after the seek was asked).
+struct Key {
+    pts: f64,
+    pic: Pic,
+    shown: bool,
+    ms: f64,
 }
 
 /// A picture this close before the pause-at time counts as at it (times read from a file are rounded).
 const PAUSE_AT_SLACK: f64 = 1e-3;
 
 impl Playback {
-    fn show(&mut self, r: &mut render::Renderer, pic: Pic, sync: u32) -> Result<(), String> {
+    /// A newer seek, a stop or closing was asked after the commands being run were taken.
+    fn superseded(&self, shared: &Shared) -> bool {
+        shared.asked.load(Ordering::Acquire) != self.seen
+    }
+
+    /// A seek on its way to its frame stops here: a newer one was asked and nothing between needs this one's.
+    fn give_up(&self, shared: &Shared) -> bool {
+        self.may_give_up && self.superseded(shared)
+    }
+
+    /// Shows `pic` (`preview`: a seek's keyframe on the way to its frame; frames for the host say so).
+    fn show(&mut self, r: &mut render::Renderer, pic: Pic, preview: bool) -> Result<(), String> {
+        r.preview = preview;
         if pic.size != self.look.3 {
             // a VP9 picture of another size: the renderer samples the part of the surface it fills
             let (matrix, full_range, bits, _) = self.look;
@@ -928,7 +1023,7 @@ impl Playback {
             self.look.3 = pic.size;
         }
         let slice = self.st.dec.present(&r.device().context, pic.surface)?;
-        r.draw(if self.black { None } else { Some(slice) }, sync, pic.pts)?;
+        r.draw(if self.black { None } else { Some(slice) }, 0, pic.pts)?;
         let old = std::mem::replace(&mut self.shown, pic);
         self.st.dec.release(old.surface);
         self.held_counted = false;
@@ -976,7 +1071,7 @@ impl Playback {
             self.st.decode_next()?;
         }
         if let Some(p) = self.st.queue.pop_front() {
-            self.show(r, p, 0)?;
+            self.show(r, p, false)?;
             self.clock.set(p.pts);
             if let Ok(mut s) = shared.stats.lock() {
                 s.shown += 1;
@@ -997,6 +1092,7 @@ impl Playback {
                 } else {
                     None
                 };
+                self.seen = shared.asked.load(Ordering::Acquire);
                 (std::mem::take(&mut s.commands), s.resize.take(), s.closing, sound)
             };
             shared.taken.fetch_add(commands.len() as u64, Ordering::Relaxed);
@@ -1013,7 +1109,15 @@ impl Playback {
                     s.clock = self.clock.source();
                 }
             }
-            for c in commands {
+            let (commands, dropped) = plan(commands, self.seen);
+            if dropped > 0 {
+                if let Ok(mut s) = shared.stats.lock() {
+                    s.superseded += dropped;
+                }
+            }
+            for Planned { c, stamp, may_give_up } in commands {
+                r.stamp = stamp;
+                self.may_give_up = may_give_up;
                 if matches!(c, Command::Pause | Command::Seek(..) | Command::SeekFast(..) | Command::Step(_) | Command::Stop) {
                     self.pause_at = None;
                 }
@@ -1056,6 +1160,10 @@ impl Playback {
                     shared.mark(&format!("redrawn {w}x{h}"));
                 }
             }
+            if self.superseded(shared) {
+                // a newer seek (or closing) came while these ran: to it at once, nothing decoded or shown first
+                continue;
+            }
             // far behind the clock (a decoder slower than the speed asks for): pictures nothing refers to are
             // not decoded on the way, and what comes out before the clock is not shown
             if self.clock.running() && !self.st.eos {
@@ -1067,6 +1175,9 @@ impl Playback {
             }
             // decode ahead
             while self.st.queue.len() < AHEAD && !self.st.eos && self.st.dec.free_surfaces() > 1 {
+                if shared.flags & flags::TEST_SLOW_SEEK != 0 && !self.clock.running() {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
                 self.st.decode_next()?;
             }
             let now = self.clock.now();
@@ -1095,7 +1206,7 @@ impl Playback {
                     }
                 }
                 if let Some(pic) = pick {
-                    self.show(r, pic, 0)?;
+                    self.show(r, pic, false)?;
                     presented = true;
                     let late = now - pic.pts > self.st.frame;
                     if let Ok(mut s) = shared.stats.lock() {
@@ -1182,62 +1293,92 @@ impl Playback {
         let t = t.clamp(0.0, (self.st.duration() - self.st.frame).max(0.0));
         let key = self.st.restart_at(t)?;
         self.st.skip_before = if exact { t } else { key } - self.st.frame / 2.0;
-        let preview = loop {
+        let decoded = loop {
             match self.st.decode_next()? {
                 Some(p) => break p,
                 None if self.st.eos => return Err("seek found no picture".into()),
                 None => {}
             }
         };
-        let first = Pic { surface: preview.surface, pts: key, size: preview.size };
-        let shown_first = show_preview || !exact;
-        if shown_first {
-            self.st.dec.retain(first.surface);
-            self.show(r, first, 0)?;
+        let pic = Pic { surface: decoded.surface, pts: key, size: decoded.size };
+        let shown = show_preview || !exact;
+        if shown {
+            self.st.dec.retain(pic.surface);
+            // a preview, unless it is the frame for `t` itself
+            self.show(r, pic, exact && key < self.st.skip_before)?;
+            if let Ok(mut s) = shared.stats.lock() {
+                s.shown += 1;
+            }
         }
-        let first_ms = ms_since(at);
-        // on to the exact frame: earlier pictures are decoded but not shown
-        while exact && self.st.queue.is_empty() && !(self.st.eos) {
+        let ms = ms_since(at);
+        self.land(shared, r, t, at, exact, Key { pts: key, pic, shown, ms })
+    }
+
+    /// A seek after its keyframe: (`exact`) on to the frame for `t`, earlier pictures decoded but not shown, then a
+    /// few pictures ready and the clock there. A newer seek asked meanwhile (or closing) ends it on the way when
+    /// nothing waits on this one (`may_give_up`): the keyframe stays on show and the clock where it was, and the
+    /// newer seek starts the decoding again from its own keyframe.
+    fn land(&mut self, shared: &Shared, r: &mut render::Renderer, t: f64, at: Instant, exact: bool, key: Key) -> Result<(), String> {
+        while exact && self.st.queue.is_empty() && !self.st.eos {
+            if self.give_up(shared) {
+                shared.mark(&format!("seek {t:.3}: given up for a newer one after {:.1} ms", ms_since(at)));
+                if let Ok(mut s) = shared.stats.lock() {
+                    s.superseded += 1;
+                }
+                return Ok(());
+            }
+            if shared.flags & flags::TEST_SLOW_SEEK != 0 {
+                std::thread::sleep(Duration::from_millis(20));
+            }
             self.st.decode_next()?;
         }
-        let wanted = exact;
-        let exact = if exact { self.st.queue.pop_front() } else { None };
-        if wanted && exact.is_none() && self.st.eos && self.st.last_seen > key + 1e-9 && self.st.last_seen < t - self.st.frame / 2.0 {
+        let found = if exact { self.st.queue.pop_front() } else { None };
+        if exact && found.is_none() && self.st.eos && self.st.last_seen > key.pts + 1e-9 && self.st.last_seen < t - self.st.frame / 2.0 {
             // past the last picture (the sound runs on after it and the length is the sound's): that picture is the
             // nearest; once more from the keyframe, to it
             let last = self.st.last_seen;
             return self.seek(shared, r, last, at, true, false);
         }
-        let exact_ms = match exact {
-            Some(p) if shown_first && p.surface == preview.surface && p.pts == key => {
+        let mut shows = 0;
+        let exact_ms = match found {
+            Some(p) if key.shown && p.surface == key.pic.surface && p.pts == key.pts => {
                 self.st.dec.release(p.surface);
-                first_ms
+                key.ms
             }
             Some(p) => {
-                self.show(r, p, 0)?;
+                self.show(r, p, false)?;
+                shows += 1;
                 ms_since(at)
             }
             None => {
-                if !shown_first {
+                if !key.shown {
                     // nothing came out after it: the keyframe is the picture after all
-                    self.st.dec.retain(first.surface);
-                    self.show(r, first, 0)?;
+                    self.st.dec.retain(key.pic.surface);
+                    self.show(r, key.pic, false)?;
+                    shows += 1;
+                } else if r.preview {
+                    // shown as a preview and nothing came out after it: it is the picture after all (the host is told)
+                    r.preview = false;
+                    if r.hosted() {
+                        let slice = self.st.dec.slice(self.shown.surface);
+                        r.draw(if self.black { None } else { Some(slice) }, 0, self.shown.pts)?;
+                    }
                 }
-                first_ms
+                key.ms
             }
         };
         // a few pictures ready before the clock runs on, so playback does not start by dropping
-        while self.st.queue.len() < AHEAD && !self.st.eos && self.st.dec.free_surfaces() > 1 {
+        while self.st.queue.len() < AHEAD && !self.st.eos && self.st.dec.free_surfaces() > 1 && !self.give_up(shared) {
             self.st.decode_next()?;
         }
         self.clock.set(self.shown.pts);
-        shared.mark(&format!("seek {t:.3}: first picture {first_ms:.1} ms ({key:.3} s), exact {exact_ms:.1} ms ({:.3} s)", self.shown.pts));
+        shared.mark(&format!("seek {t:.3}: first picture {:.1} ms ({:.3} s), exact {exact_ms:.1} ms ({:.3} s)", key.ms, key.pts, self.shown.pts));
         if let Ok(mut s) = shared.stats.lock() {
             s.seeks += 1;
-            s.seek_first_ms = first_ms;
+            s.seek_first_ms = key.ms;
             s.seek_exact_ms = exact_ms;
             s.seek_landed = self.shown.pts;
-            s.shown += if shown_first { 1 + (exact_ms != first_ms) as u64 } else { 1 };
+            s.shown += shows;
         }
         Ok(())
     }
@@ -1704,6 +1845,60 @@ mod tests {
         // nothing due, one due
         assert_eq!(due_count(&q, 0.9, 0.95, frame, refresh, false), 0);
         assert_eq!(due_count(&q, 0.998, 1.0098, frame, refresh, false), 1);
+    }
+
+    /// A batch as letters (S seek, F fast seek, X stop, P pause, A pause-at, Y play, T step, N snapshot) and what
+    /// plan() makes of it: the letters run, each with its stamp and whether a seek there may give up.
+    fn planned(batch: &str, asked: u64) -> (String, Vec<u64>, Vec<bool>, u64) {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let commands = batch
+            .chars()
+            .map(|c| match c {
+                'S' => Command::Seek(1.0, Instant::now()),
+                'F' => Command::SeekFast(1.0, Instant::now()),
+                'X' => Command::Stop,
+                'P' => Command::Pause,
+                'A' => Command::PauseAt(Some(1.0)),
+                'Y' => Command::Play,
+                'T' => Command::Step(1),
+                'N' => Command::Snapshot(tx.clone()),
+                _ => unreachable!(),
+            })
+            .collect();
+        let (run, dropped) = plan(commands, asked);
+        let letters = run
+            .iter()
+            .map(|p| match p.c {
+                Command::Seek(..) => 'S',
+                Command::SeekFast(..) => 'F',
+                Command::Stop => 'X',
+                Command::Pause => 'P',
+                Command::PauseAt(_) => 'A',
+                Command::Play => 'Y',
+                Command::Step(_) => 'T',
+                Command::Snapshot(_) => 'N',
+                Command::Toggle => 'G',
+            })
+            .collect();
+        (letters, run.iter().map(|p| p.stamp).collect(), run.iter().map(|p| p.may_give_up).collect(), dropped)
+    }
+
+    #[test]
+    fn a_seek_a_later_one_in_its_batch_replaces_is_left_out_unless_something_between_reads_the_position() {
+        // a drag: only the last seek runs, the pauses between stay; it is seek 7 of 7
+        assert_eq!(planned("SSPSAS", 7), ("PAS".into(), vec![5, 6, 7], vec![true, true, true], 3));
+        // a fast seek and a stop are replaced the same way; a stop leaves its pause (the seek after it does not pause)
+        assert_eq!(planned("FXS", 3).0, "PS");
+        assert_eq!(planned("FXS", 3).3, 2);
+        // the controls: a step, a snapshot or a play between keeps the seek before it (each reads the position),
+        // and a seek there may not give up (what comes after it in the batch needs its frame)
+        assert_eq!(planned("STS", 2), ("STS".into(), vec![1, 1, 2], vec![false, true, true], 0));
+        assert_eq!(planned("SNS", 2).0, "SNS");
+        assert_eq!(planned("SYS", 2).0, "SYS");
+        assert_eq!(planned("SN", 1), ("SN".into(), vec![1, 1], vec![false, true], 0));
+        // nothing to replace: all kept; the stamps count on from the seeks before the batch
+        assert_eq!(planned("PYS", 5), ("PYS".into(), vec![4, 4, 5], vec![false, true, true], 0));
+        assert_eq!(planned("", 0).0, "");
     }
 
     #[test]

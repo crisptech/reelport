@@ -374,6 +374,10 @@ pub struct Renderer {
     size: (u32, u32),
     /// Frames for the host (RP_HOST_FRAMES) instead of a swap chain.
     host: Option<Host>,
+    /// What the frames for the host drawn from now on are: a seek's keyframe on the way to its frame, and the seek
+    /// they are drawn for (Shared::asked's count).
+    pub preview: bool,
+    pub stamp: u64,
     /// Last, so it is dropped after everything made on it (it goes back to the pool).
     pub dev: Device,
 }
@@ -392,10 +396,11 @@ struct Slot {
     size: (u32, u32),
     pts: f64,
     seq: u64,
+    preview: bool,
 }
 
 impl Slot {
-    const EMPTY: Slot = Slot { data: null(), pitch: 0, size: (0, 0), pts: 0.0, seq: 0 };
+    const EMPTY: Slot = Slot { data: null(), pitch: 0, size: (0, 0), pts: 0.0, seq: 0, preview: false };
 }
 
 struct Slots {
@@ -408,6 +413,10 @@ struct Slots {
     seq: u64,
     taken: u64,
     skipped: u64,
+    /// The newest seek asked (Shared::asked's count; 0: none since the file was loaded): a frame drawn for an
+    /// earlier one is not handed over. And how many such frames were held back.
+    wanted: u64,
+    held_back: u64,
 }
 
 // SAFETY: the pointers point into staging textures the render thread keeps mapped for as long as they are listed
@@ -416,7 +425,8 @@ struct Slots {
 unsafe impl Send for Slots {}
 
 /// A frame for the host: its size (BGRA, rows top down, width * 4 octets each), time and number (1, 2, 3, ... in
-/// the order they were drawn), and how many frames were replaced by newer ones before the host took them so far.
+/// the order they were drawn), how many frames were replaced by newer ones before the host took them so far, and
+/// whether it is a seek's keyframe shown on the way to the seek's own frame (which follows).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct FrameInfo {
     pub width: u32,
@@ -424,6 +434,7 @@ pub struct FrameInfo {
     pub pts: f64,
     pub seq: u64,
     pub skipped: u64,
+    pub preview: bool,
 }
 
 /// The frames a session hands its host: only the newest is kept (a slow host skips frames, it never falls
@@ -442,7 +453,7 @@ impl FrameOut {
     pub fn new(size: (u32, u32)) -> FrameOut {
         FrameOut {
             event: Event::new(),
-            slots: Mutex::new(Slots { ring: [Slot::EMPTY; RING], latest: None, reading: None, seq: 0, taken: 0, skipped: 0 }),
+            slots: Mutex::new(Slots { ring: [Slot::EMPTY; RING], latest: None, reading: None, seq: 0, taken: 0, skipped: 0, wanted: 0, held_back: 0 }),
             done: Condvar::new(),
             size: Mutex::new(size),
         }
@@ -465,19 +476,45 @@ impl FrameOut {
         k
     }
 
-    fn publish(&self, k: usize, data: *const u8, pitch: usize, size: (u32, u32), pts: f64) {
+    /// Hands over the frame drawn into slot `k`; `drawn`: whether it is a seek's keyframe on the way to its frame (a
+    /// preview), and the seek it was drawn for: held back when a newer one has been asked since.
+    fn publish(&self, k: usize, data: *const u8, pitch: usize, size: (u32, u32), pts: f64, drawn: (bool, u64)) {
+        let (preview, stamp) = drawn;
         {
             let mut s = self.lock();
+            if stamp < s.wanted {
+                s.held_back += 1;
+                return;
+            }
             s.seq += 1;
             if let Some(j) = s.latest {
                 if s.ring[j].seq > s.taken && !s.ring[j].data.is_null() {
                     s.skipped += 1;
                 }
             }
-            s.ring[k] = Slot { data, pitch, size, pts, seq: s.seq };
+            s.ring[k] = Slot { data, pitch, size, pts, seq: s.seq, preview };
             s.latest = Some(k);
         }
         self.event.set();
+    }
+
+    /// Seek `n` was asked (0: a file was just loaded): frames drawn for an earlier one are not handed over from now
+    /// on, and the one waiting (if the host is not copying it right now) is withdrawn, counted as replaced.
+    pub fn want(&self, n: u64) {
+        let mut s = self.lock();
+        s.wanted = n;
+        if let Some((k, slot)) = Self::waiting(&s) {
+            if s.reading != Some(k) {
+                s.taken = slot.seq;
+                s.skipped += 1;
+            }
+        }
+    }
+
+    /// Frames held back because a newer seek was asked before they were drawn.
+    #[cfg(test)]
+    pub fn held_back(&self) -> u64 {
+        self.lock().held_back
     }
 
     /// Nothing is readable any more (the render thread unmaps next): waits for a copy in progress to end.
@@ -500,7 +537,7 @@ impl FrameOut {
     #[cfg(test)]
     pub fn peek(&self) -> Option<FrameInfo> {
         let s = self.lock();
-        Self::waiting(&s).map(|(_, f)| FrameInfo { width: f.size.0, height: f.size.1, pts: f.pts, seq: f.seq, skipped: s.skipped })
+        Self::waiting(&s).map(|(_, f)| FrameInfo { width: f.size.0, height: f.size.1, pts: f.pts, seq: f.seq, skipped: s.skipped, preview: f.preview })
     }
 
     /// Frames drawn so far, and how many of them were replaced before the host took them.
@@ -519,7 +556,7 @@ impl FrameOut {
         let (slot, info) = {
             let mut s = self.lock();
             let Some((k, slot)) = Self::waiting(&s) else { return Ok(None) };
-            let info = FrameInfo { width: slot.size.0, height: slot.size.1, pts: slot.pts, seq: slot.seq, skipped: s.skipped };
+            let info = FrameInfo { width: slot.size.0, height: slot.size.1, pts: slot.pts, seq: slot.seq, skipped: s.skipped, preview: slot.preview };
             if buf.is_null() || cap < slot.size.0 as usize * slot.size.1 as usize * 4 {
                 return Err(info);
             }
@@ -690,6 +727,8 @@ impl Renderer {
             no_output: false,
             size: (0, 0),
             host: None,
+            preview: false,
+            stamp: 0,
         })
     }
 
@@ -816,7 +855,7 @@ impl Renderer {
         // SAFETY: the staging texture was just copied into and is not mapped
         let (data, pitch) = unsafe { map_read(&self.dev.context, &host.staging[k].0)? };
         host.staging[k].2 = true;
-        host.out.publish(k, data, pitch, size, pts);
+        host.out.publish(k, data, pitch, size, pts, (self.preview, self.stamp));
         Ok(())
     }
 
@@ -1204,7 +1243,7 @@ mod tests {
         unsafe {
             assert_eq!(out.take(buf.as_mut_ptr(), buf.len()), Ok(None), "nothing drawn yet");
             let k = out.begin();
-            out.publish(k, pics[1].as_ptr(), 4 * 3, (3, 2), 0.5);
+            out.publish(k, pics[1].as_ptr(), 4 * 3, (3, 2), 0.5, (false, 0));
             // a buffer too small: told the size, the frame stays waiting
             assert_eq!(out.take(buf.as_mut_ptr(), 5).unwrap_err().width, 3);
             assert_eq!(out.peek().map(|f| f.seq), Some(1));
@@ -1215,7 +1254,7 @@ mod tests {
             // three drawn before the host looks: it gets the newest, two were replaced
             for (i, p) in pics.iter().enumerate().skip(2).take(3) {
                 let k = out.begin();
-                out.publish(k, p.as_ptr(), 4 * 3, (3, 2), i as f64);
+                out.publish(k, p.as_ptr(), 4 * 3, (3, 2), i as f64, (false, 0));
             }
             let got = out.take(buf.as_mut_ptr(), buf.len()).unwrap().unwrap();
             assert_eq!((got.seq, got.skipped, got.pts), (4, 2, 4.0));
@@ -1223,7 +1262,7 @@ mod tests {
             // rows are copied by pitch: a slot with padding between rows
             let padded: Vec<u8> = (0..2).flat_map(|y| [vec![9 + y as u8; 12], vec![0xEE; 4]].concat()).collect();
             let k = out.begin();
-            out.publish(k, padded.as_ptr(), 16, (3, 2), 5.0);
+            out.publish(k, padded.as_ptr(), 16, (3, 2), 5.0, (false, 0));
             out.take(buf.as_mut_ptr(), buf.len()).unwrap().unwrap();
             assert_eq!((&buf[..12], &buf[12..]), (&[9u8; 12][..], &[10u8; 12][..]));
         }
@@ -1240,6 +1279,55 @@ mod tests {
         out.retire();
         assert_eq!(out.peek(), None);
         assert_eq!(out.counts(), (5, 2));
+    }
+
+    /// After a seek is asked, nothing drawn for an earlier one reaches the host: the frame waiting is withdrawn and
+    /// frames drawn for the older seek are held back; previews say so.
+    #[test]
+    fn frames_drawn_for_a_seek_a_newer_one_replaced_are_not_handed_over() {
+        let out = FrameOut::new((0, 0));
+        let pics: Vec<Vec<u8>> = (0..4u8).map(|i| vec![i; 4 * 3 * 2]).collect();
+        let mut buf = vec![0u8; 4 * 3 * 2];
+        // SAFETY: as above
+        unsafe {
+            // seek 1's keyframe (a preview), then its frame: the host gets the frame, told it is not a preview
+            out.want(1);
+            let k = out.begin();
+            out.publish(k, pics[0].as_ptr(), 4 * 3, (3, 2), 0.0, (true, 1));
+            assert_eq!(out.peek().map(|f| (f.pts, f.preview)), Some((0.0, true)));
+            let k = out.begin();
+            out.publish(k, pics[1].as_ptr(), 4 * 3, (3, 2), 0.5, (false, 1));
+            let got = out.take(buf.as_mut_ptr(), buf.len()).unwrap().unwrap();
+            assert_eq!((got.pts, got.preview, got.skipped), (0.5, false, 1));
+            // drawn for seek 1, not taken yet: seek 2 withdraws it (counted as replaced)
+            let k = out.begin();
+            out.publish(k, pics[2].as_ptr(), 4 * 3, (3, 2), 0.6, (false, 1));
+            assert!(out.peek().is_some(), "the control: before seek 2 it waits");
+            out.want(2);
+            assert_eq!(out.take(buf.as_mut_ptr(), buf.len()), Ok(None));
+            // seek 1 still drawing after seek 2 was asked: held back; seek 2's own frame comes
+            let k = out.begin();
+            out.publish(k, pics[2].as_ptr(), 4 * 3, (3, 2), 0.7, (false, 1));
+            assert_eq!((out.take(buf.as_mut_ptr(), buf.len()), out.held_back()), (Ok(None), 1));
+            let k = out.begin();
+            out.publish(k, pics[3].as_ptr(), 4 * 3, (3, 2), 2.0, (false, 2));
+            let got = out.take(buf.as_mut_ptr(), buf.len()).unwrap().unwrap();
+            assert_eq!((got.pts, got.seq, got.skipped), (2.0, 4, 2));
+            assert!(buf.iter().all(|&b| b == 3));
+            // a frame being copied out right now is not withdrawn (its copy began before the seek)
+            let k = out.begin();
+            out.publish(k, pics[0].as_ptr(), 4 * 3, (3, 2), 2.5, (false, 2));
+            out.lock().reading = Some(k);
+            out.want(3);
+            assert!(out.peek().is_some());
+            out.lock().reading = None;
+            // a new file: its seeks count from 1 again
+            out.want(0);
+            let k = out.begin();
+            out.publish(k, pics[1].as_ptr(), 4 * 3, (3, 2), 0.0, (false, 0));
+            assert_eq!(out.peek().map(|f| f.pts), Some(0.0));
+        }
+        assert_eq!(out.counts(), (6, 3));
     }
 
     #[test]

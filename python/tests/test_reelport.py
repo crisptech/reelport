@@ -78,7 +78,7 @@ def test_every_function_in_the_header_is_exported_and_the_structs_match():
     assert ctypes.sizeof(rp._Options) == 72 and ctypes.sizeof(rp._Event) == 24 + rp.EVENT_TEXT
     assert ctypes.sizeof(rp._VisualColours) == 28
     assert rp.api_version() == 5
-    assert ctypes.sizeof(rp._Frame) == 40
+    assert ctypes.sizeof(rp._Frame) == 48
     # the control: a name that is not there is reported missing
     assert not hasattr(rp.lib(), "rp_not_a_function")
 
@@ -937,6 +937,95 @@ def test_times_count_from_the_files_start(name):
             assert round(f.pts * 30) == 12 and near(p.position, 0.4), (path.name, f.pts, p.position)
         assert abs(rp.probe(path)["duration"] - 1.0) < 0.07, path.name
         assert all(pic.pts < 1.0 for pic in rp.strip(path, 3, 24)), (path.name, [pic.pts for pic in rp.strip(path, 3, 24)])
+
+
+SLOW_SEEK = 1 << 20  # test switch: each picture on a seek's way to its frame takes 20 ms more
+
+
+def marks(frames: list[rp.FrameInfo]) -> list[tuple[int, bool]]:
+    return [(round(f.pts * 30), f.preview) for f in frames]
+
+
+def test_host_frames_say_which_are_previews():
+    # t64.mkv: a keyframe every 15 frames. Opening at 24/30 and an exact seek to 20/30 show the keyframe at 15/30
+    # first, marked a preview, then their frame, not marked; a seek onto a keyframe, a fast seek and a step back show
+    # no preview (each picture on the way takes 20 ms more, so the preview is always taken before its frame comes)
+    with player(T64, host_frames=True, paused=True, start=24 / 30, flags=SLOW_SEEK) as p:
+        got = frames_until(p, lambda g: g and not g[-1].preview)
+        assert marks(got) == [(15, True), (24, False)], marks(got)
+        for seek, want in (((20 / 30, True), [(15, True), (20, False)]), ((15 / 30, True), [(15, False)]),
+                           ((20 / 30, False), [(15, False)])):
+            p.seek(*seek)
+            got = frames_until(p, lambda g: g and not g[-1].preview)
+            got += frames_until(p, lambda g: False, timeout=0.3)
+            assert marks(got) == want, (seek, marks(got))
+        p.seek(15 / 30)
+        frames_until(p, lambda g: g and not g[-1].preview)
+        p.frame_step(-1)
+        got = frames_until(p, lambda g: g and not g[-1].preview)
+        assert marks(got) == [(14, False)], marks(got)
+    # an rp_frame of the first interface 5 builds (no flags, 40 octets) is still filled, up to `skipped`
+    with player(B64, host_frames=True, paused=True) as p:
+        assert until(lambda: p.take_frame_into(None) is not None)
+        short = rp._Frame(size=40, flags=7)
+        assert rp.lib().rp_frame_take(p.handle, None, 0, ctypes.byref(short)) == rp.Code.BUFFER
+        assert (short.width, short.height, short.seq, short.flags) == (64, 48, 1, 7), (short.width, short.seq, short.flags)
+
+
+def test_a_frame_drawn_before_a_seek_is_not_handed_over_after_it():
+    # the host looks away while a seek to 10/30 lands, then seeks to 2/30: the 10/30 frame waiting is withdrawn, so
+    # everything taken after the seek is for 2/30 (its keyframe at 0, a preview, then its frame)
+    with player(T64, host_frames=True, paused=True) as p:
+        settled(p)
+        p.seek(10 / 30)
+        assert until(lambda: near(p.stats()["seek_landed"], 10 / 30) and p.take_frame_into(None) is not None)
+        time.sleep(0.1)
+        # the control: before the seek, the 10/30 frame waits to be taken
+        waiting = p.take_frame_into(None)
+        assert waiting is not None and round(waiting.pts * 30) == 10, waiting
+        skipped = p.frames_counts()[1]
+        p.seek(2 / 30)
+        got = frames_until(p, lambda g: g and not g[-1].preview)
+        assert marks(got) in ([(0, True), (2, False)], [(2, False)]), marks(got)
+        assert p.frames_counts()[1] >= skipped + 1
+
+
+def test_a_newer_seek_replaces_one_on_its_way():
+    # SLOW_SEEK: seek 28/30 decodes on from the keyframe at 15/30 for about 190 ms (9 pictures, 20 ms each; those
+    # nothing refers to are skipped). Seeks to 20/30 and 2/30 come 60 ms into it: 28/30 gives up, 20/30 (queued
+    # behind 2/30) is left out, and 2/30 lands as soon as its own pictures are decoded (about 65 ms; it took over
+    # 250 before); nothing for 28/30 or 20/30 is handed over after them
+    with player(T64, host_frames=True, paused=True, flags=SLOW_SEEK) as p:
+        settled(p)
+        p.seek(28 / 30)
+        time.sleep(0.06)
+        t0 = time.monotonic()
+        p.seek(20 / 30)
+        p.seek(2 / 30)
+        got = frames_until(p, lambda g: g and not g[-1].preview)
+        ms = (time.monotonic() - t0) * 1000
+        got += frames_until(p, lambda g: False, timeout=0.4)
+        s = p.stats()
+        assert marks(got) == [(0, True), (2, False)], marks(got)
+        assert s["superseded"] == 2 and s["seeks"] == 1 and ms < 130, (s["superseded"], s["seeks"], ms)
+        assert near(p.position, 2 / 30)
+        # the control: the same seek with nothing after it goes all the way, in its 190 ms
+        t0 = time.monotonic()
+        p.seek(28 / 30)
+        got = frames_until(p, lambda g: g and not g[-1].preview)
+        ms = (time.monotonic() - t0) * 1000
+        assert marks(got) == [(15, True), (28, False)] and ms > 150 and p.stats()["superseded"] == 2, (marks(got), ms)
+    # opening at a time gives up the same way: a seek asked while the open decodes on to its frame
+    with player(T64, host_frames=True, paused=True, start=28 / 30, flags=SLOW_SEEK) as p:
+        first = frames_until(p, lambda g: g)
+        assert marks(first) == [(15, True)], marks(first)
+        time.sleep(0.06)
+        t0 = time.monotonic()
+        p.seek(2 / 30)
+        got = frames_until(p, lambda g: g and not g[-1].preview)
+        ms = (time.monotonic() - t0) * 1000
+        got += frames_until(p, lambda g: False, timeout=0.4)
+        assert marks(got) == [(0, True), (2, False)] and ms < 130 and p.stats()["superseded"] == 1, (marks(got), ms)
 
 
 def test_a_seek_past_the_last_picture_shows_it():

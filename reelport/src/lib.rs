@@ -121,6 +121,10 @@ pub mod flags {
     /// Test switch for the MPEG playback check's control: pictures timed by their decoding times, not their
     /// presentation times (out of order where there are B-pictures: pictures are dropped).
     pub const TEST_MPEG_DTS: u32 = 1 << 21;
+    /// Test switch for the superseded-seek check: each picture a seek decodes on its way to its frame (after the
+    /// keyframe), and each one the render loop decodes ahead while paused, takes 20 ms longer, so a newer seek
+    /// reliably comes while one is on its way (and decoding ahead to a seek given up shows in the time).
+    pub const TEST_SLOW_SEEK: u32 = 1 << 20;
 }
 
 pub enum Command {
@@ -140,6 +144,13 @@ pub enum Command {
     /// Pause on the first frame at or after this time while playing (None: no such pause). A seek, a step, a
     /// stop or a pause clears it; so does reaching it.
     PauseAt(Option<f64>),
+}
+
+impl Command {
+    /// A seek, fast seek or stop: the position is set anew, whatever it was.
+    pub fn seeks(&self) -> bool {
+        matches!(self, Command::Seek(..) | Command::SeekFast(..) | Command::Stop)
+    }
 }
 
 /// A copy of the picture on screen: `width` x `height` pixels, four octets each (blue, green, red, 255), rows
@@ -178,6 +189,9 @@ pub struct Stats {
     /// Stopped (paused at the start by a stop) until the next play or seek.
     pub stopped: bool,
     pub seeks: u64,
+    /// Seeks a newer one replaced before they landed: left out of a batch of commands, or given up on the way to
+    /// their frame.
+    pub superseded: u64,
     pub seek_first_ms: f64,
     pub seek_exact_ms: f64,
     pub seek_landed: f64,
@@ -210,7 +224,7 @@ impl Stats {
     pub fn json(&self) -> String {
         format!(
             "{{\"shown\":{},\"late\":{},\"dropped\":{},\"held\":{},\"decoded\":{},\"skipped\":{},\"order_errors\":{},\"position\":{:.4},\"shown_pts\":{:.4},\
-             \"duration\":{:.4},\"paused\":{},\"ended\":{},\"stopped\":{},\"seeks\":{},\"seek_first_ms\":{:.2},\"seek_exact_ms\":{:.2},\
+             \"duration\":{:.4},\"paused\":{},\"ended\":{},\"stopped\":{},\"seeks\":{},\"superseded\":{},\"seek_first_ms\":{:.2},\"seek_exact_ms\":{:.2},\
              \"seek_landed\":{:.4},\"width\":{},\"height\":{},\"speed\":{},\"sound_track\":{},\"device\":{},\"decoder\":{},\"clock\":{},\"sound\":{}}}",
             self.shown,
             self.late,
@@ -226,6 +240,7 @@ impl Stats {
             self.ended,
             self.stopped,
             self.seeks,
+            self.superseded,
             self.seek_first_ms,
             self.seek_exact_ms,
             self.seek_landed,
@@ -280,6 +295,10 @@ pub struct Shared {
     /// Commands queued and taken, for the storm test's count.
     pub queued: AtomicU64,
     pub taken: AtomicU64,
+    /// Seeks asked (Seek, SeekFast, Stop: the n-th is seek n), and one more on closing; changed only under the
+    /// state lock, so the render thread reads it with the commands it takes. A seek still on its way to its frame
+    /// gives up once this moves on (the newer seek decodes from its own keyframe anyway).
+    pub asked: AtomicU64,
     /// The sound output being played to (its tap is what the visualizer draws from).
     tap: Mutex<Option<Arc<clock::Sound>>>,
 }
@@ -318,6 +337,10 @@ impl Shared {
     pub fn new(win: Arc<session::Win>, events: Arc<session::Events>, start: Start) -> Shared {
         let sound_only = sound::is_sound_file(&start.path);
         let c = start.controls;
+        if let Some(out) = &win.frames {
+            // a file of its own: its seeks count from 1 (the last file's threads are gone)
+            out.want(0);
+        }
         Shared {
             trace: trace::Trace::new(trace::process_created()),
             flags: start.flags,
@@ -345,6 +368,7 @@ impl Shared {
             split_commands: start.flags & flags::TEST_SPLIT_COMMANDS != 0,
             queued: AtomicU64::new(0),
             taken: AtomicU64::new(0),
+            asked: AtomicU64::new(0),
             tap: Mutex::new(None),
         }
     }
@@ -423,7 +447,11 @@ impl Shared {
 
     /// Ends this file's playback threads (the window stays).
     pub fn close(&self) {
-        self.update(|s| s.closing = true);
+        self.update(|s| {
+            s.closing = true;
+            // a seek on its way gives up
+            self.asked.fetch_add(1, Ordering::AcqRel);
+        });
         self.wake_sound();
     }
 
@@ -449,17 +477,35 @@ impl Shared {
 
     pub fn command(&self, c: Command) {
         self.queued.fetch_add(1, Ordering::Relaxed);
+        let seeks = c.seeks();
         if self.split_commands {
             // the control: read, then write back with the new command, as two lock holds (what came in
             // between is overwritten)
             let mut list = self.state.lock().map(|mut s| std::mem::take(&mut s.commands)).unwrap_or_default();
             std::thread::yield_now();
             list.push(c);
-            self.update(|s| s.commands = list);
+            self.update(|s| {
+                s.commands = list;
+                self.asked_seek(seeks);
+            });
         } else {
-            self.update(|s| s.commands.push(c));
+            self.update(|s| {
+                s.commands.push(c);
+                self.asked_seek(seeks);
+            });
         }
         self.wake_sound();
+    }
+
+    /// Counts a seek just queued (under the state lock): frames for the host drawn for an earlier one are not
+    /// handed over from now on.
+    fn asked_seek(&self, seeks: bool) {
+        if seeks {
+            let n = self.asked.fetch_add(1, Ordering::AcqRel) + 1;
+            if let Some(out) = &self.win.frames {
+                out.want(n);
+            }
+        }
     }
 
     pub fn sound_command(&self, c: SoundCmd) {

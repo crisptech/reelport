@@ -160,6 +160,8 @@ int32_t rp_pause(void* h);
 int32_t rp_stop(void* h);                       /* paused at the start: RP_STATE_STOPPED */
 int32_t rp_seek(void* h, double seconds);       /* the exact frame (the keyframe before it is shown first) */
 int32_t rp_seek_fast(void* h, double seconds);  /* the keyframe at or before only (for dragging a slider) */
+/* A seek, fast seek or stop replaces one still on its way: a seek queued behind a newer one with only pauses between
+   is left out, and one decoding on to its frame gives up (the keyframe it showed stays up). */
 int32_t rp_frame_step(void* h, int32_t n);      /* 1 on, -1 back, paused; RP_E_UNSUPPORTED for sound files */
 int32_t rp_state(void* h);                      /* RP_STATE_..., or a negative code */
 int32_t rp_get_times(void* h, double* position, double* duration);
@@ -219,7 +221,13 @@ typedef struct rp_frame {
     double pts;       /* the frame's time in seconds */
     uint64_t seq;     /* 1, 2, 3, ... in the order the frames were drawn (it carries on over rp_load) */
     uint64_t skipped; /* frames replaced by a newer one before the host took them, so far */
+    uint32_t flags;   /* RP_FRAME_PREVIEW */
+    uint32_t reserved;
 } rp_frame;
+#define RP_FRAME_PREVIEW 1u /* a seek's keyframe, shown while the seek decodes on to its own frame (which follows,
+                               unless a newer seek replaces it); an rp_frame without flags (size 40) is filled up to
+                               skipped. Once rp_seek, rp_seek_fast or rp_stop returns, no frame drawn for an earlier
+                               position is handed over (the one waiting is withdrawn, counted as skipped). */
 /* 1: the newest frame not taken yet is copied into buf; 0: none new since the last take; RP_E_BUFFER: buf is NULL
    or smaller than width * height * 4 (info says the size; the frame stays waiting) */
 int32_t  rp_frame_take(void* h, uint8_t* buf, size_t cap, rp_frame* info);

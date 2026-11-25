@@ -969,6 +969,15 @@ with `rp_frame_take`, which copies it straight into the host's buffer: that copy
 Play, pause, the exact seek, steps both ways and the speed work as with a window, and `rp_pause_at(h, t)` pauses
 on the first frame at or after `t` (a seek, a step, a stop or a pause clears it).
 
+An exact seek shows the keyframe before its time at once and then decodes on to the frame itself. That keyframe
+comes to the host marked `RP_FRAME_PREVIEW` in `rp_frame.flags` (Python: `FrameInfo.preview`): an editor can show
+the picture without moving its playhead to the keyframe's time. A newer seek, fast seek or stop replaces one still
+on its way: one queued behind it with only pauses between is left out, and one decoding on gives up (the keyframe
+it showed stays up), so a slider dragged across a long run of frames between keyframes ends on the last place it
+was let go without decoding every place on the way. Once `rp_seek` (or `rp_seek_fast`, `rp_stop`) returns, no
+frame drawn for an earlier position is handed over: the one waiting is withdrawn (counted as replaced). A seek
+followed by a snapshot, a step or a play is not replaced: those need its frame.
+
 `rp_probe_json(path)` reads a file's facts (container, duration, tracks with their size, frame rate, rotation,
 sound rate and channels, and for video `pix_fmt` and `color_space`) with no session and no graphics device.
 `pix_fmt` and `color_space` name how the pictures are stored the way FFmpeg's ffprobe names them (`yuv420p`,
@@ -1053,8 +1062,8 @@ contract: every function, code, flag, structure and thread rule is written there
   playing a file or empty); `rp_load` plays another file in the same window; `rp_close` ends it;
   `rp_handover(path)` passes a file to a running session that accepts handovers (a second launch of a player
   hands its file to the first). `rp_quickstart` (open and play at once) is kept as it was.
-- **Playback**: `rp_play`, `rp_pause`, `rp_stop`, `rp_seek` (the exact frame), `rp_seek_fast` (the keyframe at
-  or before, for dragging a slider), `rp_frame_step` (one frame on or back, paused), `rp_state`,
+- **Playback**: `rp_play`, `rp_pause`, `rp_stop`, `rp_seek` (the exact frame; a newer seek replaces one still on
+  its way), `rp_seek_fast` (the keyframe at or before, for dragging a slider), `rp_frame_step` (one frame on or back, paused), `rp_state`,
   `rp_get_times` (position and duration), `rp_position`, `rp_stats` (JSON).
 - **Sound**: `rp_set_volume` (0 to 2), `rp_set_mute`, `rp_set_speed` (0.25 to 4, pitch kept), the equalizer
   (`rp_eq_set`, `rp_eq_get`, `rp_eq_bands`, `rp_eq_preset_count`, `rp_eq_preset`) and the sound outputs
@@ -1121,7 +1130,7 @@ with reelport.Player("clip.mp4", host_frames=True, paused=True, frames_box=(960,
     p.seek(12.5)
     p.pause_at(20.0)
     p.play()
-    info, pixels = p.take_frame()        # the newest frame (FrameInfo: width, height, pts, seq), or None
+    info, pixels = p.take_frame()        # the newest frame (FrameInfo: width, height, pts, seq, preview), or None
     buf = bytearray(info.width * info.height * 4)
     p.take_frame_into(buf)               # or straight into the host's own buffer (a QImage's bits, say)
 
