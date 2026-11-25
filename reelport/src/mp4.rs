@@ -51,9 +51,13 @@ pub struct Track {
     /// The first sample entry's format: `avc1`, `avc3`, `mp4a`, ...
     pub codec: [u8; 4],
     pub timescale: u32,
-    /// From the sample entry (video only).
+    /// From the sample entry (video only, any codec): the stored size and the depth (24, 32, 16, ...).
     pub width: u16,
     pub height: u16,
+    pub depth: u16,
+    /// The video sample entry's colour box (14496-12 12.1.5 'nclx', QuickTime 'nclc'): matrix coefficients and,
+    /// for nclx, the full-range flag. None without one (or for an ICC profile).
+    pub colr: Option<(u16, Option<bool>)>,
     pub avc: Option<AvcConfig>,
     /// The decoder configuration box of a video sample entry (avcC, hvcC, vpcC or av1C) or a sound sample
     /// entry (dfLa, dOps) and its contents.
@@ -587,24 +591,34 @@ fn parse_stsd(stsd: &[u8], t: &mut Track) -> Result<()> {
     if &t.handler == b"soun" {
         return parse_sound_entry(kind, entry, t);
     }
+    if &t.handler != b"vide" {
+        return Ok(());
+    }
+    // VisualSampleEntry: 8 bytes of SampleEntry, 16 reserved, width, height, resolutions (8), reserved (4), frame
+    // count (2), compressor name (32), depth (2), pre-defined (2); the same in QuickTime's video sample description
+    let mut e = Cur::new(entry);
+    let size = e.skip(24).and_then(|_| Ok((e.u16()?, e.u16()?)));
+    let depth = e.skip(46).and_then(|_| e.u16());
     // the video sample entries played, and the box that configures each one's decoder
     let config: &[u8; 4] = match &kind {
         b"avc1" | b"avc3" => b"avcC",
         b"hvc1" | b"hev1" => b"hvcC",
         b"vp09" => b"vpcC",
         b"av01" => b"av1C",
-        _ => return Ok(()),
+        _ => {
+            // another codec: its size and depth for the probe, if the entry holds them
+            if let (Ok((w, h)), Ok(d)) = (size, depth) {
+                (t.width, t.height, t.depth) = (w, h, d);
+                t.colr = e.skip(2).ok().and_then(|_| colour_box(&entry[e.p..]));
+            }
+            return Ok(());
+        }
     };
-    if &t.handler != b"vide" {
-        return Ok(());
-    }
-    // VisualSampleEntry: 8 bytes of SampleEntry, 16 reserved, width, height, then 50 more bytes
-    let mut e = Cur::new(entry);
-    e.skip(24)?;
-    t.width = e.u16()?;
-    t.height = e.u16()?;
-    e.skip(50)?;
+    (t.width, t.height) = size?;
+    t.depth = depth?;
+    e.skip(2)?;
     let rest = &entry[e.p..];
+    t.colr = colour_box(rest);
     let Some(body) = first(rest, config)? else {
         return Err(format!("damaged file: a {} track has no {} box", fourcc(&kind), fourcc(config)));
     };
@@ -613,6 +627,22 @@ fn parse_stsd(stsd: &[u8], t: &mut Track) -> Result<()> {
     }
     t.config = Some((*config, body.to_vec()));
     Ok(())
+}
+
+/// The colour box among a video sample entry's boxes: (matrix coefficients, full range) of an 'nclx' (14496-12
+/// 12.1.5) or QuickTime 'nclc' (no range flag) box; None without one, for an ICC profile ('prof', 'rICC') or
+/// for a damaged one. Damage here never refuses the track.
+fn colour_box(boxes: &[u8]) -> Option<(u16, Option<bool>)> {
+    let body = first(boxes, b"colr").ok()??;
+    let mut c = Cur::new(body);
+    let kind: [u8; 4] = c.take(4).ok()?.try_into().ok()?;
+    c.skip(4).ok()?; // colour primaries, transfer characteristics
+    let matrix = c.u16().ok()?;
+    match &kind {
+        b"nclx" => Some((matrix, Some(c.u8().ok()? & 0x80 != 0))),
+        b"nclc" => Some((matrix, None)),
+        _ => None,
+    }
 }
 
 /// An AudioSampleEntry (ISO/IEC 14496-12 12.2.3; QuickTime versions 1 and 2 add fields after it).

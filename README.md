@@ -936,7 +936,17 @@ Play, pause, the exact seek, steps both ways and the speed work as with a window
 on the first frame at or after `t` (a seek, a step, a stop or a pause clears it).
 
 `rp_probe_json(path)` reads a file's facts (container, duration, tracks with their size, frame rate, rotation,
-sound rate and channels) with no session and no graphics device. `rp_strip(path, count, height)` makes a
+sound rate and channels, and for video `pix_fmt` and `color_space`) with no session and no graphics device.
+`pix_fmt` and `color_space` name how the pictures are stored the way FFmpeg's ffprobe names them (`yuv420p`,
+`yuvj420p`, `yuv422p10le`, `yuv444p`, `gray`, `gbrp`, `rgb24`, `argb`, `bgr24`, ...; `bt709`, `smpte170m`,
+`bt470bg`, ..., or `unknown` when the file names no matrix), so a host can take reelport's word for them. They come
+from the codec's own headers (the H.264 and HEVC parameter sets, the AV1 sequence header, the VP9 key frame header,
+Theora's identification header, MPEG-4 Part 2's visual object header, a PNG picture's header, the depth of a
+QuickTime RLE or uncompressed AVI picture) and the container's colour (MP4 `colr` and `vpcC`, Matroska `Colour`),
+which wins when it names a matrix, as in ffprobe. For a codec whose headers reelport doesn't read (MJPEG, ProRes,
+FFV1, HuffYUV, Ut Video) both are empty: ask another tool. Codecs reelport doesn't decode still show their stored
+size (ProRes, PNG and QuickTime RLE in MOV said 0 x 0), Theora in Ogg shows its video track, and AAC above 48 kHz
+its true rate; none of them is playable. `rp_strip(path, count, height)` makes a
 timeline's pictures with no window: picture i is the frame nearest the middle of the i-th share of the length (a
 video over 60 s: the keyframe nearest it), decoded and scaled on the graphics card, drawn up to 4 times as big each
 way and averaged down so small pictures do not alias. Both fail with `RP_E_IO` and a reason ("reelport can't read
@@ -991,6 +1001,14 @@ both with B-frames) and the 12 corpus videos (H.264, HEVC, AV1 and VP9 at 1080p3
   card's decoding is not in it. The first open makes the graphics device, which later opens reuse.
 - **The probe** matches ffprobe on 20 files (duration within 0.05 s, track counts, size, frame rate, rotation, sound
   rate and channels); graded with the height 2 off, it fails.
+- **The stored format** (Latheport's `benchmarks/scorecard/m10probe.py`, 54 generated files: H.264, HEVC, VP9, AV1
+  at 8, 10 and 12 bits, 4:2:0, 4:2:2, 4:4:4, grey and RGB, full range, files whose container and codec name
+  different matrices, MPEG-4 Part 2, Theora, ProRes, PNG, QuickTime RLE, FFV1, MJPEG and others in MP4, MOV, MKV,
+  WebM, AVI, TS, FLV and Ogg): `pix_fmt` and `color_space` are ffprobe's on every file where they're given (46 of
+  46), empty on the 6 whose codec headers reelport doesn't read, and never wrong; size, rotation, video track,
+  sound rate and length (to 2 ms) agree on all 52 it reads (the build before: 6 sizes, a missing Theora track and a
+  96 kHz rate wrong). Its own checks: each fixture against ffprobe's answer, with the container's "unspecified"
+  and "reserved" values as controls (`cargo test`).
 
 ## Interface
 
@@ -1073,7 +1091,7 @@ with reelport.Player("clip.mp4", host_frames=True, paused=True, frames_box=(960,
     buf = bytearray(info.width * info.height * 4)
     p.take_frame_into(buf)               # or straight into the host's own buffer (a QImage's bits, say)
 
-facts = reelport.probe("clip.mp4")      # dict: container, duration, tracks (with "rotation")
+facts = reelport.probe("clip.mp4")      # dict: container, duration, tracks (with "rotation", "pix_fmt", "color_space")
 pictures = reelport.strip("clip.mp4", count=24, height=48)  # [Picture: width, height, pts, bgra]
 threading.Thread(target=reelport.warm).start()  # the graphics device made ahead of the first player
 ```

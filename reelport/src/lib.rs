@@ -26,6 +26,7 @@ pub mod dxva;
 pub mod flv;
 pub mod h264;
 pub mod hevc;
+pub mod look;
 pub mod media;
 pub mod mkv;
 pub mod mp4;

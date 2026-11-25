@@ -56,6 +56,39 @@ pub struct Video {
     pub chunk: f64,
 }
 
+/// An AVI H.264 stream's decoder configuration as an avcC, and whether its chunks are already length-prefixed
+/// (avc1 with an avcC in the extra data) rather than Annex B: the parameter sets from the extra data, else from the
+/// first chunks.
+pub fn avi_avcc<R: Read + Seek>(r: &mut R, s: &avi::Stream) -> Result<(Vec<u8>, bool)> {
+    let extra = s.video_extra();
+    if mp4::parse_avcc(extra).is_ok() && extra.first() == Some(&1) {
+        return Ok((extra.to_vec(), true));
+    }
+    let (mut sps, mut pps): (Vec<Vec<u8>>, Vec<Vec<u8>>) = (Vec::new(), Vec::new());
+    let take = |d: &[u8], sps: &mut Vec<Vec<u8>>, pps: &mut Vec<Vec<u8>>| {
+        for u in avi::annexb_units(d) {
+            match u.first().map(|b| b & 0x1F) {
+                Some(7) if !sps.iter().any(|x| x == u) => sps.push(u.to_vec()),
+                Some(8) if !pps.iter().any(|x| x == u) => pps.push(u.to_vec()),
+                _ => {}
+            }
+        }
+    };
+    take(extra, &mut sps, &mut pps);
+    for c in s.chunks.iter().filter(|c| c.size > 0).take(8) {
+        if !sps.is_empty() && !pps.is_empty() {
+            break;
+        }
+        let mut d = vec![0u8; (c.size as usize).min(MAX_FRAME)];
+        r.seek(SeekFrom::Start(c.offset)).map_err(|e| format!("can't read the file: {e}"))?;
+        r.read_exact(&mut d).map_err(|e| format!("can't read the file: {e}"))?;
+        take(&d, &mut sps, &mut pps);
+    }
+    let sr: Vec<&[u8]> = sps.iter().map(|x| x.as_slice()).collect();
+    let pr: Vec<&[u8]> = pps.iter().map(|x| x.as_slice()).collect();
+    Ok((avi::make_avcc(&sr, &pr).ok_or("the H.264 stream has no sequence and picture parameter sets at its start")?, false))
+}
+
 /// Octets read from the start of a file to tell an MPEG stream (junk before its first packet allowed).
 pub const SNIFF: usize = 64 << 10;
 
@@ -345,36 +378,7 @@ impl Demuxer {
             .or_else(|| Some(a.main.usec_per_frame as f64 / 1e6).filter(|u| (1e-5..=10.0).contains(u)))
             .unwrap_or(0.04);
         let frame = (unit * s.picture_units() as f64).min(10.0);
-        let extra = s.video_extra();
-        let (config, lengths) = match mp4::parse_avcc(extra) {
-            Ok(_) if extra.first() == Some(&1) => (extra.to_vec(), true),
-            _ => {
-                // Annex B: the parameter sets from the extra data, else from the first chunks
-                let (mut sps, mut pps): (Vec<Vec<u8>>, Vec<Vec<u8>>) = (Vec::new(), Vec::new());
-                let take = |d: &[u8], sps: &mut Vec<Vec<u8>>, pps: &mut Vec<Vec<u8>>| {
-                    for u in avi::annexb_units(d) {
-                        match u.first().map(|b| b & 0x1F) {
-                            Some(7) if !sps.iter().any(|x| x == u) => sps.push(u.to_vec()),
-                            Some(8) if !pps.iter().any(|x| x == u) => pps.push(u.to_vec()),
-                            _ => {}
-                        }
-                    }
-                };
-                take(extra, &mut sps, &mut pps);
-                for c in s.chunks.iter().filter(|c| c.size > 0).take(8) {
-                    if !sps.is_empty() && !pps.is_empty() {
-                        break;
-                    }
-                    let mut d = vec![0u8; (c.size as usize).min(MAX_FRAME)];
-                    r.seek(SeekFrom::Start(c.offset)).map_err(|e| format!("can't read the file: {e}"))?;
-                    r.read_exact(&mut d).map_err(|e| format!("can't read the file: {e}"))?;
-                    take(&d, &mut sps, &mut pps);
-                }
-                let sr: Vec<&[u8]> = sps.iter().map(|x| x.as_slice()).collect();
-                let pr: Vec<&[u8]> = pps.iter().map(|x| x.as_slice()).collect();
-                (avi::make_avcc(&sr, &pr).ok_or("the H.264 stream has no sequence and picture parameter sets at its start")?, false)
-            }
-        };
+        let (config, lengths) = avi_avcc(r, s)?;
         let (width, height) = s.picture_size();
         let video = Video {
             codec: Codec::H264,

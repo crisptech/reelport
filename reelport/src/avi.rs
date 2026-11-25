@@ -117,6 +117,11 @@ impl Stream {
         self.format.get(bi.clamp(40, self.format.len().max(40))..).unwrap_or(&[])
     }
 
+    /// A video stream's biBitCount (BITMAPINFOHEADER), 0 when the format is short.
+    pub fn bit_count(&self) -> u16 {
+        self.format.get(14..16).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]))
+    }
+
     /// The audio format's tag (WAVEFORMATEX wFormatTag), 0 when the format is short.
     pub fn format_tag(&self) -> u16 {
         self.format.get(0..2).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]))

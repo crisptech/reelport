@@ -92,6 +92,8 @@ def test_a_video_file_plays_with_its_tracks_chapters_and_info():
             (rp.TrackKind.SOUND, 2, "FLAC", "eng", "Main tone", True),
             (rp.TrackKind.SOUND, 3, "FLAC", "fra", "Second tone", False),
         ]
+        # the stored format as ffprobe names it (yuv420p, no matrix named); sound tracks leave it empty
+        assert [(t.pix_fmt, t.color_space) for t in tracks] == [("yuv420p", "unknown"), ("", ""), ("", "")]
         assert [(c.title, round(c.start, 3), round(c.end, 3)) for c in p.chapters()] == [("Opening", 0, 0.5), ("Middle part", 0.5, 1.0), ("End", 1.0, 1.5)]
         info = p.media_info()
         assert (info["container"], info["title"], round(info["duration"], 2)) == ("Matroska", "Test Card", 1.5)
@@ -923,6 +925,14 @@ def test_probe_without_a_session():
     assert abs(v[0]["fps"] - 30) < 0.01
     for name, turn in (("b64-r90.mp4", 90), ("b64-r180.mp4", 180), ("b64-r270.mkv", -90)):
         assert [t["rotation"] for t in rp.probe(FX / name)["tracks"] if t["kind"] == "video"] == [turn], name
+    # the pixel format and matrix as ffprobe names them (ffprobe: k64-col6-vui709.mkv yuv420p smpte170m, the
+    # container's Colour over the codec's BT.709; k64-rgb.mkv gbrp gbr); a codec whose headers reelport doesn't read
+    # leaves them empty (k64-prores.mov), with its stored size
+    looks = {n: [(t["pix_fmt"], t["color_space"], t["width"], t["playable"]) for t in rp.probe(FX / n)["tracks"]
+                 if t["kind"] == "video"] for n in ("k64-col6-vui709.mkv", "k64-rgb.mkv", "k64-prores.mov", "k64.ogv")}
+    assert looks == {"k64-col6-vui709.mkv": [("yuv420p", "smpte170m", 64, True)], "k64-rgb.mkv": [("gbrp", "gbr", 64, True)],
+                     "k64-prores.mov": [("", "", 64, False)], "k64.ogv": [("yuv420p", "unknown", 64, False)]}
+    assert [(t["kind"], t["rate"], t["playable"]) for t in rp.probe(FX / "k64-aac96.m4a")["tracks"]] == [("sound", 96000, False)]
     s = rp.probe(SOUND)
     # ffprobe: flac, 8000 Hz, 2 channels
     assert [(t["kind"], t["codec"], t["rate"], t["channels"]) for t in s["tracks"]] == [("sound", "FLAC", 8000, 2)]

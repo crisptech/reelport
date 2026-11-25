@@ -219,6 +219,8 @@ fn read_scaling(b: &mut Bits, count8: usize, base: Option<&Scaling>) -> Result<S
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Vui {
     pub full_range: bool,
+    /// video_signal_type_present_flag: the VUI gives the range (and the format) at all.
+    pub range_given: bool,
     pub colour_primaries: u8,
     pub transfer: u8,
     /// matrix_coefficients (2 = unspecified when absent)
@@ -399,6 +401,7 @@ fn parse_vui(b: &mut Bits, v: &mut Vui) -> Result<()> {
     }
     if b.flag()? {
         b.u(3)?;
+        v.range_given = true;
         v.full_range = b.flag()?;
         if b.flag()? {
             v.colour_described = true;

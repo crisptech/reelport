@@ -531,6 +531,57 @@ pub fn key_frame_in(data: &[u8]) -> Result<Option<FrameHeader>> {
     Ok(None)
 }
 
+/// How a key frame's pictures are stored (color_config( ), 6.2.2 and 7.2.2): any profile, any bit depth, as the
+/// media probe reports it (the decoder refuses what it does not play).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stored {
+    pub profile: u8,
+    pub bit_depth: u32,
+    pub color_space: u8,
+    pub color_range: bool,
+    pub subsampling_x: bool,
+    pub subsampling_y: bool,
+}
+
+/// The stored format of the first key frame in a sample (frame by frame through a superframe), if it has one.
+pub fn stored_format(data: &[u8]) -> Result<Option<Stored>> {
+    for (offset, size) in frames_in(data)? {
+        let mut r = R { b: Bits::new(&data[offset..offset + size]) };
+        if r.f(2)? != 2 {
+            return Err("damaged stream: a VP9 frame does not start with its frame marker".into());
+        }
+        let low = r.f(1)?;
+        let high = r.f(1)?;
+        let mut st = Stored { profile: ((high << 1) + low) as u8, ..Default::default() };
+        if st.profile == 3 {
+            r.f(1)?; // reserved_zero
+        }
+        if r.flag()? {
+            continue; // show_existing_frame
+        }
+        if r.f(1)? as u8 != KEY_FRAME {
+            continue;
+        }
+        r.f(2)?; // show_frame, error_resilient_mode
+        sync_code(&mut r)?;
+        st.bit_depth = if st.profile >= 2 { if r.flag()? { 12 } else { 10 } } else { 8 };
+        st.color_space = r.f(3)? as u8;
+        if st.color_space != CS_RGB {
+            st.color_range = r.flag()?;
+            if st.profile == 1 || st.profile == 3 {
+                st.subsampling_x = r.flag()?;
+                st.subsampling_y = r.flag()?;
+            } else {
+                (st.subsampling_x, st.subsampling_y) = (true, true);
+            }
+        } else {
+            st.color_range = true;
+        }
+        return Ok(Some(st));
+    }
+    Ok(None)
+}
+
 /// The surfaces as the reference bookkeeping (play) uses them.
 pub trait Target {
     fn acquire(&mut self) -> Option<u32>;

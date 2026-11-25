@@ -294,9 +294,11 @@ pub struct Sps {
     pub lt_sps: Vec<(u32, bool)>,
     pub temporal_mvp: bool,
     pub strong_intra_smoothing: bool,
-    /// From the VUI: matrix_coeffs (2 = unspecified) and video_full_range_flag.
+    /// From the VUI: matrix_coeffs (2 = unspecified) and video_full_range_flag, and whether it gives the range at
+    /// all (video_signal_type_present_flag).
     pub matrix: u8,
     pub full_range: bool,
+    pub range_given: bool,
 }
 
 impl Sps {
@@ -458,6 +460,7 @@ pub fn parse_sps(nal: &[u8]) -> Result<Sps> {
         }
         if b.flag()? {
             b.u(3)?;
+            s.range_given = true;
             s.full_range = b.flag()?;
             if b.flag()? {
                 b.u(8)?;

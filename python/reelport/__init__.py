@@ -195,6 +195,8 @@ class Track:
     fps: float | None
     selected: bool
     rotation: int = 0
+    pix_fmt: str = ""
+    color_space: str = ""
 
 
 class _Frame(Structure):
@@ -409,7 +411,8 @@ def handover(path: str | os.PathLike[str], timeout_ms: int = 2000) -> bool:
 def probe(path: str | os.PathLike[str]) -> dict[str, Any]:
     """What a file holds, read by reelport without a session or a graphics device (rp_probe_json): container,
     duration, title, tags, chapters, tracks (codec, width and height as stored, fps, rotation, rate, channels,
-    playable and why not). ReelportError (IO) when reelport can't read it."""
+    playable and why not; for video also pix_fmt and color_space, named as FFmpeg's ffprobe names them, empty when
+    reelport doesn't read that codec's headers). ReelportError (IO) when reelport can't read it."""
     cap = 64 << 10
     for _ in range(4):
         buf = ctypes.create_string_buffer(cap)
