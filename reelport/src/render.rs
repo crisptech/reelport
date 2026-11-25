@@ -265,8 +265,29 @@ pub struct Colour {
     pub uv: [f32; 4],
 }
 
+/// Whether a picture of this size (as stored, before any turn) that names no colour matrix is HD: 1280 or more
+/// wide, or more than 576 lines. Such a picture is read with BT.709, a smaller one with BT.601.
+pub fn hd_size(width: u32, height: u32) -> bool {
+    width >= 1280 || height > 576
+}
+
+/// The luma weights (Kr, Kb) of matrix_coefficients `matrix` (1 BT.709, 4 FCC, 5 and 6 BT.601, 7 SMPTE 240M, 9
+/// and 10 BT.2020); for any other (2: unspecified) BT.709 when the picture's stored size is HD (`hd_size`), else
+/// BT.601. The one rule for the renderer, host frames, timeline pictures and snapshots.
+pub fn luma_weights(matrix: u8, width: u32, height: u32) -> (f64, f64) {
+    match matrix {
+        1 => (0.2126, 0.0722),
+        4 => (0.30, 0.11),
+        5 | 6 => (0.299, 0.114),
+        7 => (0.212, 0.087),
+        9 | 10 => (0.2627, 0.0593),
+        _ if hd_size(width, height) => (0.2126, 0.0722),
+        _ => (0.299, 0.114),
+    }
+}
+
 /// The conversion for an H.264 stream: matrix_coefficients and video_full_range_flag from the VUI; when
-/// the stream does not say, BT.709 for HD sizes (720 lines and up) and BT.601 below, limited range.
+/// the stream does not say, by its size (`luma_weights`), limited range.
 #[cfg(test)]
 pub fn colour(matrix: u8, full_range: bool, visible: (u32, u32, u32, u32), coded: (u32, u32)) -> Colour {
     colour_bits(matrix, full_range, visible, coded, 8)
@@ -276,15 +297,7 @@ pub fn colour(matrix: u8, full_range: bool, visible: (u32, u32, u32, u32), coded
 /// in the top 10 bits). A sample s in 0..1 is code value s * k, with k = 255 for 8 bits and 65535 / 64 for 10.
 pub fn colour_bits(matrix: u8, full_range: bool, visible: (u32, u32, u32, u32), coded: (u32, u32), bits: u32) -> Colour {
     let (x, y, w, h) = visible;
-    let (kr, kb) = match matrix {
-        1 => (0.2126, 0.0722),
-        4 => (0.30, 0.11),
-        5 | 6 => (0.299, 0.114),
-        7 => (0.212, 0.087),
-        9 | 10 => (0.2627, 0.0593),
-        _ if h >= 720 => (0.2126, 0.0722),
-        _ => (0.299, 0.114),
-    };
+    let (kr, kb) = luma_weights(matrix, w, h);
     let kg = 1.0 - kr - kb;
     let (k, m) = if bits == 8 { (255.0, 1.0) } else { (65535.0 / (1u32 << (16 - bits)) as f64, (1u32 << (bits - 8)) as f64) };
     let max = ((1u32 << bits) - 1) as f64;

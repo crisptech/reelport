@@ -963,7 +963,7 @@ both with B-frames) and the 12 corpus videos (H.264, HEVC, AV1 and VP9 at 1080p3
   after. Control: each check run against the frame after fails.
 - **Colours**: frames for the host against FFmpeg's frame at the same size, PSNR over B, G and R: 32.5 to 35.2 dB
   at the video's own size and 31.0 to 36.5 dB at 960 x 540, with FFmpeg told BT.709. These files name no colour
-  matrix; reelport takes BT.709 for 720 lines and up, FFmpeg takes BT.601 for any untagged file (24.1 to 25.2 dB
+  matrix; reelport takes BT.709 from 1280 wide or 577 lines, FFmpeg takes BT.601 for any untagged file (24.1 to 25.2 dB
   against that). Controls: FFmpeg's frame 30 later gives 11.0 to 18.0 dB, red and blue swapped 3.8 to 4.9 dB.
   Against reelport's own decode converted on the processor (chroma interpolated the same way), a host frame is
   within 1 level (mean 0.019).

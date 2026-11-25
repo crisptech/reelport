@@ -844,15 +844,9 @@ pub fn run(shared: &Shared) -> Result<(), String> {
 
 /// NV12 or P010 (tightly packed, as dxva::read_back_at gives them) to BGRA with the stream's matrix and range.
 pub fn to_bgra(data: &[u8], w: u32, h: u32, p010: bool, matrix: u8, full_range: bool) -> Vec<u8> {
+    // the renderer's rule (unspecified: by the stored size)
+    let (kr, kb) = render::luma_weights(matrix, w, h);
     let (w, h) = (w as usize, h as usize);
-    let (kr, kb) = match matrix {
-        1 => (0.2126, 0.0722),
-        5 | 6 => (0.299, 0.114),
-        9 | 10 => (0.2627, 0.0593),
-        // unspecified: BT.709 for HD, BT.601 below
-        _ if w >= 1280 || h > 576 => (0.2126, 0.0722),
-        _ => (0.299, 0.114),
-    };
     let kg = 1.0 - kr - kb;
     let bytes = if p010 { 2 } else { 1 };
     let sample = |i: usize| -> f64 {
@@ -1710,5 +1704,48 @@ mod tests {
         shrink(&big, 20, 1, 2, 1, &mut one);
         assert_eq!(one, [0, 0, 0, 255, 4, 8, 12, 255]);
         assert_ne!(one, out);
+    }
+
+    /// BT.601's red (Y 81, Cb 90, Cr 240) in a picture of w x h naming `matrix`, as the snapshot (to_bgra) and as
+    /// the renderer's constant buffer (colour_bits) turn it into RGB.
+    fn red_601(w: u32, h: u32, matrix: u8) -> ([u8; 3], [u8; 3]) {
+        let (y, cb, cr) = (81u8, 90u8, 240u8);
+        let (wu, hu) = (w as usize, h as usize);
+        let mut nv12 = vec![y; wu * hu];
+        nv12.extend(std::iter::repeat_n([cb, cr], wu * hu / 4).flatten());
+        let px = to_bgra(&nv12, w, h, false, matrix, false);
+        let c = render::colour_bits(matrix, false, (0, 0, w, h), (w, h), 8);
+        let v = [y as f32 / 255.0, cb as f32 / 255.0, cr as f32 / 255.0, 1.0];
+        let q = |r: &[f32; 4]| (r.iter().zip(&v).map(|(a, b)| a * b).sum::<f32>() * 255.0).round().clamp(0.0, 255.0) as u8;
+        ([px[2], px[1], px[0]], [q(&c.rows[0]), q(&c.rows[1]), q(&c.rows[2])])
+    }
+
+    #[test]
+    fn untagged_pictures_are_hd_from_1280_wide_or_past_576_lines_in_the_renderer_and_snapshots_alike() {
+        // read as BT.601 the sample is red (green 0); read as BT.709 green comes up to about 23
+        let hd = [(1280, 544), (1024, 768), (1280, 720), (1920, 1080), (1280, 576), (1024, 578)];
+        let sd = [(1024, 576), (720, 480), (640, 360), (1278, 576), (720, 576)];
+        for &(w, h) in &hd {
+            assert!(render::hd_size(w, h), "{w}x{h}");
+            let (snap, shown) = red_601(w, h, 2);
+            assert!(snap[1] > 15 && shown[1] > 15, "{w}x{h} untagged: BT.709 expected, got {snap:?} / {shown:?}");
+            assert!(snap.iter().zip(&shown).all(|(a, b)| a.abs_diff(*b) <= 1), "{w}x{h}: {snap:?} / {shown:?}");
+        }
+        for &(w, h) in &sd {
+            assert!(!render::hd_size(w, h), "{w}x{h}");
+            let (snap, shown) = red_601(w, h, 2);
+            assert!(snap[1] < 3 && shown[1] < 3, "{w}x{h} untagged: BT.601 expected, got {snap:?} / {shown:?}");
+            assert!(snap.iter().zip(&shown).all(|(a, b)| a.abs_diff(*b) <= 1), "{w}x{h}: {snap:?} / {shown:?}");
+        }
+        // controls: a named matrix wins over the size (BT.601 named at 1080p is red, BT.709 named at 480 lines
+        // is not), and the rules this replaced fail the cases they disagreed on
+        let (snap, shown) = red_601(1920, 1080, 6);
+        assert!(snap[1] < 3 && shown[1] < 3, "{snap:?} / {shown:?}");
+        let (snap, shown) = red_601(720, 480, 1);
+        assert!(snap[1] > 15 && shown[1] > 15, "{snap:?} / {shown:?}");
+        let renderer_before = |_w: u32, h: u32| h >= 720;
+        assert!(!renderer_before(1280, 544) && !renderer_before(1024, 578), "control: the renderer's old rule called these SD");
+        let (w, h) = (1280u32, 544u32);
+        assert_ne!(render::luma_weights(2, w, h), render::luma_weights(6, w, h), "control: the two readings differ");
     }
 }
