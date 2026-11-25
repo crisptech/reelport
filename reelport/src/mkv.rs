@@ -432,6 +432,10 @@ pub struct Matroska {
     pub tags: Vec<(String, String)>,
     /// The chapters of the default edition (the first when none is marked), hidden and disabled ones left out.
     pub chapters: Vec<crate::media::Chapter>,
+    /// Where the file starts on the Segment's clock (nanoseconds): the earliest presentation time of its video and
+    /// sound tracks (what ffprobe calls the start time). Frame and cue times, the length and the chapters are
+    /// counted from it.
+    pub start: i64,
     max_id: usize,
     max_size: usize,
 }
@@ -454,11 +458,53 @@ impl Matroska {
     pub fn seconds(&self, ns: i64) -> f64 {
         ns as f64 / 1e9
     }
+
+    /// A cue point's time in nanoseconds from the file's start.
+    pub fn cue_ns(&self, c: &Cue) -> i64 {
+        (c.time as f64 * self.timestamp_scale as f64) as i64 - self.start
+    }
 }
 
 /// Reads the headers of a Matroska or WebM file: everything up to the first Cluster, and the Cues wherever the
-/// SeekHead says they are.
+/// SeekHead says they are. Times are counted from the file's start (`Matroska::start`).
 pub fn read<R: Read + Seek>(r: &mut R) -> Result<Matroska> {
+    let mut m = read_headers(r)?;
+    m.start = first_time(r, &m);
+    if m.start != 0 {
+        let s = m.start as f64 / 1e9;
+        m.duration = m.duration.map(|d| (d - s).max(0.0));
+        m.chapters = crate::media::Chapter::count_from(std::mem::take(&mut m.chapters), s);
+    }
+    Ok(m)
+}
+
+/// Frames looked at for each track's first presentation time, and how far into the Clusters (octets).
+const FIRST_FRAMES: usize = 16;
+const FIRST_SPAN: u64 = 8 << 20;
+
+/// The file's start on its own clock (nanoseconds): the earliest presentation time among the first frames of each
+/// video and sound track (what ffprobe calls the start time). 0 when none is found near the first Cluster.
+fn first_time<R: Read + Seek>(r: &mut R, m: &Matroska) -> i64 {
+    let Some(from) = m.first_cluster else { return 0 };
+    let mut best: Option<i64> = None;
+    for t in m.tracks.iter().filter(|t| matches!(t.kind, 1 | 2)) {
+        let mut w = Walker::new(m, t.number);
+        let mut seen = 0;
+        while seen < FIRST_FRAMES && w.pos < from.saturating_add(FIRST_SPAN) {
+            match w.next(r, m) {
+                Ok(Some(f)) => {
+                    best = Some(best.map_or(f.time, |b| b.min(f.time)));
+                    seen += 1;
+                }
+                // damage further in is the walker's to report when playing; the start comes from what was read
+                Ok(None) | Err(_) => break,
+            }
+        }
+    }
+    best.unwrap_or(0)
+}
+
+fn read_headers<R: Read + Seek>(r: &mut R) -> Result<Matroska> {
     let len = r.seek(SeekFrom::End(0)).map_err(|e| format!("can't read the file: {e}"))?;
     let mut io = Io::new(r, len, (0, Vec::new()));
     let mut m = Matroska { timestamp_scale: 1_000_000, file_len: len, max_id: 4, max_size: 8, ..Default::default() };
@@ -1153,7 +1199,8 @@ impl Walker {
         let invisible = flags & 0x08 != 0;
         let step = t.default_duration.unwrap_or(0) as i64;
         for (i, (offset, size)) in frames.into_iter().enumerate() {
-            let time = base as i64 + i as i64 * step;
+            // counted from the file's start (it is 0 while `read` looks for it)
+            let time = base as i64 + i as i64 * step - m.start;
             let f = Frame { track, time, key: key && i == 0, invisible, offset, size, cluster: c.pos, discard: 0 };
             if f.key {
                 if let Err(i) = self.keys.binary_search_by_key(&time, |e| e.0) {
@@ -1170,7 +1217,7 @@ impl Walker {
     /// keyframe already seen. Returns that keyframe's time, or None when the track has no keyframe at all.
     pub fn seek<R: Read + Seek>(&mut self, r: &mut R, m: &Matroska, t: i64) -> Result<Option<i64>> {
         let mine: Vec<&Cue> = m.cues.iter().filter(|c| c.track == self.track).collect();
-        let cue_ns = |c: &Cue| (c.time as f64 * m.timestamp_scale as f64) as i64;
+        let cue_ns = |c: &Cue| m.cue_ns(c);
         if !mine.is_empty() {
             let best = mine.iter().rev().find(|c| cue_ns(c) <= t).unwrap_or(&mine[0]);
             // a cue's time is in Segment ticks, the block's in track ticks: allow half a tick between them
@@ -1210,7 +1257,7 @@ impl Walker {
     /// Positions the walker at the Cluster of the last cue point (of any track) at or before `t`, for a track
     /// without cue points of its own (sound next to video); true when the file has cue points at all.
     pub fn seek_near(&mut self, m: &Matroska, t: i64) -> bool {
-        let cue_ns = |c: &Cue| (c.time as f64 * m.timestamp_scale as f64) as i64;
+        let cue_ns = |c: &Cue| m.cue_ns(c);
         let best = m.cues.iter().rev().find(|c| cue_ns(c) <= t).or(m.cues.first());
         self.restart(best.map_or(m.first_cluster.unwrap_or(m.segment_end), |c| c.cluster), None);
         !m.cues.is_empty()

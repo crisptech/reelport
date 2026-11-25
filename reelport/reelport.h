@@ -49,7 +49,10 @@
  *   (NUL-terminated, cut at a character boundary to fit `cap`) and return its full length in octets (0 on
  *   an error); call with buf NULL and cap 0 to learn the length.
  *
- * TIMES are seconds (double). STRINGS are UTF-16 (wchar_t) for paths and UTF-8 everywhere else.
+ * TIMES are seconds (double), counted from the file's start as ffprobe's start time gives it (the earliest
+ *   sound or picture), whatever clock the file itself keeps: a file whose time stamps begin at 100 s starts
+ *   at 0. Positions, lengths, seeks, frame times, chapters and the JSON all count this way.
+ * STRINGS are UTF-16 (wchar_t) for paths and UTF-8 everywhere else.
  */
 #ifndef REELPORT_H
 #define REELPORT_H

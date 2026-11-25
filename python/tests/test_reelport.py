@@ -898,6 +898,59 @@ def test_a_step_on_right_after_opening_shows_the_next_frame():
             assert then and then[-1].pts > nxt[-1].pts + 1e-6, (path.name, [f.pts for f in then])
 
 
+def settled(p: rp.Player, quiet: float = 0.3) -> rp.FrameInfo | None:
+    """The last frame handed over once none has come for `quiet` s (a seek shows its keyframe first)."""
+    last, calm, quiet_end = None, time.monotonic() + WAIT, 0.0
+    while time.monotonic() < calm:
+        f = p.take_frame()
+        if f is None:
+            if last is not None and time.monotonic() > quiet_end:
+                break
+            time.sleep(0.003)
+            continue
+        last, quiet_end = f[0], time.monotonic() + quiet
+    return last
+
+
+@pytest.mark.parametrize("name", ["o64-100.mp4", "o64-100.mkv", "o64-100.flv"])
+def test_times_count_from_the_files_start(name):
+    # o64-100.*: b64's frames copied by FFmpeg with -output_ts_offset 100 (the file's clock starts at 100 s; ffprobe
+    # start_time 100). Opening at 0.5, seeking, stepping, pause_at, the position, the length, the probe and the strip
+    # count from the file's start, as b64.mp4 does (the control; before this, 100.5 opened on 100.0 and seeks stayed
+    # there)
+    for path in (B64, FX / name):
+        with player(path, host_frames=True, paused=True, start=0.5) as p:
+            f = settled(p)
+            assert f is not None and round(f.pts * 30) == 15 and near(p.position, 0.5), (path.name, f and f.pts, p.position)
+            assert abs(p.duration - 1.0) < 0.07, (path.name, p.duration)
+            p.seek(0.8)
+            f = settled(p)
+            assert round(f.pts * 30) == 24 and near(p.position, 0.8), (path.name, f.pts, p.position)
+            p.frame_step(-1)
+            assert round(settled(p).pts * 30) == 23, path.name
+            p.seek(0.1)
+            settled(p)
+            p.pause_at(0.4)
+            p.play()
+            assert p.wait_state(rp.State.PAUSED) == rp.State.PAUSED
+            f = settled(p)
+            assert round(f.pts * 30) == 12 and near(p.position, 0.4), (path.name, f.pts, p.position)
+        assert abs(rp.probe(path)["duration"] - 1.0) < 0.07, path.name
+        assert all(pic.pts < 1.0 for pic in rp.strip(path, 3, 24)), (path.name, [pic.pts for pic in rp.strip(path, 3, 24)])
+
+
+def test_a_seek_past_the_last_picture_shows_it():
+    # o64-late.mkv: b64's pictures from 0.5 s to 1.5 s, the sound to 2 s (the file's length): a seek to 1.9 shows the
+    # last picture (it showed the keyframe it decoded from); control: a seek inside the pictures lands on its frame
+    with player(FX / "o64-late.mkv", host_frames=True, paused=True) as p:
+        settled(p)
+        p.seek(1.9)
+        f = settled(p)
+        assert f is not None and abs(f.pts - (0.5 + 29 / 30)) < 1e-3, f and f.pts
+        p.seek(1.0)
+        assert abs(settled(p).pts - 1.0) < 1e-3
+
+
 def test_pause_at_stops_on_its_frame_and_a_seek_clears_it():
     with player(T64, host_frames=True, paused=True) as p:
         frames_until(p, lambda g: g)

@@ -319,6 +319,9 @@ pub struct Stream {
     pub eos: bool,
     started: bool,
     last_out: f64,
+    /// The latest picture time decoded since the last restart, shown or not (a seek past the last picture goes back
+    /// to it).
+    pub last_seen: f64,
     pub order_errors: u64,
     pub decoded: u64,
     /// Pictures before a seek's target that nothing refers to, not decoded.
@@ -346,6 +349,7 @@ impl Stream {
             eos: false,
             started: false,
             last_out: f64::NEG_INFINITY,
+            last_seen: f64::NEG_INFINITY,
             order_errors: 0,
             decoded: 0,
             skipped: 0,
@@ -376,6 +380,7 @@ impl Stream {
         }
         self.eos = false;
         self.last_out = f64::NEG_INFINITY;
+        self.last_seen = f64::NEG_INFINITY;
         self.anchor = None;
         // the first frame read at open is the first keyframe: keep it when starting from there
         if !self.started {
@@ -395,6 +400,7 @@ impl Stream {
     fn take(&mut self, output: Vec<(u32, i64)>, released: Vec<u32>) {
         for (id, tag) in output {
             let pts = seconds(tag);
+            self.last_seen = self.last_seen.max(pts);
             if pts < self.skip_before {
                 continue;
             }
@@ -1194,7 +1200,14 @@ impl Playback {
         while exact && self.st.queue.is_empty() && !(self.st.eos) {
             self.st.decode_next()?;
         }
+        let wanted = exact;
         let exact = if exact { self.st.queue.pop_front() } else { None };
+        if wanted && exact.is_none() && self.st.eos && self.st.last_seen > key + 1e-9 && self.st.last_seen < t - self.st.frame / 2.0 {
+            // past the last picture (the sound runs on after it and the length is the sound's): that picture is the
+            // nearest; once more from the keyframe, to it
+            let last = self.st.last_seen;
+            return self.seek(shared, r, last, at, true, false);
+        }
         let exact_ms = match exact {
             Some(p) if shown_first && p.surface == preview.surface && p.pts == key => {
                 self.st.dec.release(p.surface);

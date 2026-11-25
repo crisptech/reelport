@@ -89,6 +89,15 @@ pub fn avi_avcc<R: Read + Seek>(r: &mut R, s: &avi::Stream) -> Result<(Vec<u8>, 
     Ok((avi::make_avcc(&sr, &pr).ok_or("the H.264 stream has no sequence and picture parameter sets at its start")?, false))
 }
 
+/// How long after its decoding time an AVI H.264 picture shows, seconds (`frame`: seconds per picture). AVI gives
+/// decoding times only: a picture shows when the decoder hands it out, as many pictures after it went in as the
+/// stream reorders (its SPS's max_num_reorder_frames; x264 with B-frames writes 2), so the first keyframe shows that
+/// late, where FFmpeg places it. 0 when the SPS does not say.
+pub fn avi_delay(avcc: &[u8], frame: f64) -> f64 {
+    let reorder = mp4::parse_avcc(avcc).ok().and_then(|c| crate::h264::parse_sps(c.sps.first()?).ok()).and_then(|p| p.vui.max_num_reorder_frames);
+    reorder.unwrap_or(0).min(16) as f64 * frame
+}
+
 /// Octets read from the start of a file to tell an MPEG stream (junk before its first packet allowed).
 pub const SNIFF: usize = 64 << 10;
 
@@ -106,8 +115,9 @@ pub enum Demuxer {
     Mp4 { track: Box<mp4::Track>, next: usize },
     Mkv { m: Box<mkv::Matroska>, walker: Box<mkv::Walker> },
     /// `stream`: index into `avi.streams`; `next`: the next chunk; `lengths`: the chunks are already length-prefixed
-    /// (avc1 with an avcC), else Annex B (start codes, turned into 4-octet lengths); `frame_ns`: one frame.
-    Avi { avi: Box<avi::Avi>, stream: usize, next: usize, lengths: bool, frame_ns: f64 },
+    /// (avc1 with an avcC), else Annex B (start codes, turned into 4-octet lengths); `frame_ns`: one chunk;
+    /// `delay_ns`: how long after its decoding time a picture shows (the stream's reordering).
+    Avi { avi: Box<avi::Avi>, stream: usize, next: usize, lengths: bool, frame_ns: f64, delay_ns: f64 },
     /// `pending`: the first keyframe, read at open for its parameter sets.
     Mpeg { m: Box<mpeg::Mpeg>, v: Box<mpeg::VideoTrack>, pending: Option<mpeg::VideoAu> },
     Flv { f: Box<flv::Flv>, v: Box<flv::VideoTrack> },
@@ -327,7 +337,7 @@ impl Demuxer {
                 d.get(d.len() / 2).map_or(0.0, |&ns| ns as f64 / 1e9)
             }
         };
-        let duration = m.duration.or_else(|| m.cues.last().map(|c| c.time as f64 * m.timestamp_scale as f64 / 1e9 + frame)).unwrap_or(0.0);
+        let duration = m.duration.or_else(|| m.cues.last().map(|c| m.cue_ns(c) as f64 / 1e9 + frame)).unwrap_or(0.0);
         let video = Video {
             codec,
             tag: t.codec_id.clone(),
@@ -380,6 +390,7 @@ impl Demuxer {
         let frame = (unit * s.picture_units() as f64).min(10.0);
         let (config, lengths) = avi_avcc(r, s)?;
         let (width, height) = s.picture_size();
+        let delay = avi_delay(&config, frame);
         let video = Video {
             codec: Codec::H264,
             tag: avi::fourcc(&code),
@@ -387,7 +398,7 @@ impl Demuxer {
             width,
             height,
             frame,
-            duration: (s.start as f64 + s.chunks.len() as f64) * unit,
+            duration: (s.start as f64 + s.chunks.len() as f64) * unit + delay,
             matrix: None,
             full_range: None,
             rotation: 0,
@@ -395,7 +406,7 @@ impl Demuxer {
             derive_pts: true,
             chunk: unit,
         };
-        Ok((Demuxer::Avi { avi: Box::new(a), stream, next: 0, lengths, frame_ns: unit * 1e9 }, video))
+        Ok((Demuxer::Avi { avi: Box::new(a), stream, next: 0, lengths, frame_ns: unit * 1e9, delay_ns: delay * 1e9 }, video))
     }
 
     /// Appends the next frame's data (in decoding order) to `buf`; None at the end of the track.
@@ -414,7 +425,7 @@ impl Demuxer {
                 Ok(Some(Packet { pts: (s.pts as i128 * 1_000_000_000 / track.timescale.max(1) as i128) as i64, key: s.key, exact: true }))
             }
             Demuxer::Mkv { m, walker } => Ok(walker.read(r, m, buf)?.map(|f| Packet { pts: f.time, key: f.key, exact: true })),
-            Demuxer::Avi { avi, stream, next, lengths, frame_ns } => {
+            Demuxer::Avi { avi, stream, next, lengths, frame_ns, delay_ns } => {
                 let s = &avi.streams[*stream];
                 let mut tmp = Vec::new();
                 loop {
@@ -438,7 +449,7 @@ impl Demuxer {
                     } else {
                         avi::annexb_to_lengths(&tmp[8..], buf);
                     }
-                    let pts = ((s.start as f64 + at as f64) * *frame_ns).round() as i64;
+                    let pts = ((s.start as f64 + at as f64) * *frame_ns + *delay_ns).round() as i64;
                     return Ok(Some(Packet { pts, key: c.key, exact: false }));
                 }
             }
@@ -473,9 +484,9 @@ impl Demuxer {
                     None => Err("the video track has no keyframe".into()),
                 }
             }
-            Demuxer::Avi { avi, stream, next, frame_ns, .. } => {
+            Demuxer::Avi { avi, stream, next, frame_ns, delay_ns, .. } => {
                 let s = &avi.streams[*stream];
-                let time = |k: usize| (s.start as f64 + k as f64) * *frame_ns / 1e9;
+                let time = |k: usize| ((s.start as f64 + k as f64) * *frame_ns + *delay_ns) / 1e9;
                 let key = |c: &avi::Chunk| c.key && c.size > 0;
                 // the last keyframe at or before the time (a closed group's keyframe shows at its own decoding time),
                 // else the first one
@@ -615,5 +626,61 @@ mod tests {
         assert_eq!(mkv_codec("V_VP9"), Some(Codec::Vp9));
         assert!(Demuxer::open(&mut Cursor::new(b"not a video file at all".to_vec())).is_err());
         let _ = id::CONTENT_ENCODINGS;
+    }
+
+    /// A fixture's video packets (presentation times in ns, keyframe flags), its length, and where seeks to 0, 0.45
+    /// and 0.9 s land.
+    fn packets(name: &str) -> (Vec<(i64, bool)>, f64, Vec<f64>) {
+        let d = std::fs::read(format!("{}/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let mut r = Cursor::new(&d);
+        let (mut dm, v) = Demuxer::open(&mut r).unwrap();
+        let (mut out, mut buf) = (Vec::new(), Vec::new());
+        while let Some(p) = dm.next(&mut r, &mut buf).unwrap() {
+            buf.clear();
+            out.push((p.pts, p.key));
+        }
+        let seeks = [0.0, 0.45, 0.9].iter().map(|&t| dm.seek(&mut r, t).unwrap()).collect();
+        (out, v.duration, seeks)
+    }
+
+    /// o64-100.mp4, .mkv, .flv: b64.mp4's frames copied by FFmpeg with -output_ts_offset 100 (ffprobe start_time
+    /// 100; work/fixturegen/make-offset.py). Their pictures' times, seek landings and length are counted from the
+    /// file's start: the same as the b64 file in that container (the controls, which start at 0), the first picture
+    /// where ffprobe puts it (its first frame's time minus the start time: 0, and for b64.flv, whose sound starts the
+    /// file at 46 ms, 21 ms).
+    #[test]
+    fn a_files_times_count_from_its_start_in_mp4_matroska_and_flv() {
+        for (plain, offset, first_ms) in [("b64.mp4", "o64-100.mp4", 0), ("b64.mkv", "o64-100.mkv", 0), ("b64.flv", "o64-100.flv", 21)] {
+            let (a, da, sa) = packets(plain);
+            let (b, db, sb) = packets(offset);
+            let first = |v: &[(i64, bool)]| v.iter().map(|p| p.0).min().unwrap();
+            assert_eq!((first(&a), first(&b)), (first_ms * 1_000_000, 0), "{plain} {offset}");
+            // the same pictures in the same order, each the same time after the first
+            let rel = |v: &[(i64, bool)]| v.iter().map(|&(t, k)| (t - first(v), k)).collect::<Vec<_>>();
+            assert_eq!(rel(&a), rel(&b), "{plain} {offset}");
+            assert!(b.iter().all(|p| p.0 < 2_000_000_000), "{offset}: {:?}", &b[..3]);
+            assert!((da - db).abs() < 0.07, "{plain} {da} {offset} {db}");
+            let shift = first_ms as f64 / 1000.0;
+            for (x, y) in sa.iter().zip(&sb) {
+                assert!((x - shift - y).abs() < 1e-6, "{plain} {sa:?} {offset} {sb:?}");
+            }
+        }
+    }
+
+    /// AVI gives decoding times only: b64.avi (b64.mp4's frames copied into AVI by FFmpeg; x264's SPS says it
+    /// reorders 2 pictures) shows its first picture 2 frames after its chunk, where ffprobe puts it (0.066667 s);
+    /// the last picture, the length and the seek landings move with it. Control: k64-h264.avi, without B-frames,
+    /// shows its first picture at its chunk's time (ffprobe 0.000000).
+    #[test]
+    fn avi_pictures_show_as_late_as_the_stream_reorders() {
+        let (b, db, sb) = packets("b64.avi");
+        assert_eq!(b[0], (66_666_667, true));
+        assert!((db - (1.0 + 2.0 / 30.0)).abs() < 1e-6, "{db}");
+        assert!((sb[0] - 2.0 / 30.0).abs() < 1e-9, "{sb:?}");
+        let (k, _, _) = packets("k64-h264.avi");
+        assert_eq!(k[0].0, 0);
+        let f = std::fs::read(format!("{}/fixtures/k64-h264.avi", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let (_, v) = Demuxer::open(&mut Cursor::new(&f)).unwrap();
+        assert_eq!(avi_delay(&v.config, v.frame), 0.0);
     }
 }

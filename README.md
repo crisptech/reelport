@@ -16,6 +16,40 @@ and
 
 Pictures are shown on the vertical blank against the sound device's clock.
 
+## Times
+
+Every time reelport gives or takes (the position, the length, seeks, `start`, `rp_pause_at`, the frames handed to
+a host, snapshots, timeline pictures, chapters and the JSON) is in seconds from the file's start, as ffprobe's
+start time gives it: the earliest sound or picture, whatever clock the file keeps. A file whose time stamps begin
+at 100 s (FFmpeg's `-output_ts_offset`, a part cut out with `-copyts`, a recording that started late) plays from
+0, as in FFmpeg and VLC, and a picture that comes after the sound shows that much after 0. Each reader takes the
+start off where it builds its times, so the video, the sound, the probe and the timeline pictures share it:
+
+- **MP4 and MOV**: each sound and video track starts at its first picture or sound shown, or where its edit list
+  puts it if that is later; the earliest of them is the start, taken off every track in its own time scale.
+- **Matroska and WebM**: the earliest block time among the first 16 frames of each video and sound track (read
+  up to 8 MB in), taken off every block and every Cue. The length is the Duration element less the start.
+- **MPEG-TS and program streams**: the smallest first PTS of the program's tracks, across the 33-bit wrap (as before).
+- **FLV**: the earliest of the first sound and picture shown (a picture's decoding time plus its composition time
+  offset).
+- **AVI**: the streams' `dwStart` places them, the sound's as the video's, and H.264 pictures with B-frames show as
+  late as the stream reorders (2 pictures for x264), where FFmpeg places them.
+
+Chapters are counted from the start too: one that begins before it begins at 0, and one that ends by then is left
+out. When that would leave none (FFmpeg keeps chapters on the content's clock when it shifts the times), they are
+given as the file has them.
+
+Checked on 36 files made with FFmpeg (MP4, MOV, Matroska, WebM, MPEG-TS, FLV and AVI starting at 0 and at 100 s,
+MPEG-TS at 26 h and across the wrap, video that starts 1 s after the sound, MP4 without an edit list and with
+negative composition offsets, chapters, a subtitle track, parts cut with `-copyts`): opening at a time, 12 seeks,
+steps on and back, `rp_pause_at`, the position, the length, the probe, snapshots, timeline pictures and chapters
+against FFmpeg's frames (output-side `-ss`) and against the same file starting at 0: 1226 of 1232 checks pass,
+against 716 before (17 that could not be graded are counted apart); the 6 left are on an AVI whose first chunk FFmpeg's own muxer writes 100 s before the rest.
+The sound against the pictures (a click every second against the frame of that second, from reelport's readers)
+is within 2 ms of FFmpeg on 20 of 22 files (18 before) and the same on every offset file as on its control
+(0.00 to 0.02 ms apart, 0.67 ms on a Matroska copy whose millisecond time stamps round it, as in FFmpeg). The 2 left are MP4 files without an edit list: their AAC encoder delay plays (21 ms),
+where FFmpeg drops it.
+
 ## Sound
 
 reelport reads and decodes sound itself:
@@ -449,7 +483,9 @@ chunks, the `dmlh` frame count), so files over 1 GB and over 4 GB play and seek.
   The picture rate is the stream's time scale times the commonest step between chunks that hold a picture, so
   a file whose time scale is finer than its pictures (FFmpeg writes 1/600 s when it copies video out of an MP4,
   with empty chunks in between) plays at 30 pictures a second, not 600: 229 to 233 shown and 0 dropped in 8 s
-  on four such files, 3 runs each (before: 85 to 114 shown, 104 to 127 dropped).
+  on four such files, 3 runs each (before: 85 to 114 shown, 104 to 127 dropped). Pictures with B-frames show as
+  late as the stream reorders (its SPS says how many pictures), where FFmpeg places them, and a stream's
+  `dwStart` places its sound as well as its video.
   MPEG-4 Part 2 (DivX, Xvid and the like) is recognised and named, and refused with a message: its decoder comes
   with milestone M12. Other video codecs are named in the message.
 - **Sound**: PCM (8 to 32 bits, floats, WAVEFORMATEXTENSIBLE with its channel mask), MP3 (CBR and VBR, the
@@ -556,7 +592,7 @@ The FLV reader is written from the FLV specification 10.1 (Annex E, the FLV file
   back-pointers, the 24-bit time with its extended octet, and the script data (AMF0: numbers, booleans, strings,
   objects, ECMA and strict arrays, dates, long strings, nested at most 32 deep). `onMetaData` gives the duration,
   the picture size and rate and the strings that become the media info's tags. Times are counted from the first
-  sound or video tag, so a live recording that starts at 2 minutes plays from 0.
+  sound or picture shown (see Times), so a live recording that starts at 2 minutes plays from 0.
 - **Video**: H.264 (CodecID 7: the AVCDecoderConfigurationRecord, then NAL units with their composition time, so
   B-frames show in the right order), and by Enhanced RTMP FourCC HEVC (`hvc1`), AV1 (`av01`) and VP9 (`vp09`),
   all decoded on the graphics card. A colorInfo metadata tag is skipped.
@@ -584,9 +620,7 @@ The FLV reader is written from the FLV specification 10.1 (Annex E, the FLV file
   allocated by it (script data over 4 MB is left out, a resynchronisation looks at most 32 MB ahead).
 - **Not done yet**: a sequence header that changes inside the file is counted, not applied (the first one stays);
   time stamps written without the extended octet that wrap at 2^24 ms (4.7 hours) are not followed across the
-  wrap; Enhanced RTMP's later versions (FourCC sound, several tracks) are not read; the time shown as 0 is the
-  first tag's time, where ffprobe's start time is the first presentation time (44 ms later in FFmpeg's files with
-  B-frames; picture and sound keep their places against each other either way).
+  wrap; Enhanced RTMP's later versions (FourCC sound, several tracks) are not read.
 
 ### Checked against FFmpeg
 

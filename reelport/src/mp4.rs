@@ -90,6 +90,9 @@ pub struct Track {
     /// How far the track header's matrix turns the picture for showing, in degrees counter-clockwise (0, 90,
     /// 180 or -90, as FFmpeg's display matrix reports it), 0 for any other matrix.
     pub rotation: i32,
+    /// Where the track's presentation starts (track timescale): its earliest sample's presentation time, and with
+    /// an edit list not before the edit.
+    pub start: i64,
 }
 
 /// The quarter turn of a track header's matrix (14496-12 8.3.2: a, b, c, d in 16.16 fixed point; a picture
@@ -134,6 +137,10 @@ pub struct Movie {
     /// Chapters: from the chapter text track (tref/chap, QuickTime) when there is one, otherwise from the
     /// Nero chpl box in moov/udta. Ends are the next chapter's start, the last one's the movie's end.
     pub chapters: Vec<crate::media::Chapter>,
+    /// Where the movie starts on its own clock, seconds: the earliest presentation time of its video and sound
+    /// tracks (what ffprobe calls the start time). Every time in the movie (samples, lengths, chapters) is
+    /// counted from it once read, so the first sound or picture is at 0 or just after.
+    pub start: f64,
 }
 
 impl Track {
@@ -191,6 +198,46 @@ impl Movie {
     pub fn sound_track(&self) -> Option<&Track> {
         self.tracks.iter().find(|t| &t.handler == b"soun" && t.config.is_some() && !t.samples.is_empty())
     }
+
+    /// The movie's start (the earliest presentation start of its video and sound tracks) as a time in one of their
+    /// timescales: (time, timescale). None without such a track.
+    fn earliest(&self) -> Option<(i64, u32)> {
+        let mut best: Option<(i64, u32)> = None;
+        for t in self.tracks.iter().filter(|t| matches!(&t.handler, b"vide" | b"soun") && !t.samples.is_empty()) {
+            let earlier = best.is_none_or(|(b, s)| (t.start as i128) * (s as i128) < (b as i128) * (t.timescale as i128));
+            if earlier {
+                best = Some((t.start, t.timescale.max(1)));
+            }
+        }
+        best
+    }
+
+    /// Counts every time in the movie from its start (`earliest`): each track's samples (decoding and presentation
+    /// times), ends and start move back by it in their own timescale (to the nearest unit), the length and the
+    /// chapters too. Done once, by `read`: everything that reads an MP4 file shares it.
+    fn count_from_start(&mut self) {
+        let Some((at, scale)) = self.earliest() else { return };
+        if at == 0 {
+            return;
+        }
+        for t in &mut self.tracks {
+            // at / scale seconds in this track's units, rounded to the nearest
+            let num = 2 * at as i128 * t.timescale.max(1) as i128 + scale as i128;
+            let k = num.div_euclid(2 * scale as i128) as i64;
+            for s in &mut t.samples {
+                s.pts -= k;
+                s.dts -= k;
+            }
+            t.start -= k;
+            t.media_end -= k;
+            t.edit_end = t.edit_end.map(|e| e - k);
+        }
+        self.start = at as f64 / scale as f64;
+        if self.duration > 0.0 {
+            self.duration = (self.duration - self.start).max(0.0);
+        }
+        self.chapters = crate::media::Chapter::count_from(std::mem::take(&mut self.chapters), self.start);
+    }
 }
 
 // ---- reading the file ----------------------------------------------------------------------------------------
@@ -232,6 +279,7 @@ pub fn read<R: Read + Seek>(r: &mut R) -> Result<Movie> {
                 if let Some(ch) = text_chapters(r, &movie) {
                     movie.chapters = ch;
                 }
+                movie.count_from_start();
                 return Ok(movie);
             }
             b"moof" => return Err("fragmented MP4 files are not supported yet".into()),
@@ -730,6 +778,9 @@ struct Edit {
     start: i64,
     /// The first real edit's duration (track timescale).
     len: Option<i64>,
+    /// The track has an edit list: its presentation starts where the list says (media before the edit's start
+    /// is not shown), not at its first sample.
+    listed: bool,
 }
 
 fn parse_elst(elst: &[u8], movie_scale: u32, track_scale: u32) -> Result<Edit> {
@@ -740,7 +791,7 @@ fn parse_elst(elst: &[u8], movie_scale: u32, track_scale: u32) -> Result<Edit> {
     if n > c.left() / entry {
         return Err("damaged file: the edit list is shorter than its entry count".into());
     }
-    let mut e = Edit::default();
+    let mut e = Edit { listed: n > 0, ..Edit::default() };
     for _ in 0..n {
         let (dur, media) = if v == 1 { (c.u64()?, c.u64()? as i64) } else { (c.u32()? as u64, c.u32()? as i32 as i64) };
         c.skip(4)?;
@@ -953,6 +1004,10 @@ fn build_samples(stbl: &[u8], t: &mut Track, edit: Edit, file_len: u64) -> Resul
     for (s, c) in samples.iter_mut().zip(&cts) {
         s.pts = c - edit.start + edit.delay;
     }
+    // where the presentation starts: the earliest sample shown, and with an edit list not before the edit (sound
+    // before it, the encoder's priming, is decoded but not played)
+    let first = samples.iter().map(|s| s.pts).min().unwrap_or(0);
+    t.start = if edit.listed { first.max(edit.delay) } else { first };
     // sync samples
     if let Some((_, n, mut c)) = table(stbl, b"stss", 4)? {
         for _ in 0..n {
@@ -1059,6 +1114,88 @@ pub(crate) mod tests {
         assert!((t.frame_seconds() - 1.0 / 30.0).abs() < 1e-9);
     }
 
+    pub static O64_100: &[u8] = include_bytes!("../fixtures/o64-100.mp4");
+
+    /// o64-100.mp4: b64.mp4's frames copied by FFmpeg with -output_ts_offset 100 (an empty edit of 100 s; ffprobe
+    /// start_time 100; work/fixturegen/make-offset.py). Read, its times are b64's: counted from its start. Control:
+    /// b64.mp4 starts at 0 and is left as it was (the sample table test above).
+    #[test]
+    fn times_count_from_the_movies_start() {
+        let b = read(&mut Cursor::new(B64)).unwrap();
+        let o = read(&mut Cursor::new(O64_100)).unwrap();
+        let (bt, ot) = (b.h264_track().unwrap(), o.h264_track().unwrap());
+        assert_eq!((b.start, o.start), (0.0, 100.0));
+        let times = |t: &Track| t.samples.iter().map(|s| ((t.seconds(s.pts) * 1e6).round() as i64, s.key)).collect::<Vec<_>>();
+        assert_eq!(times(ot), times(bt));
+        assert_eq!(ot.seconds(ot.start), 0.0);
+        assert!((ot.duration_seconds() - bt.duration_seconds()).abs() < 1e-9);
+        assert!((o.duration - b.duration).abs() < 1e-6, "{} {}", o.duration, b.duration);
+        for t in [0.0, 0.4, 0.5, 0.99] {
+            assert_eq!(ot.keyframe_at_or_before(t), bt.keyframe_at_or_before(t), "{t}");
+        }
+    }
+
+    fn timed(handler: &[u8; 4], timescale: u32, pts: &[i64]) -> Track {
+        let samples: Vec<Sample> = pts.iter().map(|&p| Sample { offset: 0, size: 1, dts: p, pts: p, key: true }).collect();
+        let start = pts.iter().copied().min().unwrap_or(0);
+        let end = pts.iter().copied().max().unwrap_or(0) + 1;
+        Track { handler: *handler, timescale, start, media_end: end, edit_end: Some(end), samples, ..Default::default() }
+    }
+
+    /// The earliest start of the video and sound tracks is the movie's (a text track's does not count), taken off
+    /// every track in its own timescale to the nearest unit, and off the length and the chapters; a negative start
+    /// (pictures before 0, as an edit list may give) moves everything on. Control: a movie that starts at 0 is left
+    /// as it was.
+    #[test]
+    fn the_earliest_track_start_is_taken_off_every_track() {
+        use crate::media::Chapter;
+        let ch = |s: f64, e: f64, t: &str| Chapter { start: s, end: e, title: t.into() };
+        // video at 100 s (1/15360), sound 1024 samples earlier (1/48000), as FFmpeg writes AAC with -output_ts_offset
+        let mut m = Movie {
+            timescale: 1000,
+            duration: 110.0,
+            tracks: vec![timed(b"vide", 15360, &[1_536_000, 1_536_512]), timed(b"soun", 48000, &[4_798_976, 4_800_000]), timed(b"text", 1000, &[0])],
+            chapters: vec![ch(0.0, 103.0, "One"), ch(103.0, 110.0, "Two")],
+            ..Default::default()
+        };
+        m.count_from_start();
+        assert!((m.start - 4_798_976.0 / 48000.0).abs() < 1e-12, "{}", m.start);
+        assert_eq!(m.tracks[1].samples.iter().map(|s| (s.pts, s.dts)).collect::<Vec<_>>(), vec![(0, 0), (1024, 1024)]);
+        // 1024 / 48000 s is 327.68 units of 1/15360: 328
+        assert_eq!(m.tracks[0].samples.iter().map(|s| s.pts).collect::<Vec<_>>(), vec![328, 840]);
+        assert_eq!((m.tracks[0].start, m.tracks[0].media_end, m.tracks[0].edit_end), (328, 841, Some(841)));
+        assert_eq!(m.tracks[2].samples[0].pts, -99_979);
+        assert!((m.duration - (110.0 - m.start)).abs() < 1e-9);
+        let got: Vec<(i64, i64, &str)> = m.chapters.iter().map(|c| ((c.start * 1e6).round() as i64, (c.end * 1e6).round() as i64, c.title.as_str())).collect();
+        assert_eq!(got, vec![(0, 3_021_333, "One"), (3_021_333, 10_021_333, "Two")]);
+        // a negative start: the video shows from -1024/15360 s
+        let mut n = Movie { tracks: vec![timed(b"vide", 15360, &[-1024, 0]), timed(b"soun", 48000, &[0])], ..Default::default() };
+        n.count_from_start();
+        assert!((n.start + 1024.0 / 15360.0).abs() < 1e-12);
+        assert_eq!((n.tracks[0].samples[0].pts, n.tracks[0].samples[1].pts, n.tracks[1].samples[0].pts), (0, 1024, 3200));
+        // control: starting at 0, nothing moves
+        let mut z = Movie { duration: 2.0, tracks: vec![timed(b"vide", 15360, &[0, 512]), timed(b"soun", 48000, &[1024])], chapters: vec![ch(0.0, 1.0, "A")], ..Default::default() };
+        z.count_from_start();
+        assert_eq!((z.start, z.duration, z.tracks[0].samples[1].pts, z.tracks[1].samples[0].pts, z.chapters[0].end), (0.0, 2.0, 512, 1024, 1.0));
+    }
+
+    /// A track's start: with an edit list not before the edit (sound before it, the encoder's priming, is decoded but
+    /// not played), its earliest sample otherwise (control: the same samples without the list start at that sample).
+    #[test]
+    fn a_tracks_start_follows_its_edit_list() {
+        // B64's sample tables with an edit list that starts at media time 1024 (b64 itself), then without one
+        let m = read(&mut Cursor::new(B64)).unwrap();
+        assert_eq!(m.h264_track().unwrap().start, 0);
+        let mut f = B64.to_vec();
+        let at = f.windows(4).position(|w| w == b"edts").unwrap() - 4;
+        // 'edts' renamed: an unknown box, so the track has no edit list
+        f[at + 4..at + 8].copy_from_slice(b"free");
+        let m = read(&mut Cursor::new(&f)).unwrap();
+        let t = m.h264_track().unwrap();
+        // without the list the first picture is at its composition time, 1024 (and the movie counts from there)
+        assert_eq!((t.start, t.samples[0].pts, m.start), (0, 0, 1024.0 / 15360.0));
+    }
+
     #[test]
     fn faststart_file_reads_too() {
         let m = read(&mut Cursor::new(P64)).unwrap();
@@ -1143,7 +1280,7 @@ pub(crate) mod tests {
         let stts = be(&[1, count, 1024]);
         let stbl = [full_box(b"stsz", &stsz), full_box(b"stco", &stco), full_box(b"stsc", &stsc), full_box(b"stts", &stts)].concat();
         let mut t = Track::default();
-        build_samples(&stbl, &mut t, Edit { delay: 0, start: 0, len: None }, 1 << 40).unwrap();
+        build_samples(&stbl, &mut t, Edit::default(), 1 << 40).unwrap();
         // where each sample should be, chunk by chunk; and the control, each chunk counted as its neighbour's
         let lay = |per_of: &dyn Fn(u32) -> u32| {
             let mut out = Vec::new();
@@ -1168,7 +1305,7 @@ pub(crate) mod tests {
         let mut late = be(&[1]);
         late.extend(be(&[2, 1, 1]));
         let bad = [full_box(b"stsz", &stsz), full_box(b"stco", &stco), full_box(b"stsc", &late), full_box(b"stts", &stts)].concat();
-        let e = build_samples(&bad, &mut Track::default(), Edit { delay: 0, start: 0, len: None }, 1 << 40).unwrap_err();
+        let e = build_samples(&bad, &mut Track::default(), Edit::default(), 1 << 40).unwrap_err();
         assert!(e.contains("does not start at chunk 1"), "{e}");
     }
 

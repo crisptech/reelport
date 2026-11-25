@@ -151,6 +151,9 @@ pub struct Track {
     /// block times are put back on this grid of packets (a seek's first packet included).
     mf_fixed: bool,
     mf_grid: Option<i64>,
+    /// Where the track starts on the file's clock, frames at the output rate: an AVI stream's dwStart (FFmpeg places
+    /// its sound and pictures there too). Added to the blocks' positions and taken off seek times; 0 elsewhere.
+    delay: i64,
 }
 
 const VORBIS_CHANNELS: u32 = 8;
@@ -507,7 +510,7 @@ impl Track {
     }
 
     fn new(file: Option<Box<dyn Source>>, reader: Reader, dec: Dec, info: Info) -> Track {
-        Track { file, reader, dec, info, unplaced: VecDeque::new(), ready: VecDeque::new(), known_end: None, from_start: true, granule_offset: 0, restart: false, buf: Vec::new(), drained: false, limit: None, mf_spf: 0, mf_back: 0, mf_in: None, mf_fixed: false, mf_grid: None }
+        Track { file, reader, dec, info, unplaced: VecDeque::new(), ready: VecDeque::new(), known_end: None, from_start: true, granule_offset: 0, restart: false, buf: Vec::new(), drained: false, limit: None, mf_spf: 0, mf_back: 0, mf_in: None, mf_fixed: false, mf_grid: None, delay: 0 }
     }
 
     /// A raw AC-3, E-AC-3 or DTS file.
@@ -1025,6 +1028,14 @@ impl Track {
         if header > 0.0 && t.info.codec != "PCM" && t.info.codec != "PCM float" && t.info.codec != "AAC" {
             t.info.duration = header;
         }
+        // dwStart: the stream begins that far into the file, as the video's pictures do (FFmpeg places both there)
+        let late = s.unit().map_or(0.0, |u| s.start as f64 * u);
+        if late > 0.0 && late.is_finite() {
+            t.delay = (late * t.info.rate as f64).round() as i64;
+            if t.info.duration > 0.0 {
+                t.info.duration += late;
+            }
+        }
         Ok(t)
     }
 
@@ -1170,6 +1181,11 @@ impl Track {
 
     /// Decodes the next block, appending its samples to `out`; None at the end of the track.
     pub fn next(&mut self, out: &mut Out) -> Result<Option<Block>> {
+        let b = self.next_block(out)?;
+        Ok(b.map(|b| Block { pos: b.pos + self.delay, ..b }))
+    }
+
+    fn next_block(&mut self, out: &mut Out) -> Result<Option<Block>> {
         loop {
             if let Some((pos, data, frames)) = self.ready.pop_front() {
                 out.float.extend_from_slice(&data[..frames * self.info.channels as usize]);
@@ -1579,6 +1595,7 @@ impl Track {
     /// Positions the track so that the blocks that follow start at or before `seconds` (as close as the
     /// format allows); the caller drops samples before the time it wants.
     pub fn seek(&mut self, seconds: f64) -> Result<()> {
+        let seconds = seconds - self.delay as f64 / self.info.rate.max(1) as f64;
         let rate = self.info.rate as f64;
         let target = (seconds.max(0.0) * rate) as i64;
         self.ready.clear();
@@ -2128,6 +2145,31 @@ mod tests {
             out.clear();
         }
         (t, all, first.unwrap_or(0))
+    }
+
+    /// An AVI sound stream that starts late by its stream header (a64-start.avi: dwStart 0.5 s, where FFmpeg puts
+    /// its first packet; work/fixturegen/make-offset.py) plays that late: its first block at 4000 (8 kHz), its
+    /// length 1.5 s, the same samples as the control (a64.avi, the same bytes with dwStart 0: at 0, 1.0 s), and a
+    /// seek to 0.75 s gives blocks from 0.25 s into its samples (the control's from 0.75 s in).
+    #[test]
+    fn an_avi_sound_stream_that_starts_late_plays_that_late() {
+        let f = |n: &str| std::fs::read(format!("{}/fixtures/{n}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let (late, a, first) = decode_ints(&f("a64-start.avi"));
+        let (plain, b, first0) = decode_ints(&f("a64.avi"));
+        assert_eq!((first0, first), (0, 4000));
+        assert!(a.len() == 8000 && a == b, "{} {}", a.len(), b.len());
+        assert!((late.info.duration - 1.5).abs() < 1e-3 && (plain.info.duration - 1.0).abs() < 1e-3, "{} {}", late.info.duration, plain.info.duration);
+        for (name, start) in [("a64-start.avi", 4000), ("a64.avi", 0)] {
+            let mut t = Track::open(Box::new(Cursor::new(f(name)))).unwrap();
+            t.seek(0.75).unwrap();
+            let mut out = Out::default();
+            let blk = t.next(&mut out).unwrap().unwrap();
+            // at or before the time, by less than a block
+            assert!(blk.pos <= 6000 && blk.pos + blk.frames as i64 > 6000 - 2048, "{name}: {} {}", blk.pos, blk.frames);
+            // the block's samples are the file's from (pos - start) on
+            let from = (blk.pos - start) as usize;
+            assert_eq!(&out.int[..64], &b[from..from + 64], "{name}");
+        }
     }
 
     /// ALAC through Windows' decoder is lossless: each ALAC fixture (FFmpeg's, made from a WAV or FLAC fixture)

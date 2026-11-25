@@ -38,6 +38,19 @@ impl Chapter {
     pub fn from_starts(v: Vec<(f64, String)>, duration: f64) -> Vec<Chapter> {
         Self::close_ends(v.into_iter().map(|(s, t)| (s, None, t)).collect(), duration)
     }
+
+    /// Chapters on the file's own clock, counted from the file's start (`start` seconds on that clock, as every
+    /// other time reelport gives): a chapter that begins before the start begins at 0, one that ends by then is left
+    /// out. When none would be left (FFmpeg writes a file made with -output_ts_offset with its chapters on the
+    /// content's clock, 0, 3, 6 s, while its frames are at 100 s), they are kept as written.
+    pub fn count_from(v: Vec<Chapter>, start: f64) -> Vec<Chapter> {
+        if start == 0.0 || !start.is_finite() {
+            return v;
+        }
+        let moved: Vec<Chapter> =
+            v.iter().filter(|c| c.end - start > 1e-9).map(|c| Chapter { start: (c.start - start).max(0.0), end: c.end - start, title: c.title.clone() }).collect();
+        if moved.is_empty() { v } else { moved }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -251,6 +264,8 @@ fn probe_avi<R: Read + Seek>(path: &Path, r: &mut R) -> Result<Media> {
                 }
                 if let Ok((config, _)) = demux::avi_avcc(r, s) {
                     t.set_look(avc_look(&config, Boxed::default()));
+                    // the last picture shows as late after its chunk as the player shows it
+                    out.duration = out.duration.max((s.start as f64 + s.chunks.len() as f64) * unit + demux::avi_delay(&config, frame));
                 }
             } else if let Some(name) = avi::mpeg4_part2(&code) {
                 t.codec = format!("{name} (MPEG-4 Part 2)");
@@ -864,6 +879,32 @@ mod tests {
         let c = probe(&fixture("s64-aac.m4a")).unwrap();
         assert!(c.tracks[0].playable);
         assert_eq!(c.tracks[0].rate, 48000);
+    }
+
+    /// Chapters on the file's clock are counted from its start: one that began before it begins at 0, one that ended
+    /// by then is left out; when none would be left (FFmpeg's -output_ts_offset writes them on the content's clock)
+    /// they stay as written. Control: a start of 0 changes nothing.
+    #[test]
+    fn chapters_count_from_the_files_start() {
+        let ch = |v: &[(f64, f64, &str)]| v.iter().map(|&(s, e, t)| Chapter { start: s, end: e, title: t.into() }).collect::<Vec<_>>();
+        let times = |v: Vec<Chapter>| v.into_iter().map(|c| (c.start, c.end, c.title)).collect::<Vec<_>>();
+        let on_clock = ch(&[(90.0, 100.0, "before"), (99.0, 103.0, "One"), (103.0, 110.0, "Two")]);
+        assert_eq!(times(Chapter::count_from(on_clock.clone(), 100.0)), vec![(0.0, 3.0, "One".to_string()), (3.0, 10.0, "Two".to_string())]);
+        let content = ch(&[(0.0, 3.0, "One"), (3.0, 10.0, "Two")]);
+        assert_eq!(times(Chapter::count_from(content.clone(), 100.0)), times(content.clone()));
+        assert_eq!(times(Chapter::count_from(on_clock.clone(), 0.0)), times(on_clock));
+        // a start before 0 (pictures shown before the clock's 0) moves them on
+        assert_eq!(times(Chapter::count_from(content, -0.5)), vec![(0.5, 3.5, "One".to_string()), (3.5, 10.5, "Two".to_string())]);
+    }
+
+    /// o64-100.mkv: b64's frames copied by FFmpeg with -output_ts_offset 100: its length is the content's, 1 s
+    /// (ffprobe reports Matroska's Duration element, 101 s, which counts from 0). Control: b64.mkv, 1 s.
+    #[test]
+    fn the_length_is_counted_from_the_start() {
+        for name in ["b64.mkv", "o64-100.mkv", "o64-100.mp4", "o64-100.flv"] {
+            let m = probe(&fixture(name)).unwrap();
+            assert!((m.duration - 1.0).abs() < 0.07, "{name}: {}", m.duration);
+        }
     }
 
     #[test]

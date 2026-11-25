@@ -7,7 +7,7 @@
 //! 0) or whose back-pointer does not match is resynchronised on the next valid tag: a wrong back-pointer with a
 //! tag after it keeps the tag, a wrong DataSize is put right from the next tag's back-pointer, anything else is
 //! skipped; all of it is counted and said. Times are the tags' (milliseconds, plus the composition time offset
-//! for video), counted from the first sound or video tag, so a live recording that starts late starts at 0.
+//! for video), counted from the earliest sound or picture shown, so a live recording that starts late starts at 0.
 //! Seeking takes onMetaData's keyframes index (a widespread convention, not in the specification) when its
 //! entries are keyframe tags of the times it gives, else bisects on the tag times and scans tag by tag; video
 //! lands on the keyframe at or before the time asked for. Portable: no Windows types.
@@ -774,7 +774,8 @@ pub struct Flv {
     pub meta: Meta,
     pub video: Option<VideoInfo>,
     pub audio: Option<AudioInfo>,
-    /// The time (ms) of the first sound or video data: times are counted from it.
+    /// The time (ms) of the first sound or picture shown (a picture's decoding time plus its composition time
+    /// offset): times are counted from it.
     pub t0: i64,
     /// From the end of the file: the latest video presentation time and sound time (ms, as in the file).
     pub last_video: Option<i64>,
@@ -913,8 +914,10 @@ pub fn read<R: Read + Seek>(r: &mut R) -> Result<Flv> {
                         if v.times.len() < 32 {
                             v.times.push(t.time);
                         }
+                        // a picture's presentation time (its tag's decoding time plus the composition time offset):
+                        // the file starts at the earliest picture or sound shown, as ffprobe's start time
                         if data_times.len() < 16 {
-                            data_times.push(t.time);
+                            data_times.push(t.time + vh.cts as i64);
                         }
                     }
                     _ => {}
@@ -1763,7 +1766,9 @@ pub(crate) mod tests {
     fn tags_metadata_and_times_are_read() {
         let d = file(50, 10, 0, false);
         let f = read(&mut Cursor::new(&d)).unwrap();
-        assert_eq!((f.version, f.flags, f.first, f.t0), (1, 5, 13, 0));
+        // the first sound at 5 ms comes before the first picture shown (decoded at 0, shown at 40): the file starts
+        // there, as ffprobe counts it
+        assert_eq!((f.version, f.flags, f.first, f.t0), (1, 5, 13, 5));
         assert!(f.meta.found && f.meta.duration == Some(2.0) && f.meta.framerate == Some(25.0));
         assert_eq!(f.meta.tags, vec![("TITLE".to_string(), "Test Card".to_string())]);
         let v = f.video.as_ref().unwrap();
@@ -1771,12 +1776,12 @@ pub(crate) mod tests {
         let a = f.audio.as_ref().unwrap();
         assert_eq!((a.head.format, a.config.as_deref()), (10, Some(&[0x12u8, 0x10][..])));
         assert_eq!((f.last_video, f.last_audio), (Some(49 * 40 + 40), Some(49 * 40 + 5)));
-        // the last picture shows at 2.0 s for a frame
-        assert!((f.duration() - 2.04).abs() < 1e-9, "{}", f.duration());
+        // the last picture shows at 2.0 s (1.995 from the start) for a frame
+        assert!((f.duration() - 2.035).abs() < 1e-9, "{}", f.duration());
         assert_eq!(f.index, Index::None);
         let (frames, dmg) = walk(&d);
         assert_eq!(frames.len(), 50);
-        assert_eq!(frames[3], VideoFrame { pos: frames[3].pos, dts: 120, pts: 160, key: false });
+        assert_eq!(frames[3], VideoFrame { pos: frames[3].pos, dts: 115, pts: 155, key: false });
         assert!(frames.iter().step_by(10).all(|x| x.key) && !dmg.any());
         // sound: 50 raw frames, the configuration left out
         let mut c = Cursor::new(&d);
@@ -1786,16 +1791,16 @@ pub(crate) mod tests {
         while let Some(t) = s.next(&mut c, &mut buf).unwrap() {
             times.push(t);
         }
-        assert_eq!((times.len(), times[1], buf.len()), (50, 45, 150));
+        assert_eq!((times.len(), times[1], buf.len()), (50, 40, 150));
     }
 
     #[test]
-    fn a_live_recording_starts_at_its_first_tag() {
+    fn a_live_recording_starts_at_its_first_sound_or_picture() {
         let d = file(30, 10, 123_456, false);
         let f = read(&mut Cursor::new(&d)).unwrap();
-        assert_eq!(f.t0, 123_456);
+        assert_eq!(f.t0, 123_461);
         let (frames, _) = walk(&d);
-        assert_eq!((frames[0].pts, frames[29].dts), (40, 29 * 40));
+        assert_eq!((frames[0].pts, frames[29].dts), (35, 29 * 40 - 5));
         // cut inside the last video tag (the last sound tag, 20 octets, and 10 more): what is there plays, the
         // cut said
         let cut = &d[..d.len() - 30];
@@ -1815,8 +1820,8 @@ pub(crate) mod tests {
             assert_eq!(matches!(f.index, Index::Keyframes(_)), index, "{:?}", f.index);
             let mut v = VideoTrack::open(&f);
             let mut buf = Vec::new();
-            // keyframes every second (pts 40, 1040, ...)
-            for (t, want) in [(0, 40), (39, 40), (1039, 40), (1040, 1040), (5500, 5040), (9999, 9040), (60_000, 9040)] {
+            // keyframes every second (pts 35, 1035, ... from the start at 5 ms)
+            for (t, want) in [(0, 35), (34, 35), (1034, 35), (1035, 1035), (5500, 5035), (9999, 9035), (60_000, 9035)] {
                 let got = v.seek(&mut c, t).unwrap();
                 assert_eq!(got, Some(want), "index {index}: seek {t}");
                 let x = v.next(&mut c, &mut buf).unwrap().unwrap();
@@ -1844,7 +1849,7 @@ pub(crate) mod tests {
         assert!(matches!(&f.index, Index::Rejected(w) if w.contains("entry 2")), "{:?}", f.index);
         assert!(f.note().contains("keyframes index does not match"));
         let mut v = VideoTrack::open(&f);
-        assert_eq!(v.seek(&mut c, 2100).unwrap(), Some(1040));
+        assert_eq!(v.seek(&mut c, 2100).unwrap(), Some(1035));
     }
 
     #[test]
