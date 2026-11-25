@@ -2160,6 +2160,18 @@ pub unsafe extern "C" fn rp_pause_at(h: *mut c_void, seconds: f64) -> i32 {
 }
 
 // ---- files without a session: probe and timeline pictures (interface version 5) -----------------------------------
+/// Makes the graphics device that sessions opened with `flags` will use, ahead of time, and keeps it for the
+/// next one (the first device of a process takes about 200 ms; a session opened while this runs waits for it and
+/// takes it). Blocks while the device is made: call it from a thread of the host's own. 1 when a device was made,
+/// 0 when one was kept already, RP_E_DEVICE when none can be made (rp_last_error says why).
+#[no_mangle]
+pub extern "C" fn rp_warm(flags: u32) -> i32 {
+    match crate::render::warm(flags) {
+        Ok(made) => made as i32,
+        Err(e) => fail(RP_E_DEVICE, &format!("no graphics device: {e}")),
+    }
+}
+
 /// What the file at `path` holds, as rp_media_json gives it (container, duration, title, tags, chapters, tracks
 /// with codec, size, frame rate, rotation, sound rate and channels, whether reelport plays each and why not), read
 /// without a session or a graphics device. 0 when reelport can't read the file (rp_last_error says why).

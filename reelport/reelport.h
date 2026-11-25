@@ -242,6 +242,11 @@ size_t  rp_probe_json(const wchar_t* path, char* buf, size_t cap);
    averaged down, so small pictures do not alias), no window. Returns the pictures made, or
    a negative code (RP_E_IO: reelport can't read or decode the file, rp_last_error says why) */
 int32_t rp_strip(const wchar_t* path, uint32_t count, uint32_t height, uint32_t flags, rp_frame_cb cb, void* ctx);
+/* makes the graphics device sessions opened with `flags` will use and keeps it for the next one, so the first
+   session of a process does not wait for it (about 200 ms here); a session opened while it runs waits for it and
+   takes it. Blocks while the device is made: call it from a thread of your own. 1: made, 0: one was kept already,
+   RP_E_DEVICE: none can be made */
+int32_t rp_warm(uint32_t flags);
 
 /* ---- events ---- */
 int32_t rp_set_callback(void* h, rp_event_cb cb, void* ctx);   /* NULL: back to the queue */

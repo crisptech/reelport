@@ -37,7 +37,7 @@ from typing import Any, final
 __all__ = [
     "Chapter", "Event", "EventKind", "Flag", "FrameInfo", "Input", "Picture", "Player", "ReelportError", "State", "Theme",
     "Track", "TrackKind", "Visual", "VisualColours", "api_version", "debug_live", "devices", "dll_path", "eq_bands",
-    "eq_presets", "handover", "probe", "strip",
+    "eq_presets", "handover", "probe", "strip", "warm",
 ]
 
 API_VERSION = 5
@@ -310,6 +310,7 @@ _SIGS: dict[str, tuple[Any, list[Any]]] = {
     "rp_pause_at": (c_int32, [c_void_p, c_double]),
     "rp_probe_json": (c_size_t, [c_wchar_p, c_void_p, c_size_t]),
     "rp_strip": (c_int32, [c_wchar_p, c_uint32, c_uint32, c_uint32, _STRIP_CB, c_void_p]),
+    "rp_warm": (c_int32, [c_uint32]),
     "rp_last_error": (c_size_t, [c_void_p, c_size_t]),
     "rp_debug_live": (c_int32, [POINTER(c_int64)]),
     "rp_debug_commands": (c_int32, [c_void_p, POINTER(c_uint64), POINTER(c_uint64), POINTER(c_uint64)]),
@@ -433,6 +434,14 @@ def strip(path: str | os.PathLike[str], count: int = 24, height: int = 48, flags
     cb = _STRIP_CB(each)
     _check(lib().rp_strip(os.fspath(path), count, height, flags, cb, None))
     return out
+
+
+def warm(flags: int = 0) -> bool:
+    """Makes the graphics device that players opened with `flags` will use, ahead of time, and keeps it for the
+    next one (rp_warm): the first player of a process then shows its first frame about 200 ms sooner, and one
+    opened while this runs waits for it and takes it. Blocks while the device is made (the GIL is released): call
+    it from a thread of your own. True when a device was made, False when one was kept already."""
+    return bool(_check(lib().rp_warm(flags)))
 
 
 _open_players: weakref.WeakSet[Player] = weakref.WeakSet()

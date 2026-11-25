@@ -875,6 +875,11 @@ impl Track {
 
     fn open_mp4(mut file: Box<dyn Source>, choice: Option<u64>) -> Result<Track> {
         let movie = mp4::read(&mut file)?;
+        Self::open_mp4_movie(file, &movie, choice)
+    }
+
+    /// A sound track of an MP4 file whose movie is read already (the probe has it: the index is not read twice).
+    pub fn open_mp4_movie(mut file: Box<dyn Source>, movie: &mp4::Movie, choice: Option<u64>) -> Result<Track> {
         let pick = match choice {
             Some(c) => movie.tracks.iter().find(|t| &t.handler == b"soun" && t.config.is_some() && !t.samples.is_empty() && t.id as u64 == c),
             None => movie.sound_track(),

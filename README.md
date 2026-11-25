@@ -942,6 +942,12 @@ video over 60 s: the keyframe nearest it), decoded and scaled on the graphics ca
 way and averaged down so small pictures do not alias. Both fail with `RP_E_IO` and a reason ("reelport can't read
 this file: ...") for what reelport can't read, so a host can fall back to another tool.
 
+The first session of a process makes its graphics device, which takes about 200 ms here (most of it the driver's
+first load); later sessions reuse it. `rp_warm(flags)` makes that device ahead of time, from a thread of the
+host's own, and keeps it for the next session opened with those flags: a host that warms it as its window opens
+has its first video's first frame in about 31 ms instead of 246 ms. A session opened while the warm-up runs waits
+for it and takes its device, so it is never slower than without.
+
 The rotation in a file is now read: the MP4 track header's matrix and Matroska's `ProjectionPoseRoll`, given as
 FFmpeg reports it (counter-clockwise degrees: 0, 90, 180 or -90) in `rp_media_json`, `rp_tracks_json` and the probe.
 Frames for the host and timeline pictures come turned; a window's picture is not turned yet.
@@ -978,7 +984,7 @@ both with B-frames) and the 12 corpus videos (H.264, HEVC, AV1 and VP9 at 1080p3
   | playing, CPU (one core = 100 %) | 15.5 to 39.3 % | 26.1 to 184.8 % |
   | frames handed over, 15 s at 60 fps | 900 of 901 | 898 to 899 of 901 |
   | private memory | 103 to 296 MB | 122 to 295 MB |
-  | probe | 0.3 to 2.8 ms (10 min MP4: 85 ms) | 35 to 65 ms |
+  | probe | 0.3 to 2.8 ms (10 min MP4: 85 ms; 3.8 ms since) | 35 to 65 ms |
   | 24 timeline pictures, 30 s / 10 min | 219 / 80 ms | 296 / 936 ms |
 
   Every seek and step was exact on both, and no frame was late. The CPU number is the processor's; the graphics
@@ -1007,7 +1013,8 @@ contract: every function, code, flag, structure and thread rule is written there
 - **Pictures**: `rp_snapshot` copies the picture on screen to the caller's buffer (BGRA, 8 bits a channel).
 - **Frames for the host** (`RP_HOST_FRAMES`, no window): `rp_frame_take`, `rp_frames_size`, `rp_frames_event`,
   `rp_frames_counts`; `rp_pause_at` (any video session).
-- **Files without a session**: `rp_probe_json` (a file's facts) and `rp_strip` (a timeline's pictures).
+- **Files without a session**: `rp_probe_json` (a file's facts) and `rp_strip` (a timeline's pictures);
+  `rp_warm` makes the graphics device ahead of the first session.
 - **The visualizer** (sound files): `rp_visual_attach`, `rp_visual_style`, `rp_visual_colours`,
   `rp_visual_stats`, `rp_visual_snapshot`, `rp_visual_log`.
 - **Events**: state changes, ticks (4 a second while playing), the end, errors, track, device, handover and input
@@ -1068,6 +1075,7 @@ with reelport.Player("clip.mp4", host_frames=True, paused=True, frames_box=(960,
 
 facts = reelport.probe("clip.mp4")      # dict: container, duration, tracks (with "rotation")
 pictures = reelport.strip("clip.mp4", count=24, height=48)  # [Picture: width, height, pts, bgra]
+threading.Thread(target=reelport.warm).start()  # the graphics device made ahead of the first player
 ```
 
 The DLL is found through `REELPORT_DLL`, next to the package, or in the repository's `target\release`. For

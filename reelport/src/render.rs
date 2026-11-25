@@ -119,16 +119,45 @@ unsafe fn adapter_desc(adapter: &Com) -> Option<DXGI_ADAPTER_DESC1> {
     (get(adapter.0, &mut d) >= 0).then_some(d)
 }
 
+/// Held while warm() makes a device: create_device waits for it, so a session opened meanwhile takes that device
+/// instead of making a second one beside it.
+static WARMING: Mutex<()> = Mutex::new(());
+
+/// Makes the device sessions opened with these flags will use and leaves it in the pool, so the first session of
+/// the process does not wait for it (M10: about 195 ms of a first open's 216 ms here). False when one waits there
+/// already (nothing made). Blocks while the device is made: hosts call it from a thread of their own.
+pub fn warm(f: u32) -> Result<bool, String> {
+    let _held = WARMING.lock().unwrap_or_else(|e| e.into_inner());
+    let key = f & POOL_FLAGS;
+    if POOL.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(k, _)| *k == key) {
+        return Ok(false);
+    }
+    drop(make_device(f & !flags::TEST_NO_DEVICE_POOL, &|_| {})?);
+    Ok(true)
+}
+
 /// Loads d3d11.dll (here, on this thread, so the driver load runs beside the window's creation) and creates
-/// the device the flags ask for. `mark` adds moments to the trace.
+/// the device the flags ask for, or takes a pooled one (waiting for a warm-up in progress first). `mark` adds
+/// moments to the trace.
 pub fn create_device(f: u32, mark: &dyn Fn(&str)) -> Result<Device, String> {
     let key = f & POOL_FLAGS;
     if f & flags::TEST_NO_DEVICE_POOL == 0 {
+        if WARMING.try_lock().is_err() {
+            mark("waiting for the warm-up");
+            drop(WARMING.lock().unwrap_or_else(|e| e.into_inner()));
+        }
         if let Some(d) = pooled(key) {
             mark("device reused");
             return Ok(d);
         }
     }
+    make_device(f, mark)
+}
+
+/// A new device for the flags (never one from the pool); it goes to the pool when dropped unless
+/// flags::TEST_NO_DEVICE_POOL is set.
+fn make_device(f: u32, mark: &dyn Fn(&str)) -> Result<Device, String> {
+    let key = f & POOL_FLAGS;
     // SAFETY: system DLLs loaded by name; the function pointers are the documented exports
     unsafe {
         let d3d11 = LoadLibraryW(wide("d3d11.dll").as_ptr());
@@ -1051,6 +1080,73 @@ impl Upload {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The pool and the warm-up lock are the process's: the tests that use them run one at a time.
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+    /// Frees the device waiting under `key`, if any (dropped as it is, it would go back to the pool).
+    fn free_pooled(key: u32) {
+        if let Some(mut d) = pooled(key) {
+            d.pool = None;
+        }
+    }
+
+    #[test]
+    fn a_warm_device_waits_in_the_pool_for_the_next_session() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        // a key no other test makes devices under
+        let f = flags::LEVEL_11_0 | flags::DRIVER_THREADS;
+        let key = f & POOL_FLAGS;
+        let waiting = || POOL.lock().unwrap().iter().filter(|(k, _)| *k == key).count();
+        // the control: nothing waits under this key before the warm-up
+        assert_eq!(waiting(), 0);
+        assert_eq!(warm(f), Ok(true));
+        assert_eq!(waiting(), 1);
+        // one waits already: no second
+        assert_eq!(warm(f), Ok(false));
+        assert_eq!(waiting(), 1);
+        let marks = std::cell::RefCell::new(Vec::new());
+        let d = create_device(f, &|m| marks.borrow_mut().push(m.to_string())).unwrap();
+        assert_eq!(marks.borrow().as_slice(), ["device reused"]);
+        assert_eq!(waiting(), 0);
+        // the control: a session that must not use the pool makes its own
+        marks.borrow_mut().clear();
+        drop(d);
+        let own = create_device(f | flags::TEST_NO_DEVICE_POOL, &|m| marks.borrow_mut().push(m.to_string())).unwrap();
+        assert!(!marks.borrow().iter().any(|m| m == "device reused"), "{:?}", marks.borrow());
+        assert_eq!(waiting(), 1);
+        drop(own);
+        assert_eq!(waiting(), 1, "a device made outside the pool is freed, not kept");
+        free_pooled(key);
+    }
+
+    #[test]
+    fn a_session_opened_during_the_warm_up_takes_the_warm_device() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let f = flags::LEVEL_11_0 | flags::NO_VIDEO_SUPPORT | flags::DRIVER_THREADS;
+        let key = f & POOL_FLAGS;
+        // the warm-up in progress, held here so the order is certain
+        let held = WARMING.lock().unwrap_or_else(|e| e.into_inner());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let t = std::thread::spawn(move || {
+            let marks = Mutex::new(Vec::new());
+            let d = create_device(f, &|m| marks.lock().unwrap().push(m.to_string()));
+            let ok = d.is_ok();
+            if let Ok(mut d) = d {
+                d.pool = None;
+            }
+            tx.send((ok, marks.into_inner().unwrap())).unwrap();
+        });
+        // the control: it waits while the warm-up runs (no device of its own made meanwhile)
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(300)).is_err());
+        drop(make_device(f, &|_| {}).unwrap());
+        drop(held);
+        let (ok, marks) = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        t.join().unwrap();
+        assert!(ok);
+        assert_eq!(marks, ["waiting for the warm-up", "device reused"]);
+        assert!(POOL.lock().unwrap().iter().all(|(k, _)| *k != key));
+    }
 
     #[test]
     fn frames_fit_their_box_never_above_the_video() {

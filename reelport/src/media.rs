@@ -110,7 +110,11 @@ fn fourcc(k: &[u8; 4]) -> String {
 
 /// The sound track `id` opened by the sound reader: its decoder's codec, rate and channels, or why not.
 fn sound_track(path: &Path, id: Option<u64>, t: &mut TrackInfo) {
-    match open(path).and_then(|f| sound::Track::open_choice(Box::new(f), id)) {
+    sound_info(open(path).and_then(|f| sound::Track::open_choice(Box::new(f), id)), t);
+}
+
+fn sound_info(opened: Result<sound::Track>, t: &mut TrackInfo) {
+    match opened {
         Ok(s) => {
             t.playable = true;
             t.codec = s.info.codec.to_string();
@@ -404,7 +408,8 @@ fn probe_mp4<R: Read + Seek>(path: &Path, r: &mut R) -> Result<Media> {
             video_seen = true;
         } else {
             (t.rate, t.channels) = (tr.sample_rate, tr.channels as u32);
-            sound_track(path, Some(tr.id as u64), &mut t);
+            // the movie read above: a long file's index is not read a second time
+            sound_info(open(path).and_then(|f| sound::Track::open_mp4_movie(Box::new(f), &movie, Some(tr.id as u64))), &mut t);
             t.default = !sound_seen;
             sound_seen = true;
         }

@@ -951,3 +951,29 @@ def test_strip_pictures_spread_along_the_video():
     with pytest.raises(rp.ReelportError) as e:
         rp.strip(T64, 0, 24)
     assert e.value.code == rp.Code.ARG
+
+
+_WARM_CHILD = """
+import sys, time
+import reelport as rp
+if sys.argv[1] == "warm":
+    assert rp.warm() is True
+    assert rp.warm() is False  # one is kept already: none made
+p = rp.Player(sys.argv[2], hidden=True, muted=True, paused=True, host_frames=True)
+end = time.monotonic() + 10
+while p.take_frame() is None and time.monotonic() < end:
+    time.sleep(0.002)
+print("REUSED" if "device reused" in p.trace() else "MADE")
+p.close()
+"""
+
+
+def test_warm_makes_the_device_the_first_player_takes():
+    # each in a process of its own (the device pool is the process's): warmed, the first player takes the device
+    # made ahead; the control, not warmed, makes its own
+    said = {}
+    for mode in ("warm", "cold"):
+        out = subprocess.run([sys.executable, "-c", _WARM_CHILD, mode, str(T64MP4)], capture_output=True, text=True,
+                             timeout=60, check=False)
+        said[mode] = out.stdout.strip().splitlines()[-1] if out.stdout.strip() else out.stderr[-400:]
+    assert said == {"warm": "REUSED", "cold": "MADE"}, said
