@@ -55,10 +55,24 @@ jobs:
         with:
           python-version: "3.13"
       # some of the examples and reelport-host are for Windows only
-      - run: cargo test --release ${{ runner.os == 'Linux' && '-p reelport --lib --tests' || '' }}
-      - run: cargo build --release -p reelport
-      - run: python -m pip install pytest numpy
-      - run: python -m pytest -q tests
+      - if: runner.os == 'Linux'
+        run: cargo test --release -p reelport --lib --tests
+      # five tests compare with what GitHub's Windows machines lack: a graphics card that draws and decodes video, and
+      # the AAC decoder of desktop Windows (Windows Server's is another one). Run them on a PC: cargo test --release
+      - if: runner.os == 'Windows'
+        run: >
+          cargo test --release --
+          --skip conceal_tests::an_h264_picture_with_a_slice_lost_is_shown_concealed
+          --skip conceal_tests::an_hevc_picture_that_lost_its_first_slice_segment_decodes_on
+          --skip cpu3d::tests::every_kind_of_layer_is_drawn_as_the_graphics_card_draws_it
+          --skip sound::aacdec::tests::he_aac_sounds_as_from_windows_decoder
+          --skip sound::aacdec::tests::streams_sound_as_from_windows_decoder
+      - if: ${{ !cancelled() }}
+        run: cargo build --release -p reelport
+      - if: ${{ !cancelled() }}
+        run: python -m pip install pytest numpy
+      - if: ${{ !cancelled() }}
+        run: python -m pytest -q --tb=short tests
         working-directory: reelport/python
 
   wheel:
