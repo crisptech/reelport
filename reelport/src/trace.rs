@@ -138,6 +138,7 @@ mod tests {
     fn process_creation_is_in_the_past() {
         let (zero, now) = (process_created(), now());
         let age = ms_between(zero, now);
-        assert!(age > 0.0 && age < 3_600_000.0, "process age {age} ms");
+        // (off Windows the time counts from this first call: the clock may not have moved on)
+        assert!(age >= 0.0 && (age > 0.0 || cfg!(not(windows))) && age < 3_600_000.0, "process age {age} ms");
     }
 }

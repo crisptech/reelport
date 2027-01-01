@@ -624,37 +624,52 @@ fn mutation_case(url: &str, seed: u64) -> Result<(), String> {
     Ok(())
 }
 
-/// (cases, panics, hangs, errors) over `cases` mutated answers, 8 cases at a time, each given what every try may wait (an answer
-/// that says it is chunked and isn't keeps Windows waiting for the rest until the time is up) and 20 s more.
+/// (cases, panics, hangs, errors) over `cases` mutated answers, 8 cases at a time, each given 40 s. An answer whose mutation
+/// leaves it no length is a live stream, which is asked for again as long as octets come and so may never end: after 15 s
+/// it is closed, and has to stop within 2.
 fn mutation_loop(cases: u64, plant: bool) -> (u64, u64, u64, u64) {
     let data = pattern(350_000);
     let s = serve(move |r| {
         let n: u64 = r.path.trim_start_matches("/case/").parse().unwrap_or(0);
         Reply::Body(data.clone(), mutation_opts(n, plant))
     });
-    let limit = Duration::from_millis(TIMEOUTS.3 as u64) * (TRIES + 1) + RETRY_WAIT * ((1 << TRIES) - 1) + Duration::from_secs(20);
     let (mut panics, mut hangs, mut errors) = (0, 0, 0);
     for batch in (0..cases).collect::<Vec<_>>().chunks(8) {
         let runs: Vec<_> = batch
             .iter()
             .map(|&n| {
                 let (tx, rx) = std::sync::mpsc::channel();
-                let url = s.url(&format!("/case/{n}"));
+                let (url, closing) = (s.url(&format!("/case/{n}")), Arc::new(AtomicBool::new(false)));
+                let (u, c) = (url.clone(), closing.clone());
                 std::thread::spawn(move || {
-                    let r = std::panic::catch_unwind(|| mutation_case(&url, n));
+                    set_cancel(Some(c));
+                    let r = std::panic::catch_unwind(|| mutation_case(&u, n));
                     let _ = tx.send(r);
                 });
-                rx
+                (rx, url, closing)
             })
             .collect();
-        for (rx, n) in runs.into_iter().zip(batch) {
-            match rx.recv_timeout(limit) {
+        let begun = Instant::now();
+        for ((rx, url, closing), n) in runs.into_iter().zip(batch) {
+            let left = |s: u64| Duration::from_secs(s).saturating_sub(begun.elapsed());
+            let mut end = rx.recv_timeout(left(15));
+            if end.is_err() {
+                end = if is_live(Path::new(&url)) {
+                    closing.store(true, Ordering::Release);
+                    rx.recv_timeout(Duration::from_secs(2))
+                } else {
+                    rx.recv_timeout(left(40))
+                };
+            }
+            match end {
                 Ok(Ok(Ok(()))) => {}
+                // (a panic on the request's own thread reaches the reader as this error)
+                Ok(Ok(Err(e))) if e.contains("reelport failed reading") => panics += 1,
                 Ok(Ok(Err(_))) => errors += 1,
                 Ok(Err(_)) => panics += 1,
                 Err(_) => {
                     hangs += 1;
-                    println!("no end in {limit:?}: case {n}");
+                    println!("no end: case {n}");
                 }
             }
         }

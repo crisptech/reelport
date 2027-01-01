@@ -284,7 +284,7 @@ def test_no_picture_is_lost_or_moved_where_the_time_stamps_jump_back(server, lat
     # the channel starts over every 6 s with its first time stamps: the pictures go on, one step apart, whichever of
     # the sound and the pictures reaches the new run first (the sound is read ahead, and `late`: sent this many
     # seconds after its pictures, as many muxers do, so a run's first sound is in a later segment than its first picture)
-    at, away, before = [], [], (time.monotonic(), 0)
+    at, away, replaced, before = [], [], 0, (time.monotonic(), 0)
     with rp.Player(f"{server.url}/live/jump.ts?at=0{f'&late={late}' if late else ''}", host_frames=True, frames_box=(64, 48), muted=True) as p:
         end = time.monotonic() + 14
         while time.monotonic() < end:
@@ -296,6 +296,8 @@ def test_no_picture_is_lost_or_moved_where_the_time_stamps_jump_back(server, lat
                 # this loop held up by a busy PC for as long as a picture stays, and a picture replaced meanwhile: not the player's
                 if now - before[0] > 0.03 and f[0].skipped > before[1]:
                     away.append(f[0].pts)
+                else:
+                    replaced += f[0].skipped - before[1]  # shown for less than a picture's time, so this loop never saw it
                 at.append(f[0].pts)
             before = (now, f[0].skipped if f else before[1])
         st = p.stats()
@@ -306,9 +308,10 @@ def test_no_picture_is_lost_or_moved_where_the_time_stamps_jump_back(server, lat
     # a picture the player itself counts as late, over a second from a jump (one every 6 s): a busy PC, not the jump
     busy = [(a, d) for a, d in odd if 1 < a % 6 < 5 or a < 5]
     late_ones = sum(round(d / step) - 1 for _, d in busy)
-    print(f"{len(at)} pictures {step * 1000:.1f} ms apart to {at[-1]:.2f} s; other steps: {odd}; this test late for {len(away)}")
+    print(f"{len(at)} pictures {step * 1000:.1f} ms apart to {at[-1]:.2f} s; other steps: {odd}; this test late for {len(away)}, {replaced} replaced unseen, {st['dropped']} dropped late, {st['skipped']} not decoded")
     assert at[-1] > 12.2 and odd == busy and late_ones <= 2 and len(away) < 5, (odd, away)
-    assert st["dropped"] == late_ones and st["skipped"] == 0, st
+    # the player says of every picture missing where it went
+    assert (st["dropped"] + replaced, st["skipped"]) == (late_ones, 0), st
 
 
 def test_a_live_channel_come_back_to_is_asked_for_anew_not_replayed_from_its_old_start(server):
