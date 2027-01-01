@@ -8,6 +8,9 @@ license.workspace = true
 authors.workspace = true
 publish.workspace = true
 
+[lints]
+workspace = true
+
 [lib]
 # rlib: the example tools (decoding, comparing and measuring) link the library directly
 crate-type = ["cdylib", "rlib"]

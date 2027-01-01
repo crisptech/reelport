@@ -114,6 +114,7 @@ fn connection(s: TcpStream, route: &(dyn Fn(&Req) -> Reply + Send + Sync), log: 
 }
 
 /// Writes one answer; false: the connection is closed after it.
+#[allow(deprecated)] // fetch_update is try_update in newer compilers, which older ones don't have
 fn answer(w: &mut TcpStream, req: &Req, reply: Reply) -> bool {
     match reply {
         Reply::Redirect(code, to) => w.write_all(format!("HTTP/1.1 {code} Moved\r\nLocation: {to}\r\nContent-Length: 0\r\n\r\n").as_bytes()).is_ok(),

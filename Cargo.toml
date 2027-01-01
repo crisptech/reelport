@@ -9,6 +9,10 @@ license = "MIT"
 authors = ["Crisp Tech"]
 publish = false
 
+# tables indexed by the number the standard gives them read better with it than with iterators
+[workspace.lints.clippy]
+needless_range_loop = "allow"
+
 [profile.release]
 opt-level = 3
 lto = true

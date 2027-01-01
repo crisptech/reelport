@@ -13,7 +13,7 @@ use crate::capture::{Error, Kind};
 use crate::soft::mjpeg;
 use crate::sys::qpc_seconds;
 use std::collections::VecDeque;
-use std::ffi::{c_int, c_long, c_ulong, c_void};
+use std::ffi::{c_char, c_int, c_long, c_ulong, c_void};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex};
@@ -149,7 +149,7 @@ struct PollFd {
 }
 
 extern "C" {
-    fn open(path: *const u8, flags: c_int, ...) -> c_int;
+    fn open(path: *const c_char, flags: c_int, ...) -> c_int;
     fn close(fd: c_int) -> c_int;
     fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
     fn mmap(addr: *mut c_void, length: usize, protect: c_int, flags: c_int, fd: c_int, offset: c_long) -> *mut c_void;
@@ -265,7 +265,7 @@ impl System for Kernel {
         }
         let path = [id.as_bytes(), &[0]].concat();
         // SAFETY: a NUL-terminated path
-        let fd = unsafe { open(path.as_ptr(), O_RDWR | O_NONBLOCK | O_CLOEXEC) };
+        let fd = unsafe { open(path.as_ptr().cast(), O_RDWR | O_NONBLOCK | O_CLOEXEC) };
         if fd < 0 {
             return Err(errno());
         }

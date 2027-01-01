@@ -1,11 +1,12 @@
 //! `reelport-host.exe [--flags N] VIDEO`: calls rp_quickstart first thing (the video plays) and waits for the
-//! window to close. The floor for a fully native launcher: nothing runs before the library starts.
+//! window to close. The floor for a fully native launcher: nothing runs before the library starts. Windows only.
 
-#![windows_subsystem = "windows"]
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
-use std::ffi::c_void;
-use std::os::windows::ffi::OsStrExt;
+#[cfg(windows)]
+use std::{ffi::c_void, os::windows::ffi::OsStrExt};
 
+#[cfg(windows)]
 #[link(name = "reelport.dll", kind = "raw-dylib", modifiers = "+verbatim")]
 extern "C" {
     fn rp_quickstart(video: *const u16, reserved: *const u16, flags: u32) -> *mut c_void;
@@ -13,10 +14,18 @@ extern "C" {
     fn rp_close(h: *mut c_void);
 }
 
+#[cfg(windows)]
 fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
     s.encode_wide().chain(std::iter::once(0)).collect()
 }
 
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("reelport-host runs on Windows only");
+    std::process::exit(2);
+}
+
+#[cfg(windows)]
 fn main() {
     let mut args = std::env::args_os().skip(1);
     let (mut flags, mut video) = (0u32, None);

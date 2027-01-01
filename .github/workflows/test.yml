@@ -50,7 +50,8 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
-      - run: cargo test --release
+      # some of the examples and reelport-host are for Windows only
+      - run: cargo test --release ${{ runner.os == 'Linux' && '-p reelport --lib --tests' || '' }}
       - run: cargo build --release -p reelport
       - run: python -m pip install pytest numpy
       - run: python -m pytest -q tests
