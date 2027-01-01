@@ -9,6 +9,7 @@
 pub mod aac;
 pub mod aacdec;
 pub mod ac3;
+mod aiff;
 pub mod alac;
 pub mod bits;
 pub mod dts;
@@ -152,7 +153,8 @@ enum Dec {
 }
 
 enum Reader {
-    Wav { w: wav::Wav, at: u64 },
+    /// A single run of interleaved PCM samples (WAV, AIFF or the joined chunks of an AVI).
+    Pcm { w: wav::Wav, at: u64, signed8: bool },
     Flac { first: u64, len: u64, buf: Vec<u8>, buf_at: u64, meta: Box<flac::Metadata> },
     Ogg(Box<ogg::Stream<Box<dyn Source>>>),
     /// `delay`: the track's CodecDelay (ns), subtracted from block times (RFC 9559); `preroll`: how far before
@@ -231,6 +233,10 @@ pub fn is_sound_file(path: &std::path::Path) -> bool {
     if flv::sniff(&head) {
         // FLV: a sound file when it has sound tags and no video tags
         return flv::read(&mut f).is_ok_and(|v| v.video.is_none() && v.audio.is_some());
+    }
+    if &head[..4] == b"FORM" {
+        let mut kind = [0u8; 4];
+        return f.read_exact(&mut kind).is_ok() && matches!(&kind, b"AIFF" | b"AIFC");
     }
     if &head[..4] == b"RIFF" {
         // AVI: a sound file when it has no video stream with data
@@ -572,7 +578,7 @@ fn spdif_in_wav(file: &mut Box<dyn Source>, w: &wav::Wav) -> bool {
 }
 
 impl Track {
-    /// Opens the sound track of a file: WAV, FLAC, Ogg, or the first decodable sound track of an MP4 or
+    /// Opens the sound track of a file: WAV, AIFF, AIFF-C, FLAC, Ogg, or the first decodable sound track of an MP4 or
     /// Matroska/WebM file (chosen by the first octets).
     pub fn open(file: Box<dyn Source>) -> Result<Track> {
         Self::open_choice(file, None)
@@ -607,7 +613,8 @@ impl Track {
         }
         match head.get(0..4) {
             Some(b"RIFF") if head.get(8..12) == Some(b"AVI ") => Self::open_avi(file, choice),
-            Some(b"RIFF") | Some(b"RF64") | Some(b"BW64") => Self::open_wav(file),
+            Some(b"RIFF") | Some(b"RF64") | Some(b"BW64") => Self::open_pcm(file, false),
+            Some(b"FORM") if matches!(head.get(8..12), Some(b"AIFF" | b"AIFC")) => Self::open_pcm(file, true),
             Some(b"fLaC") => Self::open_flac(file, 4),
             Some(b"OggS") => Self::open_ogg(file),
             Some(b"caff") => Err(CAF_REFUSED.into()),
@@ -837,15 +844,21 @@ impl Track {
         self.seek(0.0)
     }
 
-    fn open_wav(mut file: Box<dyn Source>) -> Result<Track> {
-        let w = wav::read(&mut file)?;
-        if !w.pcm.float && w.pcm.bits == 16 && spdif_in_wav(&mut file, &w) {
-            return Err("AC-3 or DTS carried in a WAV file (the S/PDIF form) is not supported".into());
-        }
+    fn open_pcm(mut file: Box<dyn Source>, aiff: bool) -> Result<Track> {
+        let (w, container, bits) = if aiff {
+            aiff::read(&mut file)?
+        } else {
+            let w = wav::read(&mut file)?;
+            if !w.pcm.float && w.pcm.bits == 16 && spdif_in_wav(&mut file, &w) {
+                return Err("AC-3 or DTS carried in a WAV file (the S/PDIF form) is not supported".into());
+            }
+            (w, if w.rf64 { "RF64" } else { "WAV" }, w.pcm.bits)
+        };
         let mask = if w.mask != 0 { w.mask } else if w.channels <= 8 { flac::default_mask(w.channels) } else { 0 };
         let duration = w.len as f64 / w.frame_bytes() as f64 / w.rate as f64;
-        let info = Info { codec: if w.pcm.float { "PCM float" } else { "PCM" }, container: if w.rf64 { "RF64" } else { "WAV" }, rate: w.rate, channels: w.channels, mask, bits: w.pcm.bits, float: w.pcm.float, duration, tags: Vec::new() };
-        Ok(Track::new(Some(file), Reader::Wav { w, at: 0 }, Dec::Pcm(w.pcm), info))
+        let info = Info { codec: if w.pcm.float { "PCM float" } else { "PCM" }, container, rate: w.rate, channels: w.channels, mask, bits, float: w.pcm.float, duration, tags: Vec::new() };
+        let reader = Reader::Pcm { w, at: 0, signed8: aiff && w.pcm.bits == 8 };
+        Ok(Track::new(Some(file), reader, Dec::Pcm(w.pcm), info))
     }
 
     fn open_flac(mut file: Box<dyn Source>, at: u64) -> Result<Track> {
@@ -1243,7 +1256,7 @@ impl Track {
                 let mask = if mask != 0 { mask } else if channels <= 8 { flac::default_mask(channels) } else { 0 };
                 let duration = len as f64 / fb.max(1) as f64 / rate as f64;
                 let info = Info { codec: if pcm.float { "PCM float" } else { "PCM" }, rate, channels, mask, bits: pcm.bits, float: pcm.float, duration, ..Default::default() };
-                Track::new(Some(Box::new(chunks)), Reader::Wav { w, at: 0 }, Dec::Pcm(pcm), info)
+                Track::new(Some(Box::new(chunks)), Reader::Pcm { w, at: 0, signed8: false }, Dec::Pcm(pcm), info)
             }
             AviSound::Mp3 => Self::open_frames(Box::new(crate::avi::Chunks::new(file, &s.chunks)), mpa::Kind::Mp3)?,
             AviSound::Mp2 => Self::open_frames(Box::new(crate::avi::Chunks::new(file, &s.chunks)), mpa::Kind::Mp2)?,
@@ -1617,7 +1630,7 @@ impl Track {
         let ch = self.info.channels;
         let rate = self.info.rate as i64;
         match &mut self.reader {
-            Reader::Wav { w, at } => {
+            Reader::Pcm { w, at, signed8 } => {
                 let fb = w.frame_bytes();
                 let left = w.len.saturating_sub(*at);
                 if left == 0 {
@@ -1628,6 +1641,12 @@ impl Track {
                 io(file.seek(SeekFrom::Start(w.data + *at)))?;
                 self.buf.resize(n, 0);
                 io(file.read_exact(&mut self.buf))?;
+                if *signed8 {
+                    // The shared PCM decoder expects unsigned 8-bit samples, as stored in WAV.
+                    for b in &mut self.buf {
+                        *b ^= 0x80;
+                    }
+                }
                 let pos = (*at / fb) as i64;
                 *at += n as u64;
                 let (frames, _) = Self::decode_packet(&mut self.dec, &self.buf, out, ch)?;
@@ -1923,7 +1942,7 @@ impl Track {
                 let file = self.file.as_mut().unwrap();
                 st.seek(file, (seconds.max(0.0) * 1000.0) as i64, (own_back + sync_back) as u32)?;
             }
-            Reader::Wav { w, at } => {
+            Reader::Pcm { w, at, .. } => {
                 let fb = w.frame_bytes();
                 *at = (target as u64 * fb).min(w.len);
             }

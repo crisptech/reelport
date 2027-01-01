@@ -1086,7 +1086,15 @@ fn vp9_mutation_loop_never_panics() {
 const WHOLE_VP9: [usize; 4] = [30 + 18, 20 + 10, 24 + 12, 30 + 30];
 
 // ---- sound -----------------------------------------------------------------------------------------------------
-pub(crate) const S64: [&[u8]; 34] = [
+// Five signed 8-bit samples at 8000 Hz, including the odd chunk's pad byte, and two stereo frames
+// of little-endian 16-bit PCM at 44100 Hz. The latter puts SSND before COMM.
+const AIFF: &[u8] = b"FORM\0\0\0\x34AIFFCOMM\0\0\0\x12\0\x01\0\0\0\x05\0\x08\x40\x0b\xfa\0\0\0\0\0\0\0\
+                      SSND\0\0\0\x0d\0\0\0\0\0\0\0\0\x80\xff\0\x01\x7f\0";
+const AIFC: &[u8] = b"FORM\0\0\0\x4aAIFCFVER\0\0\0\x04\xa2\x80\x51\x40\
+                      SSND\0\0\0\x10\0\0\0\0\0\0\0\0\0\x80\0\0\x01\0\xff\x7f\
+                      COMM\0\0\0\x1a\0\x02\0\0\0\x02\0\x10\x40\x0e\xac\x44\0\0\0\0\0\0sowt\x03PCM";
+
+pub(crate) const S64: [&[u8]; 36] = [
     include_bytes!("../fixtures/s64.wav"),
     include_bytes!("../fixtures/s64.flac"),
     include_bytes!("../fixtures/s64-6ch.flac"),
@@ -1121,6 +1129,8 @@ pub(crate) const S64: [&[u8]; 34] = [
     include_bytes!("../fixtures/s64-alac24.mka"),
     include_bytes!("../fixtures/s64-alac6.m4a"),
     include_bytes!("../fixtures/s64-alac-seek.mka"),
+    AIFF,
+    AIFC,
 ];
 
 /// The ALAC fixtures' places in S64.
@@ -1135,7 +1145,7 @@ const ALAC: std::ops::Range<usize> = 29..34;
 /// substream) channel by channel against the substreams decoded alone; DTS against FFmpeg's dca decoder: SNR
 /// 114.43 dB or better, the 14-bit little-endian copy alike; ALAC through Media Foundation bit-exact against
 /// the WAV and FLAC fixtures it was made from and against FFmpeg's decoding).
-const S64_WHOLE: [(u64, u64); 34] = [
+const S64_WHOLE: [(u64, u64); 36] = [
     (2000, 0x182d_05cd_a0ea_6ba5),
     (2000, 0x34e6_af56_8bdf_00a5),
     (2756, 0xe71b_5453_38dc_e105),
@@ -1171,6 +1181,8 @@ const S64_WHOLE: [(u64, u64); 34] = [
     (2000, 0x34e6_af56_8bdf_00a5),
     (2756, 0xe71b_5453_38dc_e105),
     (17640, 0x9062_ffa2_50fa_0765),
+    (5, 0x8fe9_99d1_6a2b_e94f),
+    (2, 0x030a_97a4_444a_13f5),
 ];
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1248,6 +1260,36 @@ fn run_sound(file: &[u8], forget: bool) -> Result<SoundRun, String> {
         return Err("LEAK-like failure: the pipeline after a seek".into());
     }
     Ok(SoundRun { frames, hash })
+}
+
+#[test]
+fn aiff_checks_the_declared_extents_before_playback() {
+    use crate::sound::Track;
+    let open = |d: &[u8]| Track::open(Box::new(Cursor::new(d.to_vec())));
+    for (file, rate, bits) in [(AIFF, 8000, 8), (AIFC, 44100, 16)] {
+        let info = open(file).unwrap().info;
+        assert_eq!((info.rate, info.bits), (rate, bits));
+        for cut in 0..file.len() {
+            assert!(open(&file[..cut]).is_err(), "truncated at {cut}");
+        }
+    }
+    // The file still holds all its bytes, but a size, the frame count or the data offset disagrees.
+    for (at, value) in [(4, 51u32), (16, 17), (22, 6), (42, 7), (42, 12), (42, u32::MAX), (46, 6)] {
+        let mut d = AIFF.to_vec();
+        d[at..at + 4].copy_from_slice(&value.to_be_bytes());
+        assert!(open(&d).is_err(), "field at {at} set to {value}");
+    }
+    for (at, value) in [(20, 0u16), (26, 0), (28, 0), (28, 0x7fff), (28, 0xc00b), (30, 0)] {
+        let mut d = AIFF.to_vec();
+        d[at..at + 2].copy_from_slice(&value.to_be_bytes());
+        assert!(open(&d).is_err(), "field at {at} set to {value}");
+    }
+    let mut d = AIFC.to_vec();
+    d[78] = 4; // the compression name would run past COMM
+    assert!(open(&d).is_err());
+    d[78] = 3;
+    d[74..78].copy_from_slice(b"ulaw");
+    assert!(open(&d).is_err());
 }
 
 #[test]

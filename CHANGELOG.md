@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- AIFF and uncompressed AIFF-C sound files are read, played and searched without FFmpeg. Contributed by [@ccsdsg2001](https://github.com/ccsdsg2001) in [#7](https://github.com/crisptech/reelport/pull/7).
+
 ## 2026-12-26: reelport 0.1.0, the first release: a media library with its own readers and decoders
 
 - Plays video and sound on Windows, and on Linux without a window of its own, with a C interface and a Python package.
