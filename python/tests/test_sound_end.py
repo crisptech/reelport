@@ -15,6 +15,7 @@ FX = ROOT / "reelport" / "fixtures"
 
 @pytest.mark.parametrize("name", ["s64.flac", "s64.wav", "s64.ogg"])
 @pytest.mark.parametrize("hidden", [True, False])
+@pytest.mark.sound_output
 def test_a_sound_file_ends(name, hidden):
     with rp.Player(FX / name, muted=True, hidden=hidden) as p:
         assert p.wait_state(rp.State.PLAYING, timeout=10) == rp.State.PLAYING

@@ -277,7 +277,7 @@ def _slow():
         srv.server_close()
 
 
-@pytest.mark.parametrize("name,sound", [("b64.mp4", False), ("t64.mkv", False), ("s64.flac", True)])
+@pytest.mark.parametrize("name,sound", [("b64.mp4", False), ("t64.mkv", False), pytest.param("s64.flac", True, marks=pytest.mark.sound_output)])
 def test_opening_never_waits_for_the_servers_answer(name, sound):
     with _slow() as base:
         t0 = time.perf_counter()

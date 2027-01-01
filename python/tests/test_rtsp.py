@@ -225,6 +225,7 @@ def errors(evs: list[rp.Event]) -> list[tuple[int, str]]:
 
 
 @pytest.mark.parametrize("udp", [False, True])
+@pytest.mark.sound_output
 def test_a_g711_camera_plays_live_over_tcp_and_over_udp_when_tcp_is_refused(camera, udp):
     cam = camera(udp_only=udp)
     with rp.Player(cam.url, muted=True, hidden=True) as p:
@@ -240,6 +241,7 @@ def test_a_g711_camera_plays_live_over_tcp_and_over_udp_when_tcp_is_refused(came
     assert kinds == ([True, False] if udp else [True]), cam.transports
 
 
+@pytest.mark.sound_output
 def test_a_camera_that_asks_for_a_password_says_so_and_plays_with_the_right_one_by_digest(camera):
     cam = camera(auth="digest")
     with rp.Player(cam.url, muted=True, hidden=True) as p:
@@ -268,6 +270,7 @@ def test_a_camera_that_asks_for_a_password_says_so_and_plays_with_the_right_one_
         assert state == rp.State.PLAYING and PASSWORD not in repr(st), errors(evs)
 
 
+@pytest.mark.sound_output
 def test_basic_only_with_the_users_consent(camera):
     cam = camera(auth="basic")
     with rp.Player(cam.url, muted=True, hidden=True, credentials=(USER, PASSWORD)) as p:

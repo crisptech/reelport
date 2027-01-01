@@ -102,6 +102,7 @@ def test_black_white_and_grey_have_no_colour(stage):
         assert (y[:, 32:64] == 940).all()
 
 
+@pytest.mark.graphics_card
 def test_brighter_than_the_top_stays_at_the_top():
     with st.Stage(W, H) as s:
         s.draw([st.Layer(s.still(np.full((H, W, 4), 4, np.float32)), 0, FIT)])

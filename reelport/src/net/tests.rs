@@ -624,13 +624,15 @@ fn mutation_case(url: &str, seed: u64) -> Result<(), String> {
     Ok(())
 }
 
-/// (cases, panics, hangs, errors) over `cases` mutated answers, 8 cases at a time, each given 40 s.
+/// (cases, panics, hangs, errors) over `cases` mutated answers, 8 cases at a time, each given what every try may wait (an answer
+/// that says it is chunked and isn't keeps Windows waiting for the rest until the time is up) and 20 s more.
 fn mutation_loop(cases: u64, plant: bool) -> (u64, u64, u64, u64) {
     let data = pattern(350_000);
     let s = serve(move |r| {
         let n: u64 = r.path.trim_start_matches("/case/").parse().unwrap_or(0);
         Reply::Body(data.clone(), mutation_opts(n, plant))
     });
+    let limit = Duration::from_millis(TIMEOUTS.3 as u64) * (TRIES + 1) + RETRY_WAIT * ((1 << TRIES) - 1) + Duration::from_secs(20);
     let (mut panics, mut hangs, mut errors) = (0, 0, 0);
     for batch in (0..cases).collect::<Vec<_>>().chunks(8) {
         let runs: Vec<_> = batch
@@ -646,13 +648,13 @@ fn mutation_loop(cases: u64, plant: bool) -> (u64, u64, u64, u64) {
             })
             .collect();
         for (rx, n) in runs.into_iter().zip(batch) {
-            match rx.recv_timeout(Duration::from_secs(40)) {
+            match rx.recv_timeout(limit) {
                 Ok(Ok(Ok(()))) => {}
                 Ok(Ok(Err(_))) => errors += 1,
                 Ok(Err(_)) => panics += 1,
                 Err(_) => {
                     hangs += 1;
-                    println!("no end in 40 s: case {n}");
+                    println!("no end in {limit:?}: case {n}");
                 }
             }
         }

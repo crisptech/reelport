@@ -71,16 +71,8 @@ jobs:
         run: cargo build --release -p reelport
       - if: ${{ !cancelled() }}
         run: python -m pip install pytest numpy
-      # a sound output that plays to nobody: GitHub's Linux machines have no sound server
-      - if: ${{ !cancelled() && runner.os == 'Linux' }}
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq pulseaudio pulseaudio-utils
-          pulseaudio --start --exit-idle-time=-1
-          pactl load-module module-null-sink sink_name=silent
-          pactl set-default-sink silent
       - if: ${{ !cancelled() }}
-        run: python -m pytest -q --tb=short tests
+        run: python -m pytest -q --tb=short -rs tests
         working-directory: reelport/python
 
   wheel:

@@ -114,6 +114,7 @@ def test_mp4_chapters_from_the_chapter_track():
         assert [t.name for t in p.tracks() if t.kind == rp.TrackKind.SOUND] == ["Main tone", "Second tone"]
 
 
+@pytest.mark.sound_output
 def test_a_sound_file_plays_and_refuses_what_needs_a_picture():
     with player(SOUND) as p:
         assert p.wait_state(rp.State.PLAYING) == rp.State.PLAYING
@@ -214,6 +215,7 @@ def test_speed_moves_the_clock_at_that_speed():
         assert 1.8 < rate < 2.2, rate
 
 
+@pytest.mark.sound_output
 def test_sound_track_selection():
     with player() as p:
         assert p.wait_state(rp.State.PLAYING) == rp.State.PLAYING
@@ -286,6 +288,7 @@ def test_snapshot_matches_the_decoded_frame():
 
 
 @windows
+@pytest.mark.sound_output
 def test_load_keeps_the_window():
     with player(B64) as p:
         hwnd = p.window
@@ -457,6 +460,7 @@ def test_adopt_takes_over_a_session_opened_through_the_dll():
         rp.Player.adopt(h)  # the control: a closed handle is refused
 
 
+@pytest.mark.sound_output
 def test_sound_outputs_and_switching():
     devs = rp.devices()
     assert sum(d["default"] for d in devs) <= 1
@@ -701,6 +705,7 @@ def test_the_visualizer_needs_attaching_and_checks_its_arguments():
 
 
 @windows
+@pytest.mark.sound_output
 def test_the_visualizer_shows_a_sine_in_its_band_and_draws_only_while_playing_and_visible(tmp_path):
     wav = sine_wav(tmp_path / "sine1k.wav", 1000.0)
     win = HostWindow()

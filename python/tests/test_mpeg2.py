@@ -61,6 +61,7 @@ def no_ffmpeg():
 
 
 @needs_mpeg2_card
+@pytest.mark.graphics_card
 def test_mpeg2_plays_on_the_graphics_card_without_ffmpeg():
     for path in [INTERLACED, *PROGRESSIVE]:
         v = next(t for t in rp.probe(path)["tracks"] if t["kind"] == "video")

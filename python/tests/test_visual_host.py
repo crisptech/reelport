@@ -53,6 +53,7 @@ def inked(frame: tuple[int, int, bytes], x: int, y: int) -> bool:
     return max(abs(a - b) for a, b in zip(pixel(frame, x, y), BAR)) < 90 and pixel(frame, x, y)[2] < 100
 
 
+@pytest.mark.sound_output
 def test_the_frames_come_at_the_size_given_and_show_what_plays(play):
     p = play(1000.0)
     f = p.visual_snapshot()
@@ -73,6 +74,7 @@ def test_the_frames_come_at_the_size_given_and_show_what_plays(play):
     assert f[:2] == (W, H) and sum(inked(f, x, y) for x in range(0, W, 4) for y in range(0, H, 4)) > 100
 
 
+@pytest.mark.sound_output
 def test_the_meters_show_each_channel(play):
     p = play(1000.0, left=0.5, right=0.01)
     p.visual_style(rp.Visual.LEVELS)
@@ -83,6 +85,7 @@ def test_the_meters_show_each_channel(play):
     assert upper > 1.8 * lower > 0, (upper, lower)
 
 
+@pytest.mark.sound_output
 def test_at_most_60_a_second_and_none_that_nobody_asks_for(play):
     p = play()
     t, n = time.monotonic(), 0

@@ -144,6 +144,7 @@ def test_the_interface_knows_radio():
     assert rp.EventKind.METADATA == 9 and rp.Code.PLAYLIST == -14
 
 
+@pytest.mark.sound_output
 def test_a_radio_address_plays_muted_with_its_titles_in_order(station):
     events: list[rp.Event] = []
     with rp.Player(station.url, muted=True, hidden=True) as p:
@@ -179,6 +180,7 @@ def test_a_radio_address_plays_muted_with_its_titles_in_order(station):
     assert file_probe["live"] is False and "radio" not in file_probe
 
 
+@pytest.mark.sound_output
 def test_a_stalled_station_come_back_does_not_break_up(station):
     # silent for 2.5 s, then its sound comes at the pace it is played, nothing kept back: a little is waited for before
     # the sound goes on, so it isn't cut up at every packet a few ms late (before: 4 stalls)
@@ -197,6 +199,7 @@ def test_a_stalled_station_come_back_does_not_break_up(station):
 
 
 @pytest.mark.parametrize("cut", [1, 57, 150])
+@pytest.mark.sound_output
 def test_a_station_joined_in_the_middle_of_a_frame_plays(cut):
     """A real station's listener gets the stream from wherever its buffer is, mostly not at a frame's start: it
     plays from the first whole frame. The control: a stream with no frame in it is refused."""
