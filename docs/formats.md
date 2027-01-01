@@ -7,7 +7,10 @@ Video decoders are in [video.md](video.md), web and network streams in [streams.
 reelport reads and decodes sound itself:
 
 - **Files**: WAV (RIFF, RF64 and BW64; PCM of 8, 16, 24 and 32 bits, 32- and 64-bit floats, WAVE_FORMAT_EXTENSIBLE
-  with its channel mask), native FLAC (with or without an ID3 tag in front), Ogg (RFC 3533: pages checked by their
+  with its channel mask), [AIFF](https://mmsp.ece.mcgill.ca/Documents/AudioFormats/AIFF/Docs/AIFF-1.3.pdf)
+  and uncompressed [AIFF-C](https://mmsp.ece.mcgill.ca/Documents/AudioFormats/AIFF/Docs/AIFF-C.9.26.91.pdf)
+  (signed PCM of 1 to 32 bits, including little-endian `sowt`, and 32- and 64-bit big-endian floats),
+  native FLAC (with or without an ID3 tag in front), Ogg (RFC 3533: pages checked by their
   CRC, packets across pages, damaged pages skipped, seeking by bisection on the granule position) with Vorbis, FLAC or
   Opus (RFC 7845: pre-skip, end trimming by the last granule position, output gain, seeking 80 ms early), MP3, MP2 and
   MP1, ADTS AAC, AC-3, E-AC-3 and DTS files, and the sound tracks of Matroska/WebM (FLAC, Vorbis, Opus, PCM, AAC, MP3,
@@ -42,7 +45,7 @@ reelport reads and decodes sound itself:
   (flat to 0.01 dB up to 20 kHz between 44.1 and 48 kHz, aliases below -90 dB), then written into the WASAPI
   stream that is the clock: pictures follow the sound device. The device's own format is used and never
   changed. A file with no sound reelport decodes plays against silence.
-- **Sound files** (WAV, FLAC, Ogg, MP3, ADTS AAC, and Matroska, WebM or MP4 files with sound and no video, .m4a
+- **Sound files** (WAV, AIFF, AIFF-C, FLAC, Ogg, MP3, ADTS AAC, and Matroska, WebM or MP4 files with sound and no video, .m4a
   among them) play without a graphics device: the window opens and the sound starts about 30 to 40 ms after
   `rp_quickstart`.
 
