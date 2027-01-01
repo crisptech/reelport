@@ -1,4 +1,5 @@
-//! Files that are a run of self-framed sound frames: MPEG audio layer 3 (`.mp3`) and ADTS AAC (`.aac`).
+//! Files that are a run of self-framed sound frames: MPEG audio layer 3 (`.mp3`), layers I and II (`.mp2`,
+//! `.mp1`, `.mpa`) and ADTS AAC (`.aac`).
 //!
 //! The documents (ISO/IEC 11172-3, 13818-3 and 13818-7, the LAME tag and Fraunhofer's VBRI header) are not
 //! at hand: the layouts here were inferred black-box from files FFmpeg writes (libmp3lame, libshine, its aac
@@ -12,7 +13,9 @@
 //!   Xing or Info tag (or a VBRI header) is not audio: its frame count gives the duration, its table of
 //!   contents a seek point for long jumps, and a LAME-style extension (its CRC checked) the encoder delay and
 //!   padding, which are taken off as FFmpeg does (the start loses delay + 529 decoder samples, the end
-//!   padding - 529). Layer 3 only (MPEG-1, MPEG-2 and MPEG-2.5).
+//!   padding - 529). Layer 3 of MPEG-1, MPEG-2 and MPEG-2.5.
+//! - MP2 and MP1: the same framing for layers II and I of MPEG-1 and MPEG-2 (MPEG-2.5 has no such layers), with
+//!   no tag frame and no delay taken off; the sizes and bit rates were checked against ffprobe's packets.
 //! - ADTS: the 7-octet header (9 with its CRC), one raw_data_block per frame. Every frame is played (ADTS has
 //!   no place for an encoder delay; FFmpeg plays them all too).
 //!
@@ -21,7 +24,7 @@
 //! and positions then count from where they land). A file with no frame count (every ADTS file, MP3 without a
 //! Xing, Info or VBRI header) is indexed at open, up to `OPEN_SCAN` octets, which gives its duration (the
 //! frames' sizes differ, so the first frame's size says little); a longer one is estimated from the average
-//! frame size of that part.
+//! frame size of that part. A web address isn't indexed at open (`super::quick_open`): its length is estimated.
 
 use super::{Result, Source};
 use std::io::SeekFrom;
@@ -36,6 +39,8 @@ pub const MP3_DECODER_DELAY: u64 = 529;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Mp3,
+    /// MPEG audio layer I or II (`.mp2`, `.mp1`, `.mpa`): no tag frame, no encoder delay.
+    Mp2,
     Adts,
 }
 
@@ -58,11 +63,27 @@ pub struct Mp3Header {
 
 const BITRATES_V1_L3: [u32; 15] = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
 const BITRATES_V2_L3: [u32; 15] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
+// layers I and II (checked against ffprobe's bit_rate and packet sizes on FFmpeg's mp2 and mp1-made files at every
+// index: tests::mp2_headers_and_sizes and Latheport work\m12\mp2check12c1b.py); MPEG-2's layer II is layer 3's
+const BITRATES_V1_L1: [u32; 15] = [0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448];
+const BITRATES_V1_L2: [u32; 15] = [0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384];
+const BITRATES_V2_L1: [u32; 15] = [0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256];
 const RATES_V1: [u32; 3] = [44100, 48000, 32000];
 
 /// Parses an MPEG audio frame header; None when the octets are not a layer 3 header this reader takes (free
 /// format, the reserved values, and layers 1 and 2 included).
 pub fn mp3_header(h: &[u8]) -> Option<Mp3Header> {
+    mpa_header(h).filter(|h| h.layer == 3)
+}
+
+/// A layer I or II (MP1, MP2) frame header; None for layer 3 and what `mpa_header` refuses.
+pub fn mp2_header(h: &[u8]) -> Option<Mp3Header> {
+    mpa_header(h).filter(|h| h.layer != 3)
+}
+
+/// Parses an MPEG audio frame header of any layer (MPEG-2.5 with layer 3 only); None for free format and the
+/// reserved values.
+pub fn mpa_header(h: &[u8]) -> Option<Mp3Header> {
     if h.len() < 4 || h[0] != 0xFF || h[1] & 0xE0 != 0xE0 {
         return None;
     }
@@ -78,7 +99,7 @@ pub fn mp3_header(h: &[u8]) -> Option<Mp3Header> {
         3 => 1,
         _ => return None,
     };
-    if layer != 3 {
+    if layer != 3 && version == 25 {
         return None;
     }
     let crc = h[1] & 1 == 0;
@@ -87,12 +108,24 @@ pub fn mp3_header(h: &[u8]) -> Option<Mp3Header> {
     if bi == 0 || bi == 15 || ri == 3 {
         return None;
     }
-    let bitrate = if version == 1 { BITRATES_V1_L3[bi] } else { BITRATES_V2_L3[bi] };
+    let bitrate = match (version == 1, layer) {
+        (true, 1) => BITRATES_V1_L1[bi],
+        (true, 2) => BITRATES_V1_L2[bi],
+        (true, _) => BITRATES_V1_L3[bi],
+        (false, 1) => BITRATES_V2_L1[bi],
+        (false, _) => BITRATES_V2_L3[bi],
+    };
     let rate = RATES_V1[ri] / if version == 1 { 1 } else if version == 2 { 2 } else { 4 };
     let padding = h[2] & 2 != 0;
     let channels = if h[3] >> 6 == 3 { 1 } else { 2 };
-    let samples = if version == 1 { 1152 } else { 576 };
-    let size = (samples / 8 * bitrate * 1000 / rate) as usize + padding as usize;
+    let samples = match layer {
+        1 => 384,
+        2 => 1152,
+        _ if version == 1 => 1152,
+        _ => 576,
+    };
+    // layer I counts in slots of 4 octets (its padding is one slot)
+    let size = if layer == 1 { (12 * bitrate * 1000 / rate) as usize * 4 + 4 * padding as usize } else { (samples / 8 * bitrate * 1000 / rate) as usize + padding as usize };
     Some(Mp3Header { version, layer, crc, bitrate, rate, padding, channels, size, samples })
 }
 
@@ -297,6 +330,7 @@ enum Header {
 fn header(kind: Kind, h: &[u8]) -> Option<Header> {
     match kind {
         Kind::Mp3 => mp3_header(h).map(Header::Mp3),
+        Kind::Mp2 => mp2_header(h).map(Header::Mp3),
         Kind::Adts => adts_header(h).map(Header::Adts),
     }
 }
@@ -344,6 +378,9 @@ impl Frames {
         if mp3_header(head).is_some() {
             return Some(Kind::Mp3);
         }
+        if mp2_header(head).is_some() {
+            return Some(Kind::Mp2);
+        }
         None
     }
 
@@ -379,6 +416,7 @@ impl Frames {
         let Some((first_at, first)) = f.sync(file, at, SYNC_WINDOW)? else {
             return Err(match kind {
                 Kind::Mp3 => "not an MP3 file reelport reads (no MPEG audio layer 3 frames found)".into(),
+                Kind::Mp2 => "not an MP2 file reelport reads (no MPEG audio layer I or II frames found)".into(),
                 Kind::Adts => "not an ADTS AAC file (no ADTS frames found)".into(),
             });
         };
@@ -391,7 +429,8 @@ impl Frames {
                 f.spf = m.samples;
                 let mut frame = vec![0u8; m.size];
                 let n = read_at(file, first_at, &mut frame)?;
-                if let Some(t) = tag(&frame[..n], &m) {
+                // Xing, Info and VBRI tags are layer 3 frames
+                if let Some(t) = tag(&frame[..n], &m).filter(|_| m.layer == 3) {
                     // the tag's frame is not audio
                     f.start = first_at + m.size as u64;
                     let frames = t.frames;
@@ -412,7 +451,8 @@ impl Frames {
                 }
                 f.rate = a.rate;
                 f.channels = match a.channel_config {
-                    0 => return Err("ADTS AAC with its channels in a program config element is not supported".into()),
+                    // (the first frame's program config element says: Track::open_frames)
+                    0 => 0,
                     7 => 8,
                     c @ 1..=6 => c as u32,
                     c => return Err(format!("ADTS AAC channel configuration {c} is not supported")),
@@ -422,7 +462,7 @@ impl Frames {
             }
         }
         f.index.push(f.start);
-        if f.total.is_none() && f.extend_index(file, u64::MAX, OPEN_SCAN)? {
+        if f.total.is_none() && !super::quick() && f.extend_index(file, u64::MAX, OPEN_SCAN)? {
             f.counted = Some(f.index.len() as u64);
         }
         Ok(f)
@@ -498,6 +538,14 @@ impl Frames {
             pos += lim as u64;
         }
         Ok(None)
+    }
+
+    /// The MPEG audio layer of the frames (1, 2 or 3; 0 for ADTS).
+    pub fn layer(&self) -> u8 {
+        match self.first {
+            Header::Mp3(m) => m.layer,
+            Header::Adts(_) => 0,
+        }
     }
 
     /// The frame number of the frame at index slot `i`.
@@ -651,6 +699,49 @@ pub mod tests {
         }
     }
 
+    /// Layers I and II: the frames of FFmpeg's mp2 encoder and Windows' MPEG-2 audio encoder (the s64 MP2 and MP1
+    /// fixtures), sizes as ffprobe's packets give them.
+    #[test]
+    fn mp2_headers_and_sizes() {
+        // MPEG-1 layer II 48 kHz 128 kbit/s stereo: 144 x 128000 / 48000 = 384 octets, 385 padded, 1152 samples
+        let h = mp2_header(&[0xFF, 0xFD, 0x84, 0x04]).unwrap();
+        assert_eq!((h.version, h.layer, h.bitrate, h.rate, h.channels, h.size, h.samples, h.crc), (1, 2, 128, 48000, 2, 384, 1152, false));
+        assert_eq!(mp2_header(&[0xFF, 0xFD, 0x86, 0x04]).unwrap().size, 385);
+        assert_eq!(mp2_header(&[0xFF, 0xFC, 0xE4, 0x04]).unwrap().bitrate, 384, "layer II's top rate, with a CRC");
+        assert!(mp2_header(&[0xFF, 0xFC, 0xE4, 0x04]).unwrap().crc);
+        // MPEG-1 layer I 44.1 kHz 192 kbit/s: slots of 4 octets, floor(12 x 192000 / 44100) x 4 = 208, 212 padded
+        let h = mp2_header(&[0xFF, 0xFF, 0x60, 0x04]).unwrap();
+        assert_eq!((h.layer, h.bitrate, h.size, h.samples), (1, 192, 208, 384));
+        assert_eq!(mp2_header(&[0xFF, 0xFF, 0x62, 0x04]).unwrap().size, 212);
+        assert_eq!(mp2_header(&[0xFF, 0xFF, 0xE4, 0x04]).unwrap().size, 448, "448 kbit/s at 48 kHz");
+        // MPEG-2 layer II 24 kHz 32 kbit/s mono (layer 3's table, 144 not 72): 192 octets, 1152 samples
+        let h = mp2_header(&[0xFF, 0xF5, 0x44, 0xC4]).unwrap();
+        assert_eq!((h.version, h.layer, h.bitrate, h.rate, h.channels, h.size, h.samples), (2, 2, 32, 24000, 1, 192, 1152));
+        // MPEG-2 layer I 16 kHz 32 kbit/s: its own table, floor(12 x 32000 / 16000) x 4 = 96
+        let h = mp2_header(&[0xFF, 0xF7, 0x18, 0xC4]).unwrap();
+        assert_eq!((h.version, h.layer, h.bitrate, h.rate, h.size, h.samples), (2, 1, 32, 16000, 96, 384));
+        assert_eq!(mp2_header(&[0xFF, 0xF7, 0xE4, 0x04]).unwrap().bitrate, 256);
+        // MPEG-2.5 layer II, layer 3, free format and the reserved values: not MP2
+        for b in [[0xFF, 0xE5, 0x44, 0], [0xFF, 0xFB, 0x90, 0x64], [0xFF, 0xFD, 0x04, 0], [0xFF, 0xFD, 0xF4, 0], [0xFF, 0xFD, 0x8C, 0], [0xFF, 0xF9, 0x84, 0]] {
+            assert!(mp2_header(&b).is_none(), "{b:02x?}");
+        }
+        // and layers I and II are not MP3
+        assert!(mp3_header(&[0xFF, 0xFD, 0x84, 0x04]).is_none() && mp3_header(&[0xFF, 0xFF, 0x60, 0x04]).is_none());
+        // the fixtures: every frame's header agrees with the next one's place, to the file's end
+        for (name, layer, n) in [("s64.mp2", 2, 11), ("s64-mono.mp2", 2, 6), ("s64-l1.mp2", 1, 29), ("s64-dual.mp2", 2, 11)] {
+            let d = std::fs::read(format!("{}/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+            let (mut at, mut frames) = (0, 0);
+            while at < d.len() {
+                let h = mp2_header(&d[at..]).unwrap_or_else(|| panic!("{name}: no header at {at}"));
+                assert_eq!(h.layer, layer, "{name}");
+                at += h.size;
+                frames += 1;
+            }
+            assert_eq!((at, frames), (d.len(), n), "{name}");
+            assert_eq!(Frames::sniff(&d), Some(Kind::Mp2), "{name}");
+        }
+    }
+
     #[test]
     fn adts_headers() {
         // FFmpeg's: AAC-LC 44.1 kHz stereo, no CRC, 377 octets
@@ -691,6 +782,41 @@ pub mod tests {
         let mut g = Frames::open(&mut Cursor::new(adts_file(&sizes)), Kind::Adts).unwrap();
         g.counted = None;
         assert!((g.duration() - 320.0 * 1024.0 / 44100.0).abs() < 0.05, "estimate {}", g.duration());
+    }
+
+    /// A web address's sound (super::quick_open) isn't counted at open: of a stream of 320 ADTS frames, only what
+    /// the first frame needs is read (the control, the same stream opened normally, reads all of it and counts 320).
+    #[test]
+    fn a_quick_open_reads_the_start_only_and_estimates_the_length() {
+        struct Counting(Cursor<Vec<u8>>, u64);
+        impl std::io::Read for Counting {
+            fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.0.read(b)?;
+                self.1 += n as u64;
+                Ok(n)
+            }
+        }
+        impl std::io::Seek for Counting {
+            fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+                self.0.seek(to)
+            }
+        }
+        let sizes: Vec<usize> = vec![2000; 320]; // 640 KB: well past the 64 KB the first frame is looked for in
+        let len = adts_file(&sizes).len() as u64;
+        let mut normal = Counting(Cursor::new(adts_file(&sizes)), 0);
+        let f = Frames::open(&mut normal, Kind::Adts).unwrap();
+        assert_eq!(f.counted, Some(320));
+        assert!(normal.1 >= len - 2000, "{} of {len}", normal.1);
+        let mut quick = Counting(Cursor::new(adts_file(&sizes)), 0);
+        let g = {
+            let _q = super::super::quick_open(true);
+            Frames::open(&mut quick, Kind::Adts).unwrap()
+        };
+        assert_eq!(g.counted, None);
+        assert!(quick.1 < len / 4, "{} of {len}", quick.1);
+        assert!((g.duration() - 320.0 * 1024.0 / 44100.0).abs() < 0.05, "estimate {}", g.duration());
+        // the guard is gone: the next open counts again
+        assert!(!super::super::quick());
     }
 
     /// An MP3 file of CBR frames (silence-sized, contents zero) with a Xing/Info tag frame first.

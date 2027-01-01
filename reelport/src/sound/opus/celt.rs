@@ -4,6 +4,10 @@
 //! (intensity, mid/side angles, dual stereo), anti-collapse, denormalisation, the inverse MDCT with its
 //! overlap, the pitch post-filter and de-emphasis. A lost frame is concealed with shaped noise from the last
 //! energies (the simplest conforming concealment; 4.4 leaves the method to the decoder).
+//!
+//! The heaviest steps have a plain path and an AVX2 one, chosen when the processor has it. The AVX2 path does
+//! the same additions and multiplications in the same order (no fused multiply-add), several at a time, so both
+//! give the same bits, which tests check.
 
 use super::range::{ilog, Dec as Ec, BITRES};
 use super::tables::*;
@@ -83,15 +87,37 @@ fn bitexact_log2tan(isin: i32, icos: i32) -> i32 {
 // ---- the inverse FFT and MDCT ----
 
 #[derive(Clone, Copy, Default)]
+#[repr(C)]
 struct Cpx {
     r: f32,
     i: f32,
 }
 
+fn have_avx2() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx2")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// One radix-p pass over blocks of p*m values.
+struct Stage {
+    p: usize,
+    m: usize,
+    /// The twiddle of input k (1..p) of output u + q*m: at (q*(p-1) + k-1)*m + u.
+    tw: Vec<Cpx>,
+}
+
 struct Fft {
     n: usize,
-    factors: Vec<(usize, usize)>,
-    tw: Vec<Cpx>,
+    /// The passes, the one over single values first.
+    stages: Vec<Stage>,
+    /// Where the first input of each block of the first pass lies (its others follow n/p apart).
+    first: Vec<u16>,
 }
 
 impl Fft {
@@ -104,160 +130,465 @@ impl Fft {
                 factors.push((p, m));
             }
         }
-        let tw = (0..n)
+        let root: Vec<Cpx> = (0..n)
             .map(|k| {
                 let ph = 2.0 * std::f64::consts::PI * k as f64 / n as f64;
                 Cpx { r: ph.cos() as f32, i: ph.sin() as f32 }
             })
             .collect();
-        Fft { n, factors, tw }
-    }
-
-    /// The unscaled inverse DFT (exponent +2 pi i nk / n).
-    fn inverse(&self, input: &[Cpx], out: &mut [Cpx]) {
-        self.work(out, input, 0, 1, 0);
-    }
-
-    fn work(&self, out: &mut [Cpx], input: &[Cpx], at: usize, fstride: usize, stage: usize) {
-        let (p, m) = self.factors[stage];
-        if m == 1 {
+        let mut stages = Vec::new();
+        let mut fstride = 1usize;
+        for &(p, m) in &factors {
+            let mut tw = Vec::with_capacity((p - 1) * p * m);
             for q in 0..p {
-                out[q] = input[at + q * fstride];
-            }
-        } else {
-            for q in 0..p {
-                self.work(&mut out[q * m..(q + 1) * m], input, at + q * fstride, fstride * p, stage + 1);
-            }
-        }
-        // generic radix-p butterflies with twiddles
-        let n = self.n;
-        let mut scratch = [Cpx::default(); 5];
-        for u in 0..m {
-            for q in 0..p {
-                scratch[q] = out[u + q * m];
-            }
-            for q1 in 0..p {
-                let k = u + q1 * m;
-                let mut acc = scratch[0];
-                let mut tw = 0usize;
-                for s in scratch.iter().take(p).skip(1) {
-                    tw += fstride * k;
-                    tw %= n;
-                    let t = self.tw[tw];
-                    acc.r += s.r * t.r - s.i * t.i;
-                    acc.i += s.r * t.i + s.i * t.r;
+                for k in 1..p {
+                    tw.extend((0..m).map(|u| root[k * fstride * (u + q * m) % n]));
                 }
-                out[k] = acc;
+            }
+            stages.push(Stage { p, m, tw });
+            fstride *= p;
+        }
+        stages.reverse();
+        // decimation in time: the blocks of the first pass, in the order they lie in the output
+        let mut first = vec![0u16];
+        let mut fstride = 1usize;
+        for &(p, _) in &factors[..factors.len() - 1] {
+            first = first.iter().flat_map(|&at| (0..p).map(move |q| at + (q * fstride) as u16)).collect();
+            fstride *= p;
+        }
+        assert!(first.iter().all(|&at| (at as usize) < n / stages[0].p));
+        Fft { n, stages, first }
+    }
+
+    /// The unscaled inverse DFT (exponent +2 pi i nk / n). `avx2` only where the processor has it.
+    fn inverse(&self, input: &[Cpx], out: &mut [Cpx], avx2: bool) {
+        let (input, out) = (&input[..self.n], &mut out[..self.n]);
+        #[cfg(target_arch = "x86_64")]
+        if avx2 {
+            // SAFETY: `avx2` is only set when the processor has it; both slices are n long
+            unsafe { avx2::fft(self, input, out) };
+            return;
+        }
+        let leaf = &self.stages[0];
+        let stride = self.n / leaf.p;
+        for (block, &at) in out.chunks_exact_mut(leaf.p).zip(&self.first) {
+            let mut v = [Cpx::default(); 5];
+            for q in 0..leaf.p {
+                v[q] = input[at as usize + q * stride];
+            }
+            butterfly(leaf, &v, 0, block);
+        }
+        for st in &self.stages[1..] {
+            for block in out.chunks_exact_mut(st.p * st.m) {
+                for u in 0..st.m {
+                    let mut v = [Cpx::default(); 5];
+                    for q in 0..st.p {
+                        v[q] = block[u + q * st.m];
+                    }
+                    butterfly(st, &v, u, block);
+                }
             }
         }
     }
 }
 
+/// The generic radix-p butterfly with twiddles: outputs u + q*m of a block from the p inputs `v`.
+#[inline]
+fn butterfly(st: &Stage, v: &[Cpx; 5], u: usize, block: &mut [Cpx]) {
+    for q in 0..st.p {
+        let mut acc = v[0];
+        for k in 1..st.p {
+            let (s, t) = (v[k], st.tw[(q * (st.p - 1) + k - 1) * st.m + u]);
+            acc.r += s.r * t.r - s.i * t.i;
+            acc.i += s.r * t.i + s.i * t.r;
+        }
+        block[u + q * st.m] = acc;
+    }
+}
+
+/// The most values the longest inverse MDCT has in a half (N/2) and its FFT (N/4).
+const MAX_N2: usize = 960;
+const MAX_N4: usize = 480;
+
 struct Mdct {
+    avx2: bool,
     n: usize,
     fft: [Fft; 4],
-    trig: Vec<f32>,
+    /// Per shift the pre- and post-twiddle of value i: (t[i << shift], t[(n4 - i) << shift]).
+    tw: [Vec<Cpx>; 4],
+    f2: [Cpx; MAX_N4],
+    f: [Cpx; MAX_N4],
+    g: [f32; MAX_N2],
 }
 
 impl Mdct {
     fn new() -> Mdct {
         let n = 1920usize;
-        let trig = (0..=n / 4).map(|i| ((2.0 * PI * i as f32 / n as f32) as f64).cos() as f32).collect();
-        Mdct { n, fft: [Fft::new(480), Fft::new(240), Fft::new(120), Fft::new(60)], trig }
+        let trig: Vec<f32> = (0..=n / 4).map(|i| ((2.0 * PI * i as f32 / n as f32) as f64).cos() as f32).collect();
+        let tw = std::array::from_fn(|shift| {
+            let n4 = n >> shift >> 2;
+            (0..n4).map(|i| Cpx { r: trig[i << shift], i: trig[(n4 - i) << shift] }).collect()
+        });
+        Mdct { avx2: have_avx2(), n, fft: [Fft::new(480), Fft::new(240), Fft::new(120), Fft::new(60)], tw, f2: [Cpx::default(); MAX_N4], f: [Cpx::default(); MAX_N4], g: [0.0; MAX_N2] }
     }
 
-    /// The inverse MDCT of `input` (read with `stride`) into `out[..]`: `out` starts (N2 - overlap)/2 before
-    /// the first windowed sample, as the reference lays it out; the overlap region is windowed for TDAC.
-    fn backward(&self, input: &[f32], in_at: usize, out: &mut [f32], out_at: usize, shift: usize, stride: usize) {
+    /// The inverse MDCT of `input` (read with `stride`) into `out[out_at..]`, N2 + overlap values as the
+    /// reference lays them out; the overlap region is windowed for TDAC.
+    fn backward(&mut self, input: &[f32], in_at: usize, out: &mut [f32], out_at: usize, shift: usize, stride: usize) {
         let n = self.n >> shift;
         let n2 = n >> 1;
         let n4 = n >> 2;
-        let t = &self.trig;
         let sine = 2.0 * PI * 0.125 / n as f32;
-        let mut f2 = vec![Cpx::default(); n4];
-        let mut f = vec![Cpx::default(); n4];
-        for i in 0..n4 {
-            let x1 = input[in_at + 2 * stride * i];
-            let x2 = input[in_at + stride * (n2 - 1) - 2 * stride * i];
-            let yr = -(x2 * t[i << shift]) + x1 * t[(n4 - i) << shift];
-            let yi = -(x2 * t[(n4 - i) << shift]) - x1 * t[i << shift];
-            f2[i] = Cpx { r: yr - yi * sine, i: yi + yr * sine };
-        }
-        self.fft[shift].inverse(&f2, &mut f);
-        for (i, c) in f.iter_mut().enumerate() {
-            let (re, im) = (c.r, c.i);
-            let yr = re * t[i << shift] - im * t[(n4 - i) << shift];
-            let yi = im * t[i << shift] + re * t[(n4 - i) << shift];
-            *c = Cpx { r: yr - yi * sine, i: yi + yr * sine };
-        }
-        // de-shuffle: flat view of f (re, im interleaved)
-        let flat = |k: usize| -> f32 {
-            let c = f[k >> 1];
-            if k & 1 == 0 {
-                c.r
-            } else {
-                c.i
+        let tw = &self.tw[shift][..n4];
+        let f2 = &mut self.f2[..n4];
+        let input = &input[in_at..in_at + stride * (n2 - 1) + 1];
+        if self.avx2 {
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: `avx2` is only set when the processor has it
+            unsafe {
+                avx2::pre_twiddle(input, stride, tw, sine, f2)
+            };
+        } else {
+            for i in 0..n4 {
+                let x1 = input[2 * stride * i];
+                let x2 = input[stride * (n2 - 1) - 2 * stride * i];
+                let Cpx { r: t0, i: t1 } = tw[i];
+                let yr = -(x2 * t0) + x1 * t1;
+                let yi = -(x2 * t1) - x1 * t0;
+                f2[i] = Cpx { r: yr - yi * sine, i: yi + yr * sine };
             }
-        };
-        let mut g = vec![0f32; n2];
-        for i in 0..n4 {
-            g[2 * i] = -flat(2 * i);
-            g[2 * i + 1] = flat(n2 - 1 - 2 * i);
         }
+        let f = &mut self.f[..n4];
+        self.fft[shift].inverse(f2, f, self.avx2);
+        let g = &mut self.g[..n2];
+        if self.avx2 {
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: `avx2` is only set when the processor has it
+            unsafe {
+                avx2::post_twiddle(f, tw, sine, g)
+            };
+        } else {
+            for (c, t) in f.iter_mut().zip(tw) {
+                let (re, im) = (c.r, c.i);
+                let yr = re * t.r - im * t.i;
+                let yi = im * t.r + re * t.i;
+                *c = Cpx { r: yr - yi * sine, i: yi + yr * sine };
+            }
+            // de-shuffle
+            for i in 0..n4 {
+                g[2 * i] = -f[i].r;
+                g[2 * i + 1] = f[n4 - 1 - i].i;
+            }
+        }
+        // mirror on both sides for TDAC: N2 - overlap values as they are, the overlap at each end windowed
         let w = &WINDOW;
-        // out pointer moved back by (N2 - overlap) / 2
-        let base = out_at as isize - ((n2 - OVERLAP) >> 1) as isize;
-        let o = |k: isize| (base + k) as usize;
-        // mirror on both sides for TDAC
-        {
-            let mut fp1 = n4 as isize - 1;
-            let mut xp1 = n2 as isize - 1;
-            let mut yp1 = n4 as isize - (OVERLAP / 2) as isize;
-            let mut wp1 = 0usize;
-            let mut wp2 = OVERLAP - 1;
-            let mut i = 0;
-            while i < n4 - OVERLAP / 2 {
-                out[o(xp1)] = g[fp1 as usize];
-                xp1 -= 1;
-                fp1 -= 1;
-                i += 1;
+        let half = OVERLAP / 2;
+        let flat = n4 - half;
+        let out = &mut out[out_at..out_at + n2 + OVERLAP];
+        out[OVERLAP..OVERLAP + flat].copy_from_slice(&g[half..n4]);
+        out[OVERLAP + flat..n2].copy_from_slice(&g[n4..n4 + flat]);
+        let (low, high) = out[..OVERLAP].split_at_mut(half);
+        for (j, ((a, b), &x1)) in low.iter_mut().zip(high.iter_mut().rev()).zip(g[..half].iter().rev()).enumerate() {
+            *a += -(w[j] * x1);
+            *b += w[OVERLAP - 1 - j] * x1;
+        }
+        let (low, high) = out[n2..].split_at_mut(half);
+        for (j, ((a, b), &x2)) in high.iter_mut().rev().zip(low.iter_mut()).zip(&g[n2 - half..]).enumerate() {
+            *a = w[j] * x2;
+            *b = w[OVERLAP - 1 - j] * x2;
+        }
+    }
+}
+
+/// The plain paths' steps, several values in a register.
+#[cfg(target_arch = "x86_64")]
+mod avx2 {
+    use super::{Cpx, Fft, Stage, COMB_WIDE, WINDOW};
+    use std::arch::x86_64::*;
+
+    /// (y.r - y.i s, y.i + y.r s), four at once: the sine step of the twiddles.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn rotate(y: __m256, s: __m256) -> __m256 {
+        _mm256_addsub_ps(y, _mm256_mul_ps(_mm256_permute_ps(y, 0b10_11_00_01), s))
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn pre_twiddle(input: &[f32], stride: usize, tw: &[Cpx], sine: f32, f2: &mut [Cpx]) {
+        let n4 = tw.len();
+        let n2 = 2 * n4;
+        assert!(n4.is_multiple_of(4) && f2.len() == n4 && stride >= 1 && input.len() == stride * (n2 - 1) + 1);
+        let s = _mm256_set1_ps(sine);
+        let odd_down = _mm256_setr_epi32(7, 7, 5, 5, 3, 3, 1, 1);
+        // the sign of x2 t[..]: both products of it are taken away
+        let neg = _mm256_set1_ps(-0.0);
+        let x = input.as_ptr();
+        let t = tw.as_ptr() as *const f32;
+        let out = f2.as_mut_ptr() as *mut f32;
+        for i in (0..n4).step_by(4) {
+            // x1 = input[2 stride i] and x2 = input[stride (n2 - 1 - 2 i)], each value twice
+            let (x1, x2) = if stride == 1 {
+                // SAFETY: i + 4 <= n4, so 2 i + 8 <= n2 and n2 - 8 - 2 i >= 0; input holds n2 values
+                (
+                    _mm256_moveldup_ps(_mm256_loadu_ps(x.add(2 * i))),
+                    _mm256_permutevar8x32_ps(_mm256_loadu_ps(x.add(n2 - 8 - 2 * i)), odd_down),
+                )
+            } else {
+                let at = |k: usize| input[stride * k];
+                let (a, b, c, d) = (at(2 * i), at(2 * i + 2), at(2 * i + 4), at(2 * i + 6));
+                let x1 = _mm256_setr_ps(a, a, b, b, c, c, d, d);
+                let (a, b, c, d) = (at(n2 - 1 - 2 * i), at(n2 - 3 - 2 * i), at(n2 - 5 - 2 * i), at(n2 - 7 - 2 * i));
+                (x1, _mm256_setr_ps(a, a, b, b, c, c, d, d))
+            };
+            // SAFETY: i + 4 <= n4 values of tw and f2, 8 octets each
+            let t01 = _mm256_loadu_ps(t.add(2 * i));
+            let t10 = _mm256_permute_ps(t01, 0b10_11_00_01);
+            let p = _mm256_xor_ps(_mm256_mul_ps(x2, t01), neg);
+            let q = _mm256_mul_ps(x1, t10);
+            let y = _mm256_blend_ps(_mm256_add_ps(p, q), _mm256_sub_ps(p, q), 0b1010_1010);
+            _mm256_storeu_ps(out.add(2 * i), rotate(y, s));
+        }
+    }
+
+    /// The post-twiddle of the FFT's output and the de-shuffle into `g` (N2 values).
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn post_twiddle(f: &mut [Cpx], tw: &[Cpx], sine: f32, g: &mut [f32]) {
+        let n4 = tw.len();
+        assert!(n4.is_multiple_of(4) && f.len() == n4 && g.len() == 2 * n4);
+        let s = _mm256_set1_ps(sine);
+        let v = f.as_mut_ptr() as *mut f32;
+        let t = tw.as_ptr() as *const f32;
+        for i in (0..n4).step_by(4) {
+            // SAFETY: i + 4 <= n4 values of f and tw, 8 octets each
+            let y = mul(_mm256_loadu_ps(v.add(2 * i)), _mm256_loadu_ps(t.add(2 * i)));
+            _mm256_storeu_ps(v.add(2 * i), rotate(y, s));
+        }
+        // g[2 i] = -f[i].r, g[2 i + 1] = f[n4 - 1 - i].i
+        let neg = _mm256_set1_ps(-0.0);
+        let out = g.as_mut_ptr();
+        for i in (0..n4).step_by(4) {
+            // SAFETY: i + 4 <= n4, so n4 - 4 - i >= 0; 2 i + 8 <= 2 n4 values of g
+            let a = _mm256_xor_ps(_mm256_moveldup_ps(_mm256_loadu_ps(v.add(2 * i))), neg);
+            let b = _mm256_castps_pd(_mm256_loadu_ps(v.add(2 * (n4 - 4 - i))));
+            let b = _mm256_movehdup_ps(_mm256_castpd_ps(_mm256_permute4x64_pd(b, 0b00_01_10_11)));
+            _mm256_storeu_ps(out.add(2 * i), _mm256_blend_ps(a, b, 0b1010_1010));
+        }
+    }
+
+    /// (b.r w.r - b.i w.i, b.r w.i + b.i w.r), four at once.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn mul(b: __m256, w: __m256) -> __m256 {
+        let p = _mm256_mul_ps(b, _mm256_moveldup_ps(w));
+        let q = _mm256_mul_ps(_mm256_permute_ps(b, 0b10_11_00_01), _mm256_movehdup_ps(w));
+        _mm256_addsub_ps(p, q)
+    }
+
+    /// The first pass, four blocks at once: each lane of a register is one block.
+    #[target_feature(enable = "avx2")]
+    unsafe fn leaf<const P: usize>(f: &Fft, input: &[Cpx], out: &mut [Cpx]) {
+        let st = &f.stages[0];
+        let stride = f.n / P;
+        assert!(st.p == P && st.m == 1 && st.tw.len() == P * (P - 1) && input.len() == f.n && out.len() == f.n);
+        assert!(f.first.len() == stride && stride.is_multiple_of(4));
+        let src = input.as_ptr() as *const f64;
+        let dst = out.as_mut_ptr() as *mut f64;
+        for b in (0..stride).step_by(4) {
+            let at: [usize; 4] = std::array::from_fn(|i| f.first[b + i] as usize);
+            let mut v = [_mm256_setzero_ps(); P];
+            for (q, v) in v.iter_mut().enumerate() {
+                // SAFETY: a Cpx is 8 octets; at[i] < stride (checked in Fft::new) and q < P, so
+                // at[i] + q stride < n
+                let lo = _mm_loadh_pd(_mm_load_sd(src.add(at[0] + q * stride)), src.add(at[1] + q * stride));
+                let hi = _mm_loadh_pd(_mm_load_sd(src.add(at[2] + q * stride)), src.add(at[3] + q * stride));
+                *v = _mm256_castpd_ps(_mm256_insertf128_pd(_mm256_castpd128_pd256(lo), hi, 1));
             }
-            while i < n4 {
-                let x1 = g[fp1 as usize];
-                fp1 -= 1;
-                out[o(yp1)] += -(w[wp1] * x1);
-                out[o(xp1)] += w[wp2] * x1;
-                yp1 += 1;
-                xp1 -= 1;
-                wp1 += 1;
-                wp2 = wp2.wrapping_sub(1);
-                i += 1;
+            for q in 0..P {
+                let mut acc = v[0];
+                for k in 1..P {
+                    // SAFETY: q (P - 1) + k - 1 < P (P - 1), the twiddle count
+                    let w = _mm256_castpd_ps(_mm256_broadcast_sd(&*(st.tw.as_ptr().add(q * (P - 1) + k - 1) as *const f64)));
+                    acc = _mm256_add_ps(acc, mul(v[k], w));
+                }
+                let acc = _mm256_castps_pd(acc);
+                let (lo, hi) = (_mm256_castpd256_pd128(acc), _mm256_extractf128_pd(acc, 1));
+                // SAFETY: b + 3 < stride = n / P and q < P, so (b + i) P + q < n
+                _mm_storel_pd(dst.add(b * P + q), lo);
+                _mm_storeh_pd(dst.add((b + 1) * P + q), lo);
+                _mm_storel_pd(dst.add((b + 2) * P + q), hi);
+                _mm_storeh_pd(dst.add((b + 3) * P + q), hi);
             }
         }
-        {
-            let mut fp2 = n4;
-            let mut xp2 = n2 as isize;
-            let mut yp2 = n as isize - 1 - (n4 - OVERLAP / 2) as isize;
-            let mut wp1 = 0usize;
-            let mut wp2 = OVERLAP - 1;
-            let mut i = 0;
-            while i < n4 - OVERLAP / 2 {
-                out[o(xp2)] = g[fp2];
-                xp2 += 1;
-                fp2 += 1;
-                i += 1;
+    }
+
+    /// A later pass, four butterflies of one block at once; the last of a block may be fewer, masked.
+    #[target_feature(enable = "avx2")]
+    unsafe fn pass<const P: usize>(st: &Stage, out: &mut [Cpx]) {
+        let m = st.m;
+        assert!(st.p == P && st.tw.len() == P * (P - 1) * m && out.len().is_multiple_of(P * m));
+        let rem = (m % 4) as i32;
+        let mask = _mm256_cmpgt_epi32(_mm256_set1_epi32(rem), _mm256_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3));
+        let full = m - m % 4;
+        let tw = st.tw.as_ptr() as *const f32;
+        for block in out.chunks_exact_mut(P * m) {
+            let p = block.as_mut_ptr() as *mut f32;
+            for u in (0..m).step_by(4) {
+                let part = u == full;
+                // SAFETY (the loads and stores below): 4 values from u, or with `part` only the m - u that
+                // are left (the mask's), so each stays inside its run of m; the runs are q m for q < P in a
+                // block of P m, and (q (P - 1) + k - 1) m in the twiddles
+                let load = |at: *const f32| if part { _mm256_maskload_ps(at, mask) } else { _mm256_loadu_ps(at) };
+                let mut v = [_mm256_setzero_ps(); P];
+                for (q, v) in v.iter_mut().enumerate() {
+                    *v = load(p.add(2 * (u + q * m)));
+                }
+                for q in 0..P {
+                    let mut acc = v[0];
+                    for k in 1..P {
+                        acc = _mm256_add_ps(acc, mul(v[k], load(tw.add(2 * ((q * (P - 1) + k - 1) * m + u)))));
+                    }
+                    let at = p.add(2 * (u + q * m));
+                    if part {
+                        _mm256_maskstore_ps(at, mask, acc);
+                    } else {
+                        _mm256_storeu_ps(at, acc);
+                    }
+                }
             }
-            while i < n4 {
-                let x2 = g[fp2];
-                fp2 += 1;
-                out[o(yp2)] = w[wp1] * x2;
-                out[o(xp2)] = w[wp2] * x2;
-                yp2 -= 1;
-                xp2 += 1;
-                wp1 += 1;
-                wp2 = wp2.wrapping_sub(1);
-                i += 1;
+        }
+    }
+
+    /// The cross-fade, eight samples at once; returns how many were done.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn comb_overlap(buf: &mut [f32], at: usize, n: usize, t0: usize, t1: usize, g0: [f32; 3], g1: [f32; 3]) -> usize {
+        assert!(at + n <= buf.len() && n <= WINDOW.len() && t0 >= COMB_WIDE && t1 >= COMB_WIDE && at >= t0.max(t1) + 2);
+        let g0 = g0.map(|g| _mm256_set1_ps(g));
+        let g1 = g1.map(|g| _mm256_set1_ps(g));
+        let one = _mm256_set1_ps(1.0);
+        let p = buf.as_mut_ptr();
+        let mut i = 0;
+        while i + 8 <= n {
+            // SAFETY: i + 8 <= n <= WINDOW.len()
+            let w = _mm256_loadu_ps(WINDOW.as_ptr().add(i));
+            let f = _mm256_mul_ps(w, w);
+            let fall = _mm256_sub_ps(one, f);
+            let k = at + i;
+            // SAFETY: k + 8 <= at + n <= buf.len(); the reads run from k - t - 2 >= 0 (at >= t + 2)
+            // to k - t + 9 < k (t >= COMB_WIDE), all before the eight being written
+            let mut v = _mm256_loadu_ps(p.add(k));
+            for (fade, g, t) in [(fall, &g0, t0), (f, &g1, t1)] {
+                let c = p.add(k - t);
+                let g = g.map(|g| _mm256_mul_ps(fade, g));
+                v = _mm256_add_ps(v, _mm256_mul_ps(g[0], _mm256_loadu_ps(c)));
+                v = _mm256_add_ps(v, _mm256_mul_ps(g[1], _mm256_loadu_ps(c.sub(1))));
+                v = _mm256_add_ps(v, _mm256_mul_ps(g[1], _mm256_loadu_ps(c.add(1))));
+                v = _mm256_add_ps(v, _mm256_mul_ps(g[2], _mm256_loadu_ps(c.sub(2))));
+                v = _mm256_add_ps(v, _mm256_mul_ps(g[2], _mm256_loadu_ps(c.add(2))));
             }
+            _mm256_storeu_ps(p.add(k), v);
+            i += 8;
+        }
+        i
+    }
+
+    /// The filter, eight samples at once from `at`; returns where it stopped.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn comb_steady(buf: &mut [f32], at: usize, end: usize, t: usize, g: [f32; 3]) -> usize {
+        assert!(end <= buf.len() && t >= COMB_WIDE && at >= t + 2);
+        let g = g.map(|g| _mm256_set1_ps(g));
+        let p = buf.as_mut_ptr();
+        let mut k = at;
+        while k + 8 <= end {
+            // SAFETY: k + 8 <= end <= buf.len(); the reads run from k - t - 2 >= 0 (at >= t + 2) to
+            // k - t + 9 < k (t >= COMB_WIDE), all before the eight being written
+            let c = p.add(k - t);
+            let mut v = _mm256_loadu_ps(p.add(k));
+            v = _mm256_add_ps(v, _mm256_mul_ps(g[0], _mm256_loadu_ps(c)));
+            v = _mm256_add_ps(v, _mm256_mul_ps(g[1], _mm256_loadu_ps(c.sub(1))));
+            v = _mm256_add_ps(v, _mm256_mul_ps(g[1], _mm256_loadu_ps(c.add(1))));
+            v = _mm256_add_ps(v, _mm256_mul_ps(g[2], _mm256_loadu_ps(c.sub(2))));
+            v = _mm256_add_ps(v, _mm256_mul_ps(g[2], _mm256_loadu_ps(c.add(2))));
+            _mm256_storeu_ps(p.add(k), v);
+            k += 8;
+        }
+        k
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn fft(f: &Fft, input: &[Cpx], out: &mut [Cpx]) {
+        match f.stages[0].p {
+            2 => leaf::<2>(f, input, out),
+            3 => leaf::<3>(f, input, out),
+            4 => leaf::<4>(f, input, out),
+            _ => leaf::<5>(f, input, out),
+        }
+        for st in &f.stages[1..] {
+            match st.p {
+                2 => pass::<2>(st, out),
+                3 => pass::<3>(st, out),
+                4 => pass::<4>(st, out),
+                _ => pass::<5>(st, out),
+            }
+        }
+    }
+}
+
+// ---- the pitch post-filter (4.3.7.1) ----
+
+/// The shortest period at which eight samples at once never read one of the same eight.
+const COMB_WIDE: usize = 10;
+
+/// The cross-fade from the old filter (period t0, gains g0) to the new one (t1, g1) over buf[at..at + n].
+#[allow(clippy::too_many_arguments)]
+fn comb_overlap(buf: &mut [f32], at: usize, n: usize, t0: usize, t1: usize, g0: [f32; 3], g1: [f32; 3], avx2: bool) {
+    let w = &WINDOW[..n];
+    let mut done = 0;
+    #[cfg(target_arch = "x86_64")]
+    if avx2 && t0 >= COMB_WIDE && t1 >= COMB_WIDE {
+        // SAFETY: `avx2` is only set when the processor has it; both periods are at least COMB_WIDE
+        done = unsafe { avx2::comb_overlap(buf, at, n, t0, t1, g0, g1) };
+    }
+    for (i, &w) in w.iter().enumerate().skip(done) {
+        let f = w * w;
+        let k = at + i;
+        let v = buf[k]
+            + ((1.0 - f) * g0[0]) * buf[k - t0]
+            + ((1.0 - f) * g0[1]) * buf[k - t0 - 1]
+            + ((1.0 - f) * g0[1]) * buf[k - t0 + 1]
+            + ((1.0 - f) * g0[2]) * buf[k - t0 - 2]
+            + ((1.0 - f) * g0[2]) * buf[k - t0 + 2]
+            + (f * g1[0]) * buf[k - t1]
+            + (f * g1[1]) * buf[k - t1 - 1]
+            + (f * g1[1]) * buf[k - t1 + 1]
+            + (f * g1[2]) * buf[k - t1 - 2]
+            + (f * g1[2]) * buf[k - t1 + 2];
+        buf[k] = v;
+    }
+}
+
+/// The filter of period t and gains g over buf[at..end].
+fn comb_steady(buf: &mut [f32], at: usize, end: usize, t: usize, g: [f32; 3], avx2: bool) {
+    // no gain (and a period of 0, which a frame without the filter gives): a sample that is not zero stays as
+    // it is, so only zeros (whose sign the sum may change) need the sum
+    let silent = g == [0.0; 3];
+    let mut from = at;
+    #[cfg(target_arch = "x86_64")]
+    if avx2 && !silent && t >= COMB_WIDE {
+        // SAFETY: `avx2` is only set when the processor has it; the period is at least COMB_WIDE
+        from = unsafe { avx2::comb_steady(buf, at, end, t, g) };
+    }
+    for from in (from..end).step_by(32) {
+        let to = end.min(from + 32);
+        // (a fold, not `all`: without the early stop the 32 are looked at together)
+        if silent && buf[from..to].iter().fold(true, |none, &v| none & (v != 0.0)) {
+            continue;
+        }
+        for k in from..to {
+            if silent && buf[k] != 0.0 {
+                continue;
+            }
+            let v = buf[k] + g[0] * buf[k - t] + g[1] * buf[k - t - 1] + g[1] * buf[k - t + 1] + g[2] * buf[k - t - 2] + g[2] * buf[k - t + 2];
+            buf[k] = v;
         }
     }
 }
@@ -571,63 +902,80 @@ fn interp_bits2pulses(
 
 // ---- PVQ (4.3.4) ----
 
+/// U(n, k) of the PVQ enumeration (4.3.4.2), for every n a band can have and every k a pulse count can reach
+/// with one to spare, wrapped to 32 bits as the row-by-row recurrence wraps.
+const U_ROWS: usize = 177;
+const U_COLS: usize = 130;
+
+fn u_table() -> &'static [[u32; U_COLS]] {
+    static TABLE: std::sync::OnceLock<Vec<[u32; U_COLS]>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut t = vec![[0u32; U_COLS]; U_ROWS];
+        t[0][0] = 1;
+        for n in 1..U_ROWS {
+            for k in 1..U_COLS {
+                // U(n, k) = U(n-1, k) + U(n, k-1) + U(n-1, k-1)
+                t[n][k] = t[n - 1][k].wrapping_add(t[n][k - 1]).wrapping_add(t[n - 1][k - 1]);
+            }
+        }
+        t
+    })
+}
+
+/// The pulses of index `ec` reads, into `y[..n]` (which comes in zeroed).
 fn decode_pulses(y: &mut [i32], n: usize, k: i32, ec: &mut Ec) {
     let k = k as usize;
-    let mut u = vec![0u32; k + 2];
-    // U(n, 0..k+1) and V(n, k)
-    u[0] = 0;
-    u[1] = 1;
-    for (kk, v) in u.iter_mut().enumerate().skip(2) {
-        *v = ((kk as u32) << 1) - 1;
-    }
-    for _ in 2..n {
-        // next row: u[j] = u[j] + u[j-1] + u0, starting with u0 = 1
-        let len = k + 1;
-        let row = &mut u[1..];
-        let mut ui0 = 1u32;
-        let mut j = 1;
-        while j < len {
-            let ui1 = row[j].wrapping_add(row[j - 1]).wrapping_add(ui0);
-            row[j - 1] = ui0;
-            ui0 = ui1;
-            j += 1;
-        }
-        row[j - 1] = ui0;
-    }
-    let total = u[k].wrapping_add(u[k + 1]);
+    let u = u_table();
+    assert!(n >= 2 && k + 1 < U_COLS);
+    let total = u[n][k].wrapping_add(u[n][k + 1]);
     let mut i = ec.uint(total.max(2));
     let mut kk = k;
-    for v in y.iter_mut().take(n) {
-        let mut p = u[kk + 1];
-        let s = if i >= p { -1i32 } else { 0 };
-        if s != 0 {
-            i -= p;
+    for (d, v) in (1..=n).rev().zip(y[..n].iter_mut()) {
+        // no pulses left: the rest stays zero
+        if kk == 0 && i == 0 {
+            break;
         }
+        let row = &u[d];
+        let mut p = row[kk + 1];
+        // (the sign is as good as random: taken without a branch)
+        let s = -((i >= p) as i32);
+        i -= p & s as u32;
         let yj = kk as i32;
-        p = u[kk];
+        p = row[kk];
         while p > i && kk > 0 {
             kk -= 1;
-            p = u[kk];
+            p = row[kk];
         }
         i -= p;
         let yj = yj - kk as i32;
         *v = (yj + s) ^ s;
-        // previous row: u[j-1] = u[j] - u[j-1] - u0 (u0 = 0)
-        let len = kk + 2;
-        let mut ui0 = 0u32;
-        let mut j = 1;
-        while j < len {
-            let ui1 = u[j].wrapping_sub(u[j - 1]).wrapping_sub(ui0);
-            u[j - 1] = ui0;
-            ui0 = ui1;
-            j += 1;
-        }
-        u[j - 1] = ui0;
     }
 }
 
 fn exp_rotation1(x: &mut [f32], len: usize, stride: usize, c: f32, s: f32) {
     if len <= stride {
+        return;
+    }
+    let x = &mut x[..len];
+    if stride == 1 {
+        // the same steps, the value each one hands on kept in a register instead of stored and read again
+        let mut x1 = x[0];
+        for i in 0..len - 1 {
+            let x2 = x[i + 1];
+            x[i] = c * x1 - s * x2;
+            x1 = c * x2 + s * x1;
+        }
+        x[len - 1] = x1;
+        if len < 3 {
+            return;
+        }
+        let mut x2 = x[len - 2];
+        for i in (0..len - 2).rev() {
+            let x1 = x[i];
+            x[i + 1] = c * x2 + s * x1;
+            x2 = c * x1 - s * x2;
+        }
+        x[0] = x2;
         return;
     }
     for i in 0..len - stride {
@@ -693,13 +1041,11 @@ fn renormalise(x: &mut [f32], gain: f32) {
 fn alg_unquant(x: &mut [f32], n: usize, k: i32, spread: i32, b: usize, ec: &mut Ec, gain: f32) -> u32 {
     let mut iy = [0i32; 176];
     decode_pulses(&mut iy, n, k, ec);
-    let mut ryy = 0f32;
-    for &v in &iy[..n] {
-        ryy += (v * v) as f32;
-    }
+    // the squares are whole numbers and add up to k^2 at most, far below 2^24: summed as integers
+    let ryy = iy[..n].iter().map(|v| v * v).sum::<i32>() as f32;
     let g = (1.0 / (ryy as f64).sqrt() as f32) * gain;
-    for i in 0..n {
-        x[i] = g * iy[i] as f32;
+    for (x, &v) in x[..n].iter_mut().zip(&iy[..n]) {
+        *x = g * v as f32;
     }
     exp_rotation(x, n, -1, b, k, spread);
     if b <= 1 {
@@ -1201,12 +1547,33 @@ impl Celt {
         self.background_log_e = [0.0; 2 * NB_EBANDS];
     }
 
+    /// Test-only: the plain paths even where the processor has AVX2.
+    #[cfg(test)]
+    pub(crate) fn set_plain(&mut self) {
+        self.mdct.avx2 = false;
+    }
+
     pub fn final_range(&self) -> u32 {
         self.rng
     }
 
     fn deemphasis(&mut self, pcm: &mut [f32], n: usize) {
         let cc = self.channels;
+        if cc == 2 {
+            // both channels in one loop: each sample waits for the one before it, the two channels do not
+            let [a, b] = &self.decode_mem;
+            let (a, b) = (&a[DECODE_BUFFER - n..DECODE_BUFFER], &b[DECODE_BUFFER - n..DECODE_BUFFER]);
+            let [mut ma, mut mb] = self.preemph_mem;
+            for ((o, &a), &b) in pcm[..2 * n].as_chunks_mut::<2>().0.iter_mut().zip(a).zip(b) {
+                let (ta, tb) = (a + ma, b + mb);
+                ma = PREEMPH * ta;
+                mb = PREEMPH * tb;
+                o[0] = ta * (1.0 / 32768.0);
+                o[1] = tb * (1.0 / 32768.0);
+            }
+            self.preemph_mem = [ma, mb];
+            return;
+        }
         for c in 0..cc {
             let mut m = self.preemph_mem[c];
             let x = &self.decode_mem[c][DECODE_BUFFER - n..DECODE_BUFFER];
@@ -1220,7 +1587,7 @@ impl Celt {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn comb_filter(buf: &mut [f32], at: usize, t0: i32, t1: i32, n: usize, g0: f32, g1: f32, tapset0: i32, tapset1: i32, overlap: usize) {
+    fn comb_filter(buf: &mut [f32], at: usize, t0: i32, t1: i32, n: usize, g0: f32, g1: f32, tapset0: i32, tapset1: i32, overlap: usize, avx2: bool) {
         #[allow(clippy::excessive_precision)]
         const GAINS: [[f32; 3]; 3] = [[0.306_640_63, 0.217_041_02, 0.129_638_67], [0.463_867_19, 0.268_066_4, 0.0], [0.799_804_7, 0.100_097_656, 0.0]];
         let (t0, t1) = (t0 as usize, t1 as usize);
@@ -1230,36 +1597,18 @@ impl Celt {
         let g10 = g1 * GAINS[tapset1 as usize][0];
         let g11 = g1 * GAINS[tapset1 as usize][1];
         let g12 = g1 * GAINS[tapset1 as usize][2];
-        let w = &WINDOW;
         // in place: earlier output samples feed later ones (an IIR comb)
-        for i in 0..overlap.min(n) {
-            let f = w[i] * w[i];
-            let k = at + i;
-            let v = buf[k]
-                + ((1.0 - f) * g00) * buf[k - t0]
-                + ((1.0 - f) * g01) * buf[k - t0 - 1]
-                + ((1.0 - f) * g01) * buf[k - t0 + 1]
-                + ((1.0 - f) * g02) * buf[k - t0 - 2]
-                + ((1.0 - f) * g02) * buf[k - t0 + 2]
-                + (f * g10) * buf[k - t1]
-                + (f * g11) * buf[k - t1 - 1]
-                + (f * g11) * buf[k - t1 + 1]
-                + (f * g12) * buf[k - t1 - 2]
-                + (f * g12) * buf[k - t1 + 2];
-            buf[k] = v;
-        }
-        for i in overlap.min(n)..n {
-            let k = at + i;
-            let v = buf[k] + g10 * buf[k - t1] + g11 * buf[k - t1 - 1] + g11 * buf[k - t1 + 1] + g12 * buf[k - t1 - 2] + g12 * buf[k - t1 + 2];
-            buf[k] = v;
-        }
+        let lead = overlap.min(n);
+        comb_overlap(buf, at, lead, t0, t1, [g00, g01, g02], [g10, g11, g12], avx2);
+        comb_steady(buf, at + lead, at + n, t1, [g10, g11, g12], avx2);
     }
 
     fn denormalise(x: &[f32], freq: &mut [f32], band_e: &[f32], end: usize, m: usize, n: usize) {
         for i in 0..end {
             let g = band_e[i];
-            for j in m * EBANDS[i] as usize..m * EBANDS[i + 1] as usize {
-                freq[j] = x[j] * g;
+            let band = m * EBANDS[i] as usize..m * EBANDS[i + 1] as usize;
+            for (f, &x) in freq[band.clone()].iter_mut().zip(&x[band]) {
+                *f = x * g;
             }
         }
         for v in freq[m * EBANDS[end] as usize..n].iter_mut() {
@@ -1285,12 +1634,13 @@ impl Celt {
     fn inv_mdcts(&mut self, freq: &[f32], short_blocks: usize, lm: usize, n: usize) {
         let (n2, b) = if short_blocks > 0 { (SHORT_MDCT, short_blocks) } else { (n, 1) };
         let shift = if short_blocks > 0 { MAX_LM } else { MAX_LM - lm };
-        let mut x = vec![0f32; n + OVERLAP];
+        let mut x = [0f32; MAX_N2 + OVERLAP];
+        let x = &mut x[..n + OVERLAP];
         for c in 0..self.channels {
             // each block writes [N2*b, N2*(b+1) + overlap) and adds into its first `overlap` samples
             x.fill(0.0);
             for bi in 0..b {
-                self.mdct.backward(freq, bi + c * n2 * b, &mut x, n2 * bi, shift, b);
+                self.mdct.backward(freq, bi + c * n2 * b, x, n2 * bi, shift, b);
             }
             let mem = &mut self.decode_mem[c];
             let out = DECODE_BUFFER - n;
@@ -1465,16 +1815,17 @@ impl Celt {
         bits -= anti_collapse_rsv;
         let alloc = compute_allocation(start, end, &offsets, &cap, alloc_trim, bits, c as i32, lm as i32, ec);
         self.unquant_fine_energy(start, end, &alloc.fine_quant, ec, c);
-        let mut x = vec![0f32; c * n];
+        let mut x = [0f32; 2 * MAX_N2];
+        let x = &mut x[..c * n];
         let mut collapse = [0u8; 2 * NB_EBANDS];
         let mut seed = self.rng;
-        quant_all_bands(start, end, &mut x, c, n, &mut collapse, &alloc, short_blocks, spread, &tf_res, ((len * 8) << BITRES) as i32 - anti_collapse_rsv, ec, lm, &mut seed, self.no_phase_inversion);
+        quant_all_bands(start, end, x, c, n, &mut collapse, &alloc, short_blocks, spread, &tf_res, ((len * 8) << BITRES) as i32 - anti_collapse_rsv, ec, lm, &mut seed, self.no_phase_inversion);
         self.rng = seed;
         let anti_collapse_on = anti_collapse_rsv > 0 && ec.bits(1) != 0;
         let left = (len * 8) as i32 - ec.tell();
         self.unquant_energy_finalise(start, end, &alloc.fine_quant, &alloc.fine_priority, left, ec, c);
         if anti_collapse_on {
-            self.anti_collapse(&mut x, &collapse, lm, c, n, start, end, &alloc.pulses);
+            self.anti_collapse(x, &collapse, lm, c, n, start, end, &alloc.pulses);
         }
         let mut band_e = [0f32; 2 * NB_EBANDS];
         let e = self.old_band_e;
@@ -1485,7 +1836,8 @@ impl Celt {
                 *v = -28.0;
             }
         }
-        let mut freq = vec![0f32; cc.max(c) * n];
+        let mut freq = [0f32; 2 * MAX_N2];
+        let freq = &mut freq[..cc.max(c) * n];
         for ch in 0..c {
             Self::denormalise(&x[ch * n..], &mut freq[ch * n..(ch + 1) * n], &band_e[ch * NB_EBANDS..], eff_end, m, n);
         }
@@ -1506,15 +1858,15 @@ impl Celt {
                 freq[i] = 0.5 * (freq[i] + freq[n + i]);
             }
         }
-        self.inv_mdcts(&freq, short_blocks, lm, n);
+        self.inv_mdcts(freq, short_blocks, lm, n);
         for ch in 0..cc {
             self.postfilter_period = self.postfilter_period.max(COMBFILTER_MINPERIOD);
             self.postfilter_period_old = self.postfilter_period_old.max(COMBFILTER_MINPERIOD);
             let at = DECODE_BUFFER - n;
             let mem = &mut self.decode_mem[ch];
-            Self::comb_filter(mem, at, self.postfilter_period_old, self.postfilter_period, SHORT_MDCT, self.postfilter_gain_old, self.postfilter_gain, self.postfilter_tapset_old, self.postfilter_tapset, OVERLAP);
+            Self::comb_filter(mem, at, self.postfilter_period_old, self.postfilter_period, SHORT_MDCT, self.postfilter_gain_old, self.postfilter_gain, self.postfilter_tapset_old, self.postfilter_tapset, OVERLAP, self.mdct.avx2);
             if lm != 0 {
-                Self::comb_filter(mem, at + SHORT_MDCT, self.postfilter_period, postfilter_pitch, n - SHORT_MDCT, self.postfilter_gain, postfilter_gain, self.postfilter_tapset, postfilter_tapset, OVERLAP);
+                Self::comb_filter(mem, at + SHORT_MDCT, self.postfilter_period, postfilter_pitch, n - SHORT_MDCT, self.postfilter_gain, postfilter_gain, self.postfilter_tapset, postfilter_tapset, OVERLAP, self.mdct.avx2);
             }
         }
         self.postfilter_period_old = self.postfilter_period;
@@ -1734,17 +2086,18 @@ fn quant_all_bands(start: usize, end: usize, xy: &mut [f32], c: usize, n_all: us
     let m = 1usize << lm;
     let bb = if short_blocks > 0 { m } else { 1 };
     let norm_len = m * eb[NB_EBANDS] as usize;
-    let mut norm = vec![0f32; c * norm_len];
+    let mut norm = [0f32; 2 * 8 * 100];
+    let norm = &mut norm[..c * norm_len];
     let mut lowband_offset = 0usize;
     let mut update_lowband = true;
     let mut balance = alloc.balance;
     let mut dual_stereo = alloc.dual_stereo;
     let mut bands = Bands { ec, remaining_bits: 0, seed: *seed, spread, intensity: alloc.intensity, tf_change: 0, band: 0, no_inv };
     let (xs, ys) = xy.split_at_mut(n_all);
-    let mut lowband = vec![0f32; 176];
-    let mut lowband2 = vec![0f32; 176];
-    let mut out1 = vec![0f32; 176];
-    let mut out2 = vec![0f32; 176];
+    let mut lowband = [0f32; 176];
+    let mut lowband2 = [0f32; 176];
+    let mut out1 = [0f32; 176];
+    let mut out2 = [0f32; 176];
     for i in start..end {
         let lo = m * eb[i] as usize;
         let n = m * eb[i + 1] as usize - lo;
@@ -1858,7 +2211,7 @@ mod tests {
             let f = Fft::new(n);
             let input: Vec<Cpx> = (0..n).map(|k| Cpx { r: ((k * 7 % 13) as f32) - 6.0, i: ((k * 5 % 11) as f32) - 5.0 }).collect();
             let mut out = vec![Cpx::default(); n];
-            f.inverse(&input, &mut out);
+            f.inverse(&input, &mut out, false);
             for k in [0usize, 1, n / 3, n - 1] {
                 let (mut re, mut im) = (0f64, 0f64);
                 for (j, x) in input.iter().enumerate() {
@@ -1868,6 +2221,263 @@ mod tests {
                 }
                 assert!((out[k].r as f64 - re).abs() < 1e-2 && (out[k].i as f64 - im).abs() < 1e-2, "n {n} k {k}");
             }
+        }
+    }
+
+    /// Numbers from tiny to large with zeros of both signs among them.
+    struct Noise(u32);
+
+    impl Noise {
+        fn next(&mut self) -> u32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 17;
+            self.0 ^= self.0 << 5;
+            self.0
+        }
+
+        fn fill(&mut self, x: &mut [f32]) {
+            let scale = 2f32.powi(16 - (self.next() % 40) as i32);
+            for v in x.iter_mut() {
+                *v = match self.next() % 16 {
+                    0 => 0.0,
+                    1 => -0.0,
+                    _ => (self.next() as i32 as f32 / 2_147_483_648.0) * scale,
+                };
+            }
+        }
+    }
+
+    fn same(a: &[f32], b: &[f32], what: &str) {
+        assert_eq!(a.len(), b.len());
+        for (i, (a, b)) in a.iter().zip(b).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "{what}: value {i}: {a} against {b}");
+        }
+    }
+
+    #[test]
+    fn the_avx2_fft_gives_the_plain_one_bit_for_bit() {
+        if !have_avx2() {
+            eprintln!("no AVX2 here: not tested");
+            return;
+        }
+        let mut noise = Noise(3);
+        for n in [60usize, 120, 240, 480] {
+            let f = Fft::new(n);
+            for round in 0..50 {
+                let mut x = vec![0f32; 2 * n];
+                noise.fill(&mut x);
+                let input: Vec<Cpx> = x.chunks(2).map(|c| Cpx { r: c[0], i: c[1] }).collect();
+                let (mut a, mut b) = (vec![Cpx::default(); n], vec![Cpx::default(); n]);
+                f.inverse(&input, &mut a, true);
+                f.inverse(&input, &mut b, false);
+                let flat = |v: &[Cpx]| v.iter().flat_map(|c| [c.r, c.i]).collect::<Vec<f32>>();
+                same(&flat(&a), &flat(&b), &format!("n {n} round {round}"));
+            }
+        }
+    }
+
+    #[test]
+    fn the_avx2_mdct_gives_the_plain_one_bit_for_bit() {
+        if !have_avx2() {
+            eprintln!("no AVX2 here: not tested");
+            return;
+        }
+        let (mut fast, mut plain) = (Mdct::new(), Mdct::new());
+        assert!(fast.avx2);
+        plain.avx2 = false;
+        let mut noise = Noise(5);
+        for round in 0..200 {
+            let shift = round % 4;
+            let stride = [1, 2, 4, 8][(round / 4) % 4];
+            let n2 = 960 >> shift;
+            let mut x = vec![0f32; 3 + n2 * stride];
+            noise.fill(&mut x);
+            let mut a = vec![0f32; 5 + n2 + OVERLAP + 9];
+            noise.fill(&mut a);
+            let mut b = a.clone();
+            fast.backward(&x, 3, &mut a, 5, shift, stride);
+            plain.backward(&x, 3, &mut b, 5, shift, stride);
+            same(&a, &b, &format!("round {round} shift {shift} stride {stride}"));
+        }
+    }
+
+    #[test]
+    fn the_avx2_comb_filter_gives_the_plain_one_bit_for_bit() {
+        if !have_avx2() {
+            eprintln!("no AVX2 here: not tested");
+            return;
+        }
+        let mut noise = Noise(7);
+        for round in 0..3000 {
+            let mut a = vec![0f32; DECODE_BUFFER + OVERLAP];
+            noise.fill(&mut a);
+            let mut b = a.clone();
+            // short periods (and none) take the plain loop, long ones the eight-wide one
+            let mut period = || match noise.next() % 6 {
+                0 => 0,
+                1 => 15,
+                2 => 1022,
+                _ => (15 + noise.next() % 200) as i32,
+            };
+            let (t0, t1) = (period(), period());
+            let mut gain = || if noise.next().is_multiple_of(3) { 0.0 } else { 0.09375 * (1 + noise.next() % 8) as f32 };
+            let (g0, g1) = (gain(), gain());
+            let tapsets = (noise.next() as usize % 3, noise.next() as usize % 3);
+            let n = [120, 240, 480, 840, 960][noise.next() as usize % 5];
+            let at = DECODE_BUFFER - n;
+            let overlap = if round % 9 == 0 { 0 } else { OVERLAP };
+            Celt::comb_filter(&mut a, at, t0, t1, n, g0, g1, tapsets.0 as i32, tapsets.1 as i32, overlap, true);
+            Celt::comb_filter(&mut b, at, t0, t1, n, g0, g1, tapsets.0 as i32, tapsets.1 as i32, overlap, false);
+            same(&a, &b, &format!("round {round}: periods {t0} {t1} gains {g0} {g1} n {n}"));
+        }
+    }
+
+    /// The pitch post-filter as its formula reads, one sample at a time.
+    #[allow(clippy::too_many_arguments)]
+    fn comb_written_out(buf: &mut [f32], at: usize, t0: usize, t1: usize, n: usize, g0: f32, g1: f32, tapset0: usize, tapset1: usize, overlap: usize) {
+        #[allow(clippy::excessive_precision)]
+        const GAINS: [[f32; 3]; 3] = [[0.306_640_63, 0.217_041_02, 0.129_638_67], [0.463_867_19, 0.268_066_4, 0.0], [0.799_804_7, 0.100_097_656, 0.0]];
+        let (a, b) = (GAINS[tapset0].map(|g| g0 * g), GAINS[tapset1].map(|g| g1 * g));
+        for i in 0..n {
+            let k = at + i;
+            let v = if i < overlap {
+                let f = WINDOW[i] * WINDOW[i];
+                buf[k]
+                    + ((1.0 - f) * a[0]) * buf[k - t0]
+                    + ((1.0 - f) * a[1]) * buf[k - t0 - 1]
+                    + ((1.0 - f) * a[1]) * buf[k - t0 + 1]
+                    + ((1.0 - f) * a[2]) * buf[k - t0 - 2]
+                    + ((1.0 - f) * a[2]) * buf[k - t0 + 2]
+                    + (f * b[0]) * buf[k - t1]
+                    + (f * b[1]) * buf[k - t1 - 1]
+                    + (f * b[1]) * buf[k - t1 + 1]
+                    + (f * b[2]) * buf[k - t1 - 2]
+                    + (f * b[2]) * buf[k - t1 + 2]
+            } else {
+                buf[k] + b[0] * buf[k - t1] + b[1] * buf[k - t1 - 1] + b[1] * buf[k - t1 + 1] + b[2] * buf[k - t1 - 2] + b[2] * buf[k - t1 + 2]
+            };
+            buf[k] = v;
+        }
+    }
+
+    /// Both paths of the post-filter against the formula: short periods, none, no gain, and zeros of both
+    /// signs where a sample that is not zero may be left alone.
+    #[test]
+    fn the_comb_filter_gives_its_formula_bit_for_bit() {
+        let mut noise = Noise(11);
+        for round in 0..3000 {
+            let mut a = vec![0f32; DECODE_BUFFER + OVERLAP];
+            noise.fill(&mut a);
+            if round % 3 == 0 {
+                // runs of zeros of both signs and of samples that are not zero
+                for (i, v) in a.iter_mut().enumerate() {
+                    *v = match (i / 40 + round) % 4 {
+                        0 => 0.0,
+                        1 => -0.0,
+                        _ => 1.0 + i as f32,
+                    };
+                }
+            }
+            let start = a.clone();
+            let mut period = || match noise.next() % 6 {
+                0 => 0,
+                1 => 9 + noise.next() % 3,
+                2 => 1022,
+                _ => 15 + noise.next() % 200,
+            } as usize;
+            let (t0, t1) = (period(), period());
+            let mut gain = || if noise.next().is_multiple_of(2) { 0.0 } else { 0.09375 * (1 + noise.next() % 8) as f32 };
+            let (g0, g1) = (gain(), gain());
+            let tapsets = (noise.next() as usize % 3, noise.next() as usize % 3);
+            let n = [120, 240, 480, 840, 960][noise.next() as usize % 5];
+            let at = DECODE_BUFFER - n;
+            comb_written_out(&mut a, at, t0, t1, n, g0, g1, tapsets.0, tapsets.1, OVERLAP);
+            for avx2 in [false, have_avx2()] {
+                let mut b = start.clone();
+                Celt::comb_filter(&mut b, at, t0 as i32, t1 as i32, n, g0, g1, tapsets.0 as i32, tapsets.1 as i32, OVERLAP, avx2);
+                same(&b, &a, &format!("round {round} avx2 {avx2}: periods {t0} {t1} gains {g0} {g1} n {n}"));
+            }
+        }
+    }
+
+    /// The PVQ index walked through rows made one from the other (the RFC's recurrence without a table).
+    fn pulses_by_rows(y: &mut [i32], n: usize, k: usize, ec: &mut Ec) {
+        let mut u: Vec<u32> = (0..k as u32 + 2).map(|j| (2 * j).saturating_sub(1)).collect();
+        for _ in 2..n {
+            let mut before = u[1];
+            let mut here = 1u32;
+            u[1] = here;
+            for j in 2..k + 2 {
+                let old = u[j];
+                here = old.wrapping_add(before).wrapping_add(here);
+                before = old;
+                u[j] = here;
+            }
+        }
+        let mut i = ec.uint(u[k].wrapping_add(u[k + 1]).max(2));
+        let mut kk = k;
+        for v in y[..n].iter_mut() {
+            let mut p = u[kk + 1];
+            let s = if i >= p { -1i32 } else { 0 };
+            if s != 0 {
+                i -= p;
+            }
+            let yj = kk as i32;
+            p = u[kk];
+            while p > i && kk > 0 {
+                kk -= 1;
+                p = u[kk];
+            }
+            i -= p;
+            *v = (yj - kk as i32 + s) ^ s;
+            let mut before = u[0];
+            u[0] = 0;
+            for j in 1..kk + 2 {
+                let old = u[j];
+                u[j] = old.wrapping_sub(before).wrapping_sub(u[j - 1]);
+                before = old;
+            }
+        }
+    }
+
+    #[test]
+    fn the_pvq_table_gives_the_rows_pulses() {
+        let mut noise = Noise(13);
+        for round in 0..20000 {
+            let n = 2 + noise.next() as usize % 175;
+            let k = 1 + noise.next() as usize % 128;
+            let data: Vec<u8> = (0..16).map(|_| noise.next() as u8).collect();
+            let (mut a, mut b) = ([0i32; 176], [0i32; 176]);
+            let (mut e, mut f) = (Ec::new(&data), Ec::new(&data));
+            decode_pulses(&mut a, n, k as i32, &mut e);
+            pulses_by_rows(&mut b, n, k, &mut f);
+            assert_eq!(a, b, "round {round}: n {n} k {k}");
+        }
+    }
+
+    #[test]
+    fn a_rotation_gives_its_formula_bit_for_bit() {
+        let mut noise = Noise(17);
+        for round in 0..4000 {
+            let len = 1 + noise.next() as usize % 64;
+            let stride = 1 + noise.next() as usize % 8;
+            let mut a = vec![0f32; len];
+            noise.fill(&mut a);
+            let mut b = a.clone();
+            let (c, s) = (0.8f32, 0.6f32);
+            exp_rotation1(&mut a, len, stride, c, s);
+            if len > stride {
+                let mut step = |i: usize| {
+                    let (x1, x2) = (b[i], b[i + stride]);
+                    b[i + stride] = c * x2 + s * x1;
+                    b[i] = c * x1 - s * x2;
+                };
+                (0..len - stride).for_each(&mut step);
+                if len > 2 * stride {
+                    (0..len - 2 * stride).rev().for_each(&mut step);
+                }
+            }
+            same(&a, &b, &format!("round {round}: len {len} stride {stride}"));
         }
     }
 

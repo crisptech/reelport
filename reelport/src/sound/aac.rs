@@ -1,5 +1,5 @@
-//! What reelport reads of AAC and of MPEG-4 Systems itself (the decoding is Windows' AAC decoder, `mf.rs`):
-//! the start of an AudioSpecificConfig and the esds box of an MP4 sound sample entry.
+//! What an AAC stream says about itself (`aacdec/` decodes it): the start of an
+//! AudioSpecificConfig and the esds box of an MP4 sound sample entry.
 //!
 //! ISO/IEC 14496-3 and 14496-1 are not at hand. The AudioSpecificConfig fields read here are the ones
 //! Microsoft's AAC decoder page names (audioObjectType 5 bits, samplingFrequencyIndex 4, channelConfiguration
@@ -7,6 +7,7 @@
 //! SBR or 29 for PS); the esds layout (ES_Descriptor 3, DecoderConfigDescriptor 4 with the object type,
 //! DecoderSpecificInfo 5, sizes in 7-bit groups) was inferred from FFmpeg's MP4 files and checked against them.
 
+use super::aacdec::{self, Element};
 use super::mpa::AAC_RATES;
 use super::Result;
 
@@ -46,6 +47,8 @@ pub struct Config {
     pub sbr_rate: u32,
     /// 960-sample frames.
     pub short_frames: bool,
+    /// What each frame holds, by the channel configuration or the program config element after it (empty: unknown).
+    pub program: Vec<Element>,
 }
 
 fn rate_of(b: &mut Bits) -> Option<(u32, u32)> {
@@ -72,7 +75,7 @@ pub fn parse_config(d: &[u8]) -> Result<Config> {
     let mut aot = object_type(&mut b).ok_or_else(bad)?;
     let (ri, rate) = rate_of(&mut b).ok_or_else(bad)?;
     let cc = b.get(4).ok_or_else(bad)?;
-    let mut c = Config { object_type: aot, rate_index: ri, rate, channel_config: cc, channels: 0, sbr: false, ps: false, sbr_rate: rate, short_frames: false };
+    let mut c = Config { object_type: aot, rate_index: ri, rate, channel_config: cc, channels: 0, sbr: false, ps: false, sbr_rate: rate, short_frames: false, program: aacdec::program(cc) };
     if aot == 5 || aot == 29 {
         // explicit, hierarchical: the extension first, then the core's object type
         c.sbr = true;
@@ -87,6 +90,9 @@ pub fn parse_config(d: &[u8]) -> Result<Config> {
             b.get(14).ok_or_else(bad)?;
         }
         b.get(1).ok_or_else(bad)?;
+        if cc == 0 {
+            c.program = aacdec::program_at(d, b.p as u32).unwrap_or_default();
+        }
         // explicit, backward compatible: a sync extension after the core's config
         if cc != 0 && b.left() >= 16 {
             let mut probe = Bits { d, p: b.p };
@@ -102,17 +108,33 @@ pub fn parse_config(d: &[u8]) -> Result<Config> {
             }
         }
     }
-    c.channels = match cc {
-        1..=6 => cc,
-        7 => 8,
-        _ => 0,
-    };
+    c.channels = c.program.iter().flat_map(|e| e.speakers).filter(|&s| s != 0).count() as u32;
     Ok(c)
 }
 
+/// The configuration of an ADTS stream whose header names no channels (`config`: what the header says): the first frame's
+/// program config element after it.
+pub fn with_program(mut config: Vec<u8>, frame: &[u8]) -> Vec<u8> {
+    if config.len() == 2 && config[1] >> 3 & 15 == 0 && frame.first().is_some_and(|f| f >> 5 == 5) {
+        // (the element's number follows its 3 bits)
+        config.extend(frame.windows(2).take(40).map(|w| w[0] << 3 | w[1] >> 5));
+    }
+    config
+}
+
 impl Config {
-    /// Why Windows' decoder cannot take this stream (its documented limits), or None.
+    /// Whether reelport's own decoder takes the stream.
+    pub fn own(&self) -> bool {
+        self.object_type == 2 && !self.short_frames && !self.program.is_empty() && (1000..=96000).contains(&self.rate)
+    }
+
+    /// Why the stream cannot be played, or None.
     pub fn unsupported(&self) -> Option<String> {
+        if self.own() { None } else { self.windows_refuses() }
+    }
+
+    /// Why Windows' decoder cannot take this stream (its documented limits), or None.
+    pub fn windows_refuses(&self) -> Option<String> {
         if self.object_type != 2 {
             let name = match self.object_type {
                 1 => "AAC Main",
@@ -250,17 +272,20 @@ mod tests {
         let back = c.for_decoder(&he);
         let again = parse_config(&back).unwrap();
         assert_eq!((back[0] >> 3, again.rate, again.sbr_rate, again.sbr, again.ps), (2, 24000, 48000, true, false));
-        // AAC Main, 7.1 and 64 kHz are refused with a reason
+        // AAC Main is refused with a reason; 7.1 and 64 kHz by Windows' decoder alone
         assert!(parse_config(&[0x0A, 0x10]).unwrap().unsupported().unwrap().contains("Main"));
-        assert!(parse_config(&[0x13, 0x38]).unwrap().unsupported().unwrap().contains("8 channels"));
-        assert!(parse_config(&[0x11, 0x10]).unwrap().unsupported().unwrap().contains("64000"));
+        for (config, why) in [([0x13, 0x38], "8 channels"), ([0x11, 0x10], "64000")] {
+            let c = parse_config(&config).unwrap();
+            assert!(c.unsupported().is_none() && c.windows_refuses().unwrap().contains(why));
+        }
         assert!(parse_config(&[0x12]).is_err());
-        // FFmpeg's 7.1 (channel configuration 12) and explicit odd rates: refused before the decoder sees them
-        // (Windows' decoder crashed the process on configuration 12)
-        assert!(parse_config(&[0x11, 0xE0]).unwrap().unsupported().unwrap().contains("configuration 12"));
+        // configuration 14 is refused; FFmpeg's 7.1 (channel configuration 12) and explicit odd rates never reach Windows'
+        // decoder (it crashed the process on configuration 12)
+        assert!(parse_config(&[0x11, 0xF0]).unwrap().unsupported().unwrap().contains("configuration 14"));
+        assert!(parse_config(&[0x11, 0xE0]).unwrap().windows_refuses().is_some());
         let odd = parse_config(&[0x17, 0x80, 0x00, 0x1F, 0x50]).unwrap();
         assert_eq!(odd.rate_index, 15);
-        assert!(odd.unsupported().is_some());
+        assert!(odd.windows_refuses().is_some());
     }
 
     #[test]

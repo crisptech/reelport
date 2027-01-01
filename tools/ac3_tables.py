@@ -162,9 +162,9 @@ hebaptab = [pairs[a] for a in range(64)]
 
 vq = []
 for n, bits in zip(range(1, 8), (2, 3, 4, 5, 7, 8, 9)):
-    stop = r"^Table E\.3\.%d" % (n + 1) if n < 7 else r"^=== page 192"
+    stop = rf"^Table E\.3\.{n + 1}" if n < 7 else r"^=== page 192"
     vals = []
-    for line in section("Table E.3.%d: VQ table for hebap %d" % (n, n), [stop]):
+    for line in section(f"Table E.3.{n}: VQ table for hebap {n}", [stop]):
         vals += [int(t, 16) for t in line.split() if re.fullmatch(r"0x[0-9a-f]{4}", t)]
     assert len(vals) == 6 << bits, (n, len(vals))
     vq.append([v - 0x10000 if v >= 0x8000 else v for v in vals])

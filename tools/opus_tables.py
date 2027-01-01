@@ -4,7 +4,7 @@ The tables are read from the reference implementation printed in RFC 6716 append
 work/opus-tools/extract_ref.py into work/opus-ref). Only constant arrays are taken: probability tables (ICDFs),
 codebooks, the band layout, the pulse cache, the window and the resampler's filter taps. No code is copied.
 
-    ..\\ConvertAll\\.venv\\Scripts\\python.exe -I tools\\opus_tables.py
+    python -I tools/opus_tables.py
 """
 import pathlib
 import re
@@ -19,7 +19,7 @@ if not ref.is_dir():
 
 
 def strip_comments(s):
-    s = re.sub(r"/\*.*?\*/", " ", s, flags=re.S)
+    s = re.sub(r"/\*.*?\*/", " ", s, flags=re.DOTALL)
     return re.sub(r"//[^\n]*", " ", s)
 
 
@@ -34,7 +34,7 @@ def source(rel):
 
 defines = {}
 for rel in ("silk/define.h",):
-    for m in re.finditer(r"^#define\s+(\w+)\s+(-?\d+)\s*$", strip_comments((ref / rel).read_text(encoding="latin-1")), re.M):
+    for m in re.finditer(r"^#define\s+(\w+)\s+(-?\d+)\s*$", strip_comments((ref / rel).read_text(encoding="latin-1")), re.MULTILINE):
         defines[m.group(1)] = m.group(2)
 
 

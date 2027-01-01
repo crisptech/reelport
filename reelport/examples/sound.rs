@@ -3,6 +3,9 @@
 //!   sound decode INPUT OUT [--start S] [--seconds T]   decoded samples to OUT, raw and interleaved: 32-bit
 //!                                                      little-endian integers (left-justified) for PCM and FLAC,
 //!                                                      32-bit floats for Vorbis, Opus and float PCM
+//!                                                      (INPUT may be an address: a live one, radio, is read
+//!                                                      as it comes, and --seconds ends it; the line adds the
+//!                                                      network figures and the station's)
 //!   sound bench INPUT                                  decodes the whole track, prints the time it took
 //!   sound probe INPUT                                  whether the player takes INPUT as a sound file
 //!   sound opusbit INPUT.bit OUT --channels N [--inv|--no-inv] Opus test vector (the opus_demo -d format: per packet
@@ -22,7 +25,8 @@
 //!   sound resample FROM TO [--linear]                  pass band ripple and stop band (alias) figures
 //!                                                      (--linear: the control, linear interpolation)
 //!
-//! SOUND_FAULT=silk|celt|order (Opus), exp|cpl (AC-3, E-AC-3), dts (DTS) turns on a test-only control that must
+//! SOUND_FAULT=silk|celt|order (Opus), exp|cpl (AC-3, E-AC-3), dts (DTS), order|bytes (Blu-ray LPCM: the channels
+//! reversed, each sample's octets reversed) turns on a test-only control that must
 //! fail an accuracy comparison. AC-3, E-AC-3 and DTS: SOUND_DRC=S applies share S of the dynamic range control
 //! (default 1; 0 is off), SOUND_DIALNORM=0 leaves dialogue normalization out, SOUND_DEVICE=stereo|mono gives the
 //! standards' downmix for such a device; the line adds sync_frames and bad_frames (frames concealed).
@@ -31,9 +35,10 @@
 //! sub-stream number) for decode and seeks. Each prints one line of JSON. Samples before position 0 (Vorbis start trimming) are dropped, as are those
 //! before S after a seek. Exit code 0: done; 1: an error (printed).
 
+use reelport::near::Near;
 use reelport::sound::{resample::Resampler, Out, Track};
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Write};
+use std::io::{BufWriter, Write};
 use std::time::Instant;
 
 fn main() {
@@ -67,7 +72,7 @@ fn main() {
 /// the ones before), its position against the target in samples, and how long the seek and that block took.
 fn seeks(path: &str, targets: &[String]) -> Result<String, String> {
     let f = File::open(path).map_err(|e| format!("can't open {path}: {e}"))?;
-    let mut t = Track::open_choice(Box::new(BufReader::with_capacity(1 << 16, f)), track_choice())?;
+    let mut t = Track::open_choice(Box::new(Near::with_capacity(1 << 16, f)), track_choice())?;
     let rate = t.info.rate as f64;
     let mut out = Out::default();
     let mut rows = Vec::new();
@@ -101,15 +106,33 @@ fn track_choice() -> Option<u64> {
 
 fn decode(path: &str, out_path: Option<&str>, start: Option<f64>, seconds: Option<f64>) -> Result<String, String> {
     let t0 = Instant::now();
-    let f = File::open(path).map_err(|e| format!("can't open {path}: {e}"))?;
-    let mut t = Track::open_choice(Box::new(BufReader::with_capacity(1 << 16, f)), track_choice())?;
+    let p = std::path::Path::new(path);
+    let mut t = if reelport::hls::is_stream(p) {
+        // an HLS or DASH stream (a file or an address): its sound as the player reads it
+        Track::open_hls(p, track_choice())?
+    } else if reelport::net::is_url(p) {
+        // an address: a file on the web, or a live stream (radio), read as the player reads it; a live one waits
+        // for its octets instead of giving silence (the samples written are the stream's)
+        let f = reelport::net::open(p).map_err(|e| format!("can't open {path}: {e}"))?;
+        if reelport::net::is_live(p) {
+            let mut t = Track::open_radio(Box::new(f), p)?;
+            t.set_radio_blocking(true);
+            t
+        } else {
+            Track::open_choice(Box::new(Near::with_capacity(1 << 16, f)), track_choice())?
+        }
+    } else {
+        let f = File::open(path).map_err(|e| format!("can't open {path}: {e}"))?;
+        Track::open_choice(Box::new(Near::with_capacity(1 << 16, f)), track_choice())?
+    };
     let open_ms = t0.elapsed().as_secs_f64() * 1000.0;
     // a control that must fail the accuracy checks: SOUND_FAULT=silk, celt or order (Opus), exp or cpl (AC-3,
-    // E-AC-3), dts (DTS)
+    // E-AC-3), dts (DTS), order or bytes (Blu-ray LPCM: the channels reversed, each sample's octets reversed)
     match std::env::var("SOUND_FAULT").as_deref() {
         Ok("silk") | Ok("exp") | Ok("dts") => t.set_test_fault(1),
         Ok("celt") | Ok("cpl") => t.set_test_fault(2),
         Ok("order") => t.set_test_fault(3),
+        Ok("bytes") => t.set_test_fault(5),
         _ => {}
     }
     // AC-3, E-AC-3, DTS: SOUND_DRC=share of dynamic range control (default 1), SOUND_DIALNORM=0 turns dialogue
@@ -180,7 +203,11 @@ fn decode(path: &str, out_path: Option<&str>, start: Option<f64>, seconds: Optio
     }
     let ms = t1.elapsed().as_secs_f64() * 1000.0;
     let i = &t.info;
-    let counts = t.frame_counts().map_or(String::new(), |(f, b)| format!(",\"sync_frames\":{f},\"bad_frames\":{b}")) + &t.tool_counts();
+    let mut counts = t.frame_counts().map_or(String::new(), |(f, b)| format!(",\"sync_frames\":{f},\"bad_frames\":{b}")) + &t.tool_counts();
+    if reelport::net::is_url(p) {
+        // the address's network figures (and the station's, for radio): its titles, reconnects, octets
+        counts += &reelport::net::stats_json(p);
+    }
     Ok(format!(
         "{{\"codec\":\"{}\",\"container\":\"{}\",\"rate\":{},\"channels\":{},\"mask\":{},\"bits\":{},\"float\":{},\"frames\":{frames},\"blocks\":{blocks},\
          \"jumps\":{jumps},\"first\":{},\"open_ms\":{open_ms:.3},\"decode_ms\":{ms:.3},\"duration\":{:.4},\"x_realtime\":{:.1}{counts}}}",

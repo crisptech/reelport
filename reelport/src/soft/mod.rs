@@ -23,6 +23,14 @@ mod deblock;
 mod mb;
 pub mod recon;
 pub mod simd;
+pub mod av1;
+pub mod hevc;
+pub mod mjpeg;
+pub mod topfield;
+pub mod mpeg2;
+pub mod prores;
+pub mod vp8;
+pub mod vp9;
 mod tables;
 
 use crate::h264::{self, Current, Picture, Ref, Sps, NO_SURFACE};
@@ -596,9 +604,6 @@ impl Job {
                 }
             }
         }
-        if let Some(c) = &self.conceal {
-            c.wait();
-        }
         let scales = Scales::new(&self.pps.scaling);
         let mut damaged = self.bad.is_some();
         let mut err = self.bad.clone().unwrap_or_default();
@@ -636,7 +641,10 @@ impl Job {
             if err.is_empty() {
                 err = format!("{} macroblocks missing", missing.len());
             }
-            let src = self.conceal.as_ref().and_then(|c| c.get());
+            let src = self.conceal.as_ref().and_then(|c| {
+                c.wait();
+                c.get()
+            });
             for &m in &missing {
                 let (x, y) = ((m % self.mbw) * 16, (m / self.mbw) * 16);
                 for r in 0..16 {
@@ -716,6 +724,8 @@ pub struct Decoder {
     /// Test control: skip the deblocking filter (a decode that must then differ on filtered streams).
     pub no_deblock: bool,
     threads: usize,
+    /// The picture decoded last: what a picture with no reference (an IDR) that lost slices shows where they were.
+    last: Option<Arc<Slot>>,
 }
 
 impl Decoder {
@@ -747,6 +757,7 @@ impl Decoder {
             label: format!("reelport software H.264 ({n} frames)"),
             no_deblock: false,
             threads: 1,
+            last: None,
         })
     }
 
@@ -825,7 +836,8 @@ impl Decoder {
         let max = sps.max_frame_num() as i64;
         let mut all: Vec<RefEntry> = Vec::with_capacity(cur.refs.len());
         for f in cur.refs.iter() {
-            let slot = if f.id == NO_SURFACE { None } else { self.slots.get(f.id as usize).cloned().flatten() };
+            // a frame a lost picture left takes the nearest real one's picture (h264::Current::stand_in)
+            let slot = cur.stand_in(sps, f).and_then(|id| self.slots.get(id as usize).cloned().flatten());
             let serial = slot.as_ref().map_or(0, |s| s.serial);
             let (long, num) = match f.reference {
                 Ref::Long(idx) => (true, idx as i64),
@@ -967,14 +979,17 @@ impl Decoder {
                 Err(e) => bad = Some(e),
             }
         }
+        // the reference nearest in time, else (an IDR) the picture decoded last
         let conceal = cur
             .refs
             .iter()
             .filter(|f| f.id != NO_SURFACE)
             .min_by_key(|f| (f.poc() as i64 - poc as i64).abs())
-            .and_then(|f| self.slots.get(f.id as usize).cloned().flatten());
+            .and_then(|f| self.slots.get(f.id as usize).cloned().flatten())
+            .or_else(|| self.last.clone());
         let slot = Arc::new(Slot { frame: OnceLock::new(), done: Mutex::new(false), ready: Condvar::new(), serial: self.serial, home: self.shared.clone() });
         self.slots[t] = Some(slot.clone());
+        self.last = Some(slot.clone());
         let job = Job { sps: sps.clone(), pps: pps.clone(), slices, bad, poc, target: slot, conceal, no_deblock: self.no_deblock, mbw: self.mbw, mbh: self.mbh };
         if self.threads <= 1 {
             job.run(&self.shared);

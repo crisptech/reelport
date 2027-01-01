@@ -226,9 +226,13 @@ pub struct Vui {
     /// matrix_coefficients (2 = unspecified when absent)
     pub matrix: u8,
     pub colour_described: bool,
+    /// chroma_sample_loc_type_top_field: where a colour sample lies (0, in line with the left pixel, when absent).
+    pub siting: u8,
     pub timing: Option<(u32, u32)>,
     pub max_num_reorder_frames: Option<u32>,
     pub max_dec_frame_buffering: Option<u32>,
+    /// The sample aspect ratio (aspect_ratio_idc, Table E-1; None when unspecified).
+    pub sar: Option<crate::shape::Sar>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -393,8 +397,10 @@ fn parse_hrd(b: &mut Bits) -> Result<()> {
 }
 
 fn parse_vui(b: &mut Bits, v: &mut Vui) -> Result<()> {
-    if b.flag()? && b.u(8)? == 255 {
-        b.u(32)?;
+    if b.flag()? {
+        let idc = b.u(8)? as u8;
+        let ext = if idc == 255 { (b.u(16)?, b.u(16)?) } else { (0, 0) };
+        v.sar = crate::shape::sar_of_idc(idc, ext);
     }
     if b.flag()? {
         b.flag()?;
@@ -411,7 +417,7 @@ fn parse_vui(b: &mut Bits, v: &mut Vui) -> Result<()> {
         }
     }
     if b.flag()? {
-        b.ue()?;
+        v.siting = b.ue()?.min(5) as u8;
         b.ue()?;
     }
     if b.flag()? {
@@ -944,19 +950,60 @@ pub struct Current {
     pub header: SliceHeader,
     /// The reference frames in the DPB before this picture (for the accelerator's reference list).
     pub refs: Vec<Frame>,
+    /// Frames a lost picture left take the nearest real one's surface (`stand_in`; `Dpb::stand_ins`).
+    pub stand_ins: bool,
 }
 
-/// Frames to show (in output order) and surfaces the DPB no longer holds.
+impl Current {
+    /// The surface reference `f` is decoded from: its own; for a frame a frame_num gap left (non-existing) in a stream
+    /// whose SPS does not allow gaps (8.2.5.2: the pictures were lost on the way), the surface of the nearest real
+    /// short-term reference by frame_num, so the pictures that refer to it are decoded against the nearest picture
+    /// there is (concealed, as FFmpeg does) instead of against nothing until the next IDR. A stream that allows gaps
+    /// never refers to its non-existing frames: None (they stay without a surface).
+    pub fn stand_in(&self, sps: &Sps, f: &Frame) -> Option<u32> {
+        if f.id != NO_SURFACE {
+            return Some(f.id);
+        }
+        if sps.gaps_allowed || !self.stand_ins {
+            return None;
+        }
+        let max = sps.max_frame_num() as i64;
+        let wrap = |n: u32| if n > self.frame_num { n as i64 - max } else { n as i64 };
+        self.refs
+            .iter()
+            .filter(|g| g.id != NO_SURFACE && g.reference == Ref::Short)
+            .min_by_key(|g| ((wrap(g.frame_num) - wrap(f.frame_num)).abs(), -wrap(g.frame_num)))
+            .or_else(|| self.refs.iter().find(|g| g.id != NO_SURFACE))
+            .map(|g| g.id)
+    }
+
+    /// The real reference picture nearest the current one in output order (ties: the later decoded), whose content
+    /// stands in for what of the current picture was lost; None when there is none (an IDR).
+    pub fn nearest(&self) -> Option<u32> {
+        let poc = self.top_poc.min(self.bottom_poc) as i64;
+        self.refs
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| g.id != NO_SURFACE && !g.non_existing)
+            .min_by_key(|(i, g)| ((g.poc() as i64 - poc).abs(), std::cmp::Reverse(*i)))
+            .map(|(_, g)| g.id)
+    }
+}
+
+/// Frames to show (in output order), surfaces the DPB no longer holds, and surfaces it holds once more (a stand-in
+/// for a frame a lost picture left: `Dpb::stand_ins`; the caller holds them before letting the released go).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Done {
     pub output: Vec<Frame>,
     pub released: Vec<u32>,
+    pub retained: Vec<u32>,
 }
 
 impl Done {
     fn add(&mut self, other: Done) {
         self.output.extend(other.output);
         self.released.extend(other.released);
+        self.retained.extend(other.retained);
     }
 }
 
@@ -974,6 +1021,11 @@ pub struct Dpb {
     /// Output a frame only when the buffer is full (the order of C.4.5.3, whatever the stream says about
     /// reordering): for comparing against a reference decoder's output.
     pub bump_when_full: bool,
+    /// A player's choice (off unless set): in a stream whose SPS does not allow frame_num gaps, a gap means pictures
+    /// were lost, and each frame it leaves (non-existing) takes the surface of the last real reference as a stand-in,
+    /// held once more for it (`Done::retained`), so the pictures that refer to it are decoded against that picture
+    /// (FFmpeg copies the previous frame into such frames) instead of against nothing until the next IDR.
+    pub stand_ins: bool,
 }
 
 impl Dpb {
@@ -1048,7 +1100,7 @@ impl Dpb {
             h.delta_poc,
         );
         let refs = self.frames.iter().filter(|f| f.is_ref()).copied().collect();
-        Ok(Current { idr, ref_idc: nal.ref_idc, frame_num: h.frame_num, top_poc: top, bottom_poc: bottom, header: h.clone(), refs })
+        Ok(Current { idr, ref_idc: nal.ref_idc, frame_num: h.frame_num, top_poc: top, bottom_poc: bottom, header: h.clone(), refs, stand_ins: self.stand_ins })
     }
 
     /// 8.2.5.2: frames that were skipped (frame_num gap) become non-existing short-term references.
@@ -1058,14 +1110,21 @@ impl Dpb {
         // only the last max_refs of them can survive the sliding window
         let skip = gap.saturating_sub(self.max_refs as u32);
         let mut unused = (self.prev_ref_frame_num + 1 + skip) % max;
+        // the last real reference stands in for the lost pictures (only where gaps are not allowed: there they are lost)
+        let stand = (self.stand_ins && !sps.gaps_allowed)
+            .then(|| self.frames.iter().filter(|f| f.is_ref() && f.id != NO_SURFACE).max_by_key(|f| self.frame_num_wrap(f, frame_num)).map(|f| f.id))
+            .flatten();
         while unused != frame_num {
             self.sliding_window(unused, done);
             if sps.poc_type != 0 {
                 // types 1 and 2 count frame numbers through the gap (type 0 only follows real pictures)
                 picture_order_count(sps, &mut self.poc, false, 1, unused, 0, 0, [0, 0]);
             }
+            if let Some(id) = stand {
+                done.retained.push(id);
+            }
             self.frames.push(Frame {
-                id: NO_SURFACE,
+                id: stand.unwrap_or(NO_SURFACE),
                 frame_num: unused,
                 top_poc: 0,
                 bottom_poc: 0,
@@ -1311,24 +1370,75 @@ pub struct Picture<'a> {
     pub slices: Vec<&'a [u8]>,
 }
 
+/// Why reelport can't decode a stream with this SPS (None: it can): only 8-bit 4:2:0 is decoded, on the graphics
+/// card or by the software decoder.
+pub fn refusal(sps: &Sps) -> Option<String> {
+    (sps.chroma_format_idc != 1 || sps.bit_depth_luma != 8 || sps.bit_depth_chroma != 8)
+        .then(|| format!("{}-bit H.264 with chroma format {} is not supported (only 8-bit 4:2:0 is)", sps.bit_depth_luma, sps.chroma_format_idc))
+}
+
 /// Reads the NAL units of one access unit (an MP4 sample): updates the parameter sets and returns the picture.
 pub fn access_unit<'a>(params: &mut Params, nals: &[&'a [u8]]) -> Result<Option<Picture<'a>>> {
+    access_unit_with(params, nals, false)
+}
+
+/// first_mb_in_slice of a slice NAL unit (the first field of its header), None when it can't be read.
+pub fn first_mb(nal: &[u8]) -> Option<u32> {
+    let rbsp = unescape(nal.get(1..nal.len().min(16))?);
+    Bits::new(&rbsp).ue().ok()
+}
+
+/// The macroblock runs ([first, end)) a picture of `total` macroblocks whose slices start at `starts` lacks: those
+/// before its first slice, and, when its slices are among the stream's own slice layout `layout` (the starts of the
+/// last picture that came whole), each slice of the layout that did not come. Nothing else can be told without
+/// decoding (where a slice ends is not in its header).
+pub fn missing_mbs(starts: &[u32], layout: &[u32], total: u32) -> Vec<(u32, u32)> {
+    let mut s: Vec<u32> = starts.iter().copied().filter(|&m| m < total).collect();
+    s.sort_unstable();
+    s.dedup();
+    let Some(&first) = s.first() else { return Vec::new() };
+    let mut runs = Vec::new();
+    if layout.first() == Some(&0) && s.iter().all(|m| layout.contains(m)) {
+        for (k, &m) in layout.iter().enumerate() {
+            if !s.contains(&m) {
+                let end = layout.get(k + 1).copied().unwrap_or(total).min(total);
+                match runs.last_mut() {
+                    Some((_, e)) if *e == m => *e = end,
+                    _ => runs.push((m, end)),
+                }
+            }
+        }
+    } else if first > 0 {
+        runs.push((0, first));
+    }
+    runs
+}
+
+/// `access_unit` for a stream that loses data (`lossy`): a slice whose header can't be read is left out, and so is
+/// every slice from the first one of another picture on (7.4.1.2.4: the access unit's first picture is kept; a lost
+/// stretch of a transport stream can run two pictures together), instead of an error.
+pub fn access_unit_with<'a>(params: &mut Params, nals: &[&'a [u8]], lossy: bool) -> Result<Option<Picture<'a>>> {
     let mut pic: Option<Picture> = None;
     for &nal in nals {
-        let h = nal_header(nal)?;
+        let h = match nal_header(nal) {
+            Ok(h) => h,
+            Err(_) if lossy => continue,
+            Err(e) => return Err(e),
+        };
         match h.kind {
             NAL_SPS | NAL_PPS => params.add(nal)?,
             NAL_SLICE | NAL_IDR => {
-                let header = parse_slice_header(nal, |i| params.sps(i), |i| params.pps(i))?;
+                let header = match parse_slice_header(nal, |i| params.sps(i), |i| params.pps(i)) {
+                    Ok(x) => x,
+                    Err(_) if lossy => continue,
+                    Err(e) => return Err(e),
+                };
                 match &mut pic {
                     None => {
                         let pps = params.pps(header.pps_id).ok_or("damaged stream: missing PPS")?;
                         let sps = params.sps(pps.sps_id).ok_or("damaged stream: missing SPS")?;
-                        if sps.chroma_format_idc != 1 || sps.bit_depth_luma != 8 || sps.bit_depth_chroma != 8 {
-                            return Err(format!(
-                                "{}-bit H.264 with chroma format {} is not supported (only 8-bit 4:2:0 is)",
-                                sps.bit_depth_luma, sps.chroma_format_idc
-                            ));
+                        if let Some(why) = refusal(&sps) {
+                            return Err(why);
                         }
                         if pps.num_slice_groups > 1 {
                             return Err("slice groups (FMO) are not supported".into());
@@ -1339,7 +1449,11 @@ pub fn access_unit<'a>(params: &mut Params, nals: &[&'a [u8]]) -> Result<Option<
                         if header.redundant_pic_cnt > 0 {
                             continue;
                         }
-                        if header.frame_num != p.header.frame_num || header.pps_id != p.header.pps_id || header.first_mb == 0 {
+                        let other = header.frame_num != p.header.frame_num || header.pps_id != p.header.pps_id || header.first_mb == 0;
+                        if lossy && (other || (h.kind == NAL_IDR) != (p.nal.kind == NAL_IDR) || (h.ref_idc == 0) != (p.nal.ref_idc == 0) || header.poc_lsb != p.header.poc_lsb || header.idr_pic_id != p.header.idr_pic_id) {
+                            break;
+                        }
+                        if other {
                             return Err("an MP4 sample holds more than one picture (not supported)".into());
                         }
                         p.slices.push(nal);

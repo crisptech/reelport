@@ -25,10 +25,12 @@
 // the loops follow the standard's pseudocode and its indexes
 #![allow(clippy::needless_range_loop)]
 
+mod qmf;
 mod tables;
 
 use super::ac3::{BC, FC, FL, FR, LFE, SL, SR};
 use super::bits::Msb;
+use qmf::Qmf;
 use std::sync::OnceLock;
 use tables::*;
 
@@ -267,100 +269,6 @@ fn books() -> &'static Books {
 /// Levels and code bits of the block codes of quantizers 1 to 7 (Table 5-26, Annex D.6).
 const BLOCK: [(i32, u32); 7] = [(3, 7), (5, 10), (7, 12), (9, 13), (13, 15), (17, 17), (25, 19)];
 
-/// The cosine modulation table of clause C.3.6.
-fn cos_mod() -> &'static [f32; 544] {
-    static C: OnceLock<[f32; 544]> = OnceLock::new();
-    C.get_or_init(|| {
-        let mut c = [0f32; 544];
-        let pi = std::f64::consts::PI;
-        let mut j = 0;
-        for k in 0..16 {
-            for i in 0..16 {
-                c[j] = ((2 * i + 1) as f64 * (2 * k + 1) as f64 * pi / 64.0).cos() as f32;
-                j += 1;
-            }
-        }
-        for k in 0..16 {
-            for i in 0..16 {
-                c[j] = (i as f64 * (2 * k + 1) as f64 * pi / 32.0).cos() as f32;
-                j += 1;
-            }
-        }
-        for k in 0..16 {
-            c[j] = (0.25 / (2.0 * ((2 * k + 1) as f64 * pi / 128.0).cos())) as f32;
-            j += 1;
-        }
-        for k in 0..16 {
-            c[j] = (-0.25 / (2.0 * ((2 * k + 1) as f64 * pi / 128.0).sin())) as f32;
-            j += 1;
-        }
-        c
-    })
-}
-
-/// One channel's 32-band synthesis filter (clause C.3.6).
-#[derive(Clone)]
-struct Qmf {
-    x: [f32; 512],
-    z: [f32; 64],
-}
-
-impl Qmf {
-    fn new() -> Qmf {
-        Qmf { x: [0.0; 512], z: [0.0; 64] }
-    }
-
-    /// 32 subband samples in, 32 PCM samples out.
-    fn run(&mut self, xin: &[f32; 32], coef: &[f32; 512], out: &mut [f32]) {
-        let cm = cos_mod();
-        let mut a = [0f32; 16];
-        let mut s = [0f32; 16];
-        let mut d = [0f32; 16];
-        let mut j = 0;
-        for ak in a.iter_mut() {
-            let mut v = 0.0;
-            for i in 0..16 {
-                v += (xin[2 * i] + xin[2 * i + 1]) * cm[j];
-                j += 1;
-            }
-            *ak = v;
-        }
-        for k in 0..16 {
-            let mut v = xin[0] * cm[j];
-            j += 1;
-            for i in 1..16 {
-                v += (xin[2 * i] + xin[2 * i - 1]) * cm[j];
-                j += 1;
-            }
-            s[k] = a[k] + v;
-            d[k] = a[k] - v;
-        }
-        // the history moves on by 32 and the new 32 values go in front
-        self.x.copy_within(0..480, 32);
-        for k in 0..16 {
-            self.x[k] = cm[j] * s[k];
-            j += 1;
-        }
-        for k in 0..16 {
-            self.x[31 - k] = cm[j] * d[k];
-            j += 1;
-        }
-        for i in 0..32 {
-            let k = 31 - i;
-            let (mut lo, mut hi) = (0f32, 0f32);
-            for jj in (0..512).step_by(64) {
-                lo += coef[i + jj] * (self.x[i + jj] - self.x[jj + k]);
-                hi += coef[32 + i + jj] * (-self.x[i + jj] - self.x[jj + k]);
-            }
-            self.z[i] += lo;
-            self.z[32 + i] += hi;
-        }
-        out[..32].copy_from_slice(&self.z[..32]);
-        self.z.copy_within(32..64, 0);
-        self.z[32..].fill(0.0);
-    }
-}
-
 /// Speakers of the primary channels in coded order (Table 5-4).
 fn amode_speakers(amode: u32) -> Option<&'static [u32]> {
     Some(match amode {
@@ -486,17 +394,16 @@ fn read_samples(b: &mut Msb, a: usize, sel: usize, q: &mut [i32; 8], bk: &Books)
         }
         Ok(0)
     } else if a <= 7 {
-        let (levels, bits) = BLOCK[a - 1];
-        let off = (levels - 1) / 2;
-        for half in 0..2 {
-            let mut code = b.u(bits) as i32;
-            for v in q[4 * half..4 * half + 4].iter_mut() {
-                *v = code % levels - off;
-                code /= levels;
-            }
-            if code != 0 {
-                return Err(Bad::Damaged);
-            }
+        let bits = BLOCK[a - 1].1;
+        // one copy of the split per book, so that its divisions are by a constant
+        match BLOCK[a - 1].0 {
+            3 => block_codes::<3>(b, bits, q)?,
+            5 => block_codes::<5>(b, bits, q)?,
+            7 => block_codes::<7>(b, bits, q)?,
+            9 => block_codes::<9>(b, bits, q)?,
+            13 => block_codes::<13>(b, bits, q)?,
+            17 => block_codes::<17>(b, bits, q)?,
+            _ => block_codes::<25>(b, bits, q)?,
         }
         Ok(1)
     } else {
@@ -506,6 +413,31 @@ fn read_samples(b: &mut Msb, a: usize, sel: usize, q: &mut [i32; 8], bk: &Books)
         }
         Ok(2)
     }
+}
+
+/// One sample of each of the first N channels in turn.
+fn interleave<const N: usize>(from: &[&[f32]; 6], out: &mut [f32]) {
+    let out = out.as_chunks_mut::<N>().0;
+    let n = out.len();
+    let from: [&[f32]; N] = std::array::from_fn(|j| &from[j][..n]);
+    for (t, o) in out.iter_mut().enumerate() {
+        *o = std::array::from_fn(|j| from[j][t]);
+    }
+}
+
+/// Two block codes of `bits` bits, each four samples of a quantizer of `L` levels (clause C.3.2).
+fn block_codes<const L: u32>(b: &mut Msb, bits: u32, q: &mut [i32; 8]) -> Result<(), Bad> {
+    for half in q.as_chunks_mut::<4>().0 {
+        let mut code = b.u(bits) as u32;
+        for v in half {
+            *v = (code % L) as i32 - (L as i32 - 1) / 2;
+            code /= L;
+        }
+        if code != 0 {
+            return Err(Bad::Damaged);
+        }
+    }
+    Ok(())
 }
 
 pub struct Decoder {
@@ -651,14 +583,22 @@ impl Decoder {
         let base = out.len();
         let k = self.out.len();
         out.resize(base + n * k, 0.0);
+        // up to five primary channels and the LFE
+        let mut v: [&[f32]; 6] = [&[]; 6];
         for (o, src) in self.src.iter().enumerate() {
-            let v: &[f32] = match src {
+            v[o] = &match src {
                 Some(c) => &self.pcm[*c],
                 None => &self.lfe,
-            };
-            for (i, &x) in v.iter().take(n).enumerate() {
-                out[base + i * k + o] = x;
-            }
+            }[..n];
+        }
+        let out = &mut out[base..];
+        match k {
+            1 => out.copy_from_slice(v[0]),
+            2 => interleave::<2>(&v, out),
+            3 => interleave::<3>(&v, out),
+            4 => interleave::<4>(&v, out),
+            5 => interleave::<5>(&v, out),
+            _ => interleave::<6>(&v, out),
         }
     }
 
@@ -882,12 +822,13 @@ impl Decoder {
             for ch in 0..nch {
                 let base = self.pcm[ch].len();
                 self.pcm[ch].resize(base + 256 * nssc, 0.0);
+                // the subbands above the active ones stay zero
                 let mut xin = [0f32; 32];
                 for m in 0..8 * nssc {
-                    for (n, x) in xin.iter_mut().enumerate() {
-                        *x = if n < active[ch] { self.sb[ch][n][m] } else { 0.0 };
+                    for (x, band) in xin.iter_mut().zip(&self.sb[ch][..active[ch]]) {
+                        *x = band[m];
                     }
-                    let o = &mut self.pcm[ch][base + 32 * m..base + 32 * m + 32];
+                    let o: &mut [f32; 32] = (&mut self.pcm[ch][base + 32 * m..base + 32 * m + 32]).try_into().unwrap();
                     self.qmf[ch].run(&xin, coef, o);
                     if gain != 1.0 {
                         for v in o.iter_mut() {
@@ -926,12 +867,19 @@ impl Decoder {
         for &v in q {
             self.lfe_hist.copy_within(0..7, 1);
             self.lfe_hist[0] = v as f32 * scale;
-            for k in 0..factor {
-                let mut acc = 0f32;
+            // eight outputs side by side; each one's sum is still taken tap by tap
+            let from = self.lfe.len();
+            self.lfe.resize(from + factor, 0.0);
+            for (first, out) in self.lfe[from..].as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                let mut acc = [0f32; 8];
                 for j in 0..taps {
-                    acc += self.lfe_hist[j] * coef[k + j * factor];
+                    let h = self.lfe_hist[j];
+                    let c = &coef[8 * first + j * factor..][..8];
+                    for k in 0..8 {
+                        acc[k] += h * c[k];
+                    }
                 }
-                self.lfe.push(acc);
+                *out = acc;
             }
         }
     }
@@ -964,6 +912,19 @@ mod tests {
                 assert_eq!(book.read(&mut b), Some(level as i32));
                 assert_eq!(b.pos(), len as usize);
             }
+        }
+    }
+
+    /// The decoder's output on the fixtures is pinned to the bit, so that work on its speed can't change what is
+    /// heard unnoticed.
+    #[test]
+    fn the_fixtures_decode_to_the_same_bits() {
+        for data in [&include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/s64.dts"))[..], &include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/s64-14le.dts"))[..]] {
+            let mut d = Decoder::new(data).unwrap();
+            let mut out = Vec::new();
+            d.decode(data, &mut out).unwrap();
+            let digest = out.iter().flat_map(|v| v.to_le_bytes()).fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+            assert_eq!((out.len(), digest, d.bad_frames), (24576, 0xa5040fab88b9a8eau64, 0));
         }
     }
 

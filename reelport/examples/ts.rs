@@ -218,6 +218,7 @@ fn probe(path: &str) -> Result<String, String> {
     let form = match m.form {
         mpeg::Form::Ts { size, lead } => format!("{{\"ts\":{size},\"lead\":{lead}}}"),
         mpeg::Form::Ps => "\"ps\"".into(),
+        mpeg::Form::OldPs => "\"ps\"".into(),
     };
     let md = media::probe(std::path::Path::new(path)).map(|m| m.to_json()).unwrap_or_else(|e| format!("{{\"error\":{}}}", q(&e)));
     Ok(format!(

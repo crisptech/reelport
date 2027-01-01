@@ -9,8 +9,7 @@
 //! stream_id (Table 2-22) names the stream; private_stream_1 sub-streams by their first payload octet (the DVD-Video
 //! convention, not part of H.222.0: AC-3 0x80-0x87, DTS 0x88-0x8F and LPCM 0xA0-0xA7, after a sub-stream header of
 //! 4 octets, 7 for LPCM); a program stream map, when there is one, gives the stream types. An ISO/IEC 11172-1
-//! (MPEG-1) system stream is refused: H.222.0 requires a program stream decoder to read it (2.8) but does not give
-//! its syntax.
+//! (MPEG-1) system stream is read the same way, with that standard's own pack and packet headers.
 //!
 //! Time stamps (PTS/DTS, 33 bits of a 90 kHz clock) are unwrapped against the nearest earlier one (or, after a
 //! jump into the file, against the time the file's position suggests), so a file crossing 2^33 (26.5 hours) or
@@ -19,8 +18,9 @@
 //! is no index: a seek bisects the file by the time stamps of the stream sought in, then reads forward from a
 //! little before to the last keyframe (video) or frame (sound) at or before the time.
 //!
-//! Video access units (H.264, HEVC) are cut from the elementary stream where the codec's rules start a new one
-//! (H.264 7.4.1.2.3, H.265 7.4.2.4.4) and get the PTS of the PES packet in which they start (2.4.3.7: a PTS
+//! Video access units (H.264, HEVC, MPEG-2) are cut from the elementary stream where the codec's rules start a new
+//! one (H.264 7.4.1.2.3, H.265 7.4.2.4.4; MPEG-2: a sequence header, group of pictures header or picture start code
+//! after a picture's slices, the second field of a field pair staying with the first, H.262 6.1.1) and get the PTS of the PES packet in which they start (2.4.3.7: a PTS
 //! refers to the first access unit commencing in the packet); sound frames likewise, cut by their sync words.
 //! Damaged data (a continuity gap, a packet flagged with transport_error_indicator, a PES packet that does not
 //! parse) is skipped: a damaged sound frame is left out (the time stamps place the next one), a damaged picture
@@ -70,6 +70,8 @@ pub enum Form {
     Ts { size: u32, lead: u32 },
     /// Program stream.
     Ps,
+    /// MPEG-1's (a system stream).
+    OldPs,
 }
 
 /// What an elementary stream holds.
@@ -96,6 +98,19 @@ pub enum Es {
     /// TS stream type 0x80 (Blu-ray).
     BdLpcm,
     TrueHd,
+    /// Opus (ETSI TS 102 366's Opus in MPEG-TS: stream type 0x06, registration "Opus", each packet after an
+    /// opus_control_header).
+    Opus,
+    /// G.711 mu-law and A-law, 8 kHz mono, as rtsp.rs writes them for itself (registrations "ULAW" and "ALAW", each
+    /// packet after an opus_control_header): never in a file.
+    Ulaw,
+    Alaw,
+    /// DVB subtitles (ETSI EN 300 743): TS stream type 0x06 with a subtitling descriptor (0x59).
+    DvbSub,
+    /// Blu-ray presentation graphics: TS stream type 0x90.
+    Pgs,
+    /// DVD sub-pictures: PS private stream 1, sub-streams 0x20-0x3F.
+    DvdSub,
     Other,
 }
 
@@ -103,6 +118,7 @@ pub enum Es {
 pub enum Kind {
     Video,
     Audio,
+    Subtitle,
     Other,
 }
 
@@ -110,7 +126,8 @@ impl Es {
     pub fn kind(&self) -> Kind {
         match self {
             Es::H264 | Es::Hevc | Es::Mpeg2Video | Es::Mpeg4Video | Es::Vc1 => Kind::Video,
-            Es::Adts | Es::Latm | Es::Mpa | Es::Ac3 | Es::Eac3 | Es::Dts | Es::DvdLpcm | Es::BdLpcm | Es::TrueHd => Kind::Audio,
+            Es::Adts | Es::Latm | Es::Mpa | Es::Ac3 | Es::Eac3 | Es::Dts | Es::DvdLpcm | Es::BdLpcm | Es::TrueHd | Es::Opus | Es::Ulaw | Es::Alaw => Kind::Audio,
+            Es::DvbSub | Es::Pgs | Es::DvdSub => Kind::Subtitle,
             Es::Other => Kind::Other,
         }
     }
@@ -130,6 +147,13 @@ impl Es {
             Es::DvdLpcm => "LPCM",
             Es::BdLpcm => "LPCM (Blu-ray)",
             Es::TrueHd => "Dolby TrueHD",
+            Es::Opus => "Opus",
+            Es::Ulaw => "G.711 mu-law",
+            Es::Alaw => "G.711 A-law",
+            // subtitles by the names ffprobe gives them, as the probe lists every subtitle track
+            Es::DvbSub => "dvb_subtitle",
+            Es::Pgs => "hdmv_pgs_subtitle",
+            Es::DvdSub => "dvd_subtitle",
             Es::Other => "data",
         }
     }
@@ -172,6 +196,113 @@ impl Lpcm {
     fn unit_values(&self) -> usize {
         let ch = self.channels as usize;
         [4, 4, 12, 4, 20, 12, 28, 8][ch - 1]
+    }
+}
+
+/// A Blu-ray LPCM frame's 4-octet header (stream type 0x80; each PES packet holds one frame), as public patent texts
+/// describe it (US 7,746,751 B2 and WO 2015/050001 A1): audio_data_payload_size (16 bits, the octets after the
+/// header), channel_assignment (4), sampling_frequency (4: 1 48 kHz, 4 96 kHz, 5 192 kHz), bits_per_sample (2: 1 16
+/// bits, 2 20 bits, 3 24 bits), start_flag (1), 5 reserved. Then the samples, big-endian, channel by channel in
+/// groups of one sample each (20 bits in 24 with the low 4 bits zero); an odd channel count gets a channel of
+/// zeros after the last, so a group always holds an even number of channels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BdLpcm {
+    pub payload: usize,
+    pub assignment: u8,
+    pub rate: u32,
+    pub bits: u32,
+}
+
+impl BdLpcm {
+    /// The header at the start of `d`; None when it is not a valid one (reserved values, a payload that is not
+    /// whole groups).
+    pub fn parse(d: &[u8]) -> Option<BdLpcm> {
+        let h = d.get(..4)?;
+        let rate = match h[2] & 15 {
+            1 => 48_000,
+            4 => 96_000,
+            5 => 192_000,
+            _ => return None,
+        };
+        let l = BdLpcm { payload: u16::from_be_bytes([h[0], h[1]]) as usize, assignment: h[2] >> 4, rate, bits: [0, 16, 20, 24][(h[3] >> 6) as usize] };
+        (l.bits > 0 && l.layout().is_some() && l.payload > 0 && l.payload.is_multiple_of(l.group())).then_some(l)
+    }
+
+    /// The channel assignment: the channels coded (with the padding), the coded channel each output channel comes
+    /// from in WAVE order, and the WAVE channel mask. The coded order is the one Blu-ray LPCM muxers write (front
+    /// left, front right, centre, then the surrounds: left, the two back ones, right; the low-frequency channel
+    /// last): the patents name the channels of each assignment (L C R ...) but not their order in a group.
+    fn layout(&self) -> Option<(usize, &'static [usize], u32)> {
+        Some(match self.assignment {
+            1 => (2, &[0], 0x4),                         // mono
+            3 => (2, &[0, 1], 0x3),                      // L R
+            4 => (4, &[0, 1, 2], 0x7),                   // L R C (3/0)
+            5 => (4, &[0, 1, 2], 0x103),                 // L R S (2/1)
+            6 => (4, &[0, 1, 2, 3], 0x107),              // L R C S (3/1)
+            7 => (4, &[0, 1, 2, 3], 0x603),              // L R LS RS (2/2)
+            8 => (6, &[0, 1, 2, 3, 4], 0x607),           // L R C LS RS (3/2)
+            9 => (6, &[0, 1, 2, 5, 3, 4], 0x60F),        // L R C LS RS LFE (3/2+LFE)
+            10 => (8, &[0, 1, 2, 4, 5, 3, 6], 0x637),    // L R C LS Lb Rb RS (3/4)
+            11 => (8, &[0, 1, 2, 7, 4, 5, 3, 6], 0x63F), // L R C LS Lb Rb RS LFE (3/4+LFE)
+            _ => return None,
+        })
+    }
+
+    /// Channels played (the padding left out).
+    pub fn channels(&self) -> u32 {
+        self.layout().map_or(0, |l| l.1.len() as u32)
+    }
+
+    pub fn mask(&self) -> u32 {
+        self.layout().map_or(0, |l| l.2)
+    }
+
+    /// Octets of a sample value (20 bits are carried in 3).
+    pub fn sample_octets(&self) -> usize {
+        if self.bits == 16 {
+            2
+        } else {
+            3
+        }
+    }
+
+    /// Octets of one group (one sample of every coded channel).
+    pub fn group(&self) -> usize {
+        self.layout().map_or(1, |l| l.0) * self.sample_octets()
+    }
+
+    /// Samples per channel in the frame.
+    pub fn samples(&self) -> u32 {
+        (self.payload / self.group()) as u32
+    }
+
+    /// The samples of a frame's payload `d` (after the header; whole groups only) as plain big-endian samples of
+    /// `sample_octets` each, interleaved in WAVE order, the padding channel left out. `fault` is a test-only control
+    /// that must fail an accuracy check: 3 the channels in reverse order, 5 each sample's octets reversed (9: a
+    /// planted panic, the mutation loop's control).
+    pub fn plain(&self, d: &[u8], fault: u8, out: &mut Vec<u8>) {
+        assert!(fault != 9, "planted panic: the mutation loop's control");
+        let Some((coded, order, _)) = self.layout() else { return };
+        let w = self.sample_octets();
+        let g = coded * w;
+        let n = d.len().min(self.payload) / g;
+        out.reserve(n * order.len() * w);
+        for group in d[..n * g].chunks_exact(g) {
+            for k in 0..order.len() {
+                let c = if fault == 3 { order[order.len() - 1 - k] } else { order[k] };
+                let s = &group[c * w..(c + 1) * w];
+                if fault == 5 {
+                    out.extend(s.iter().rev());
+                } else {
+                    out.extend_from_slice(s);
+                    if self.bits == 20 {
+                        // the 4 bits below a 20-bit sample are not part of it
+                        let last = out.len() - 1;
+                        out[last] &= 0xF0;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -225,19 +356,19 @@ impl Stream {
     /// Why reelport does not play the stream; None when it does (sound: as far as the container goes).
     pub fn refusal(&self) -> Option<String> {
         Some(match self.es {
-            Es::H264 | Es::Hevc | Es::Adts | Es::Ac3 | Es::Eac3 | Es::Dts => return None,
+            // MPEG-2 video: what the stream itself refuses (4:4:4) is found when it is opened (mpeg2::refusal)
+            Es::H264 | Es::Hevc | Es::Mpeg2Video | Es::Adts | Es::Ac3 | Es::Eac3 | Es::Dts | Es::Opus | Es::Ulaw | Es::Alaw | Es::BdLpcm => return None,
             Es::DvdLpcm => match self.lpcm {
                 Some(l) if l.bits == 20 => "20-bit LPCM is not supported yet (16 and 24 bits are)".into(),
                 _ => return None,
             },
-            Es::Mpa if self.layer == 3 || self.layer == 0 => return None,
-            Es::Mpa => format!("MPEG audio layer {} is recognised but not decoded: reelport decodes layer III only", if self.layer == 1 { "I" } else { "II (MP2)" }),
-            Es::Mpeg2Video => "MPEG-2 video (H.262) is recognised but not decoded yet: its software decoder comes with milestone M12".into(),
+            // every layer (I and II by Windows' MPEG audio decoder; without it the open says why)
+            Es::Mpa => return None,
             Es::Mpeg4Video => "MPEG-4 Part 2 video is recognised but not decoded yet: its software decoder comes with milestone M12".into(),
             Es::Vc1 => "VC-1 video is not one reelport decodes".into(),
             Es::Latm => "AAC in LATM (stream type 0x11) is recognised but not read: LATM is defined in ISO/IEC 14496-3, which reelport is not written from".into(),
-            Es::BdLpcm => "LPCM in a transport stream (stream type 0x80): its header is not defined in H.222.0, so it is not read".into(),
             Es::TrueHd => "Dolby TrueHD is not one reelport decodes".into(),
+            Es::DvbSub | Es::Pgs | Es::DvdSub => return None,
             Es::Other => format!("stream type 0x{:02x} is not one reelport plays", self.stream_type),
         })
     }
@@ -446,6 +577,53 @@ fn pes_head(d: &[u8]) -> Option<PesHead> {
     Some(PesHead { sid, len, payload, pts, dts })
 }
 
+/// A packet header of an MPEG-1 system stream (ISO/IEC 11172-1): stuffing, the buffer's size, then the time stamps.
+fn old_packet_head(d: &[u8]) -> Option<PesHead> {
+    if d.len() < 7 || d[..3] != [0, 0, 1] {
+        return None;
+    }
+    let sid = d[3];
+    let n = u16::from_be_bytes([d[4], d[5]]) as usize;
+    let mut at = 6;
+    let (mut pts, mut dts) = (None, None);
+    if sid != 0xBF {
+        while at < 6 + 16 && d.get(at) == Some(&0xFF) {
+            at += 1;
+        }
+        if d.get(at)? >> 6 == 1 {
+            at += 2;
+        }
+        match d.get(at)? >> 4 {
+            2 => {
+                pts = Some(stamp(d.get(at..at + 5)?)?);
+                at += 5;
+            }
+            3 => {
+                pts = Some(stamp(d.get(at..at + 5)?)?);
+                dts = Some(stamp(d.get(at + 5..at + 10)?)?);
+                at += 10;
+            }
+            _ if d[at] == 0x0F => at += 1,
+            _ => return None,
+        }
+    }
+    (at <= 6 + n).then_some(PesHead { sid, len: Some(n), payload: at, pts, dts })
+}
+
+impl Form {
+    /// A program stream, of MPEG-2 or MPEG-1: packs of packets.
+    fn packs(self) -> bool {
+        matches!(self, Form::Ps | Form::OldPs)
+    }
+    fn packet_head(self, d: &[u8]) -> Option<PesHead> {
+        if self == Form::OldPs {
+            old_packet_head(d)
+        } else {
+            pes_head(d)
+        }
+    }
+}
+
 /// CRC_32 of Annex A over a whole section (its CRC_32 included): 0 when it is right.
 pub fn crc32(d: &[u8]) -> u32 {
     static TABLE: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
@@ -464,7 +642,8 @@ pub fn crc32(d: &[u8]) -> u32 {
 }
 
 /// The packet size and the sync byte's place for a transport stream whose packets start at `at` in `d`, by
-/// the sync byte recurring (at least `need` times, or to the end of `d`).
+/// the sync byte recurring (at least `need` times, or from the first packet to the end of a `d` shorter than that: two
+/// that happen to stand near the end say nothing).
 fn ts_form_at(d: &[u8], at: usize, need: usize) -> Option<Form> {
     for (size, lead) in [(188usize, 0usize), (192, 4), (204, 0)] {
         let mut k = 0;
@@ -472,31 +651,31 @@ fn ts_form_at(d: &[u8], at: usize, need: usize) -> Option<Form> {
             k += 1;
         }
         let to_end = at + lead + k * size >= d.len();
-        if k >= need || (k >= 2 && to_end) {
+        if k >= need || (k >= 2 && to_end && at < 204) {
             return Some(Form::Ts { size: size as u32, lead: lead as u32 });
         }
     }
     None
 }
 
-/// An MPEG-2 pack header at `d[at..]`: its whole length (with stuffing), else None. `mpeg1`: the ISO/IEC 11172-1
-/// form ('0010' after the start code) is there instead.
-fn pack_len(d: &[u8], at: usize) -> Option<std::result::Result<usize, ()>> {
-    let p = d.get(at..at + 14)?;
+/// A pack header at `d[at..]`: its whole length (with stuffing) and the form of the stream it is of, MPEG-2's or
+/// MPEG-1's; else None.
+fn pack_head(d: &[u8], at: usize) -> Option<(usize, Form)> {
+    let p = d.get(at..at + 12)?;
     if p[..4] != [0, 0, 1, 0xBA] {
         return None;
     }
     if p[4] >> 6 == 1 {
+        let p = d.get(at..at + 14)?;
         // markers of Table 2-39
         if p[4] & 4 == 0 || p[6] & 4 == 0 || p[8] & 4 == 0 || p[9] & 1 == 0 || p[12] & 3 != 3 {
             return None;
         }
-        return Some(Ok(14 + (p[13] & 7) as usize));
+        return Some((14 + (p[13] & 7) as usize, Form::Ps));
     }
-    if p[4] >> 4 == 2 {
-        return Some(Err(()));
-    }
-    None
+    // ISO/IEC 11172-1: '0010', the clock with its three markers, a marker, the rate, a marker
+    let old = p[4] >> 4 == 2 && p[4] & 1 == 1 && p[6] & 1 == 1 && p[8] & 1 == 1 && p[9] & 0x80 != 0 && p[11] & 1 == 1;
+    old.then_some((12, Form::OldPs))
 }
 
 /// Where a transport stream or program stream starts in the first octets of a file, and its form.
@@ -509,15 +688,11 @@ fn find_start(d: &[u8]) -> Option<(usize, Form)> {
             }
         }
         if d[at] == 0 && d[at + 1] == 0 && d[at + 2] == 1 && d[at + 3] == 0xBA {
-            match pack_len(d, at) {
-                Some(Ok(n)) => {
-                    // another start code where the pack header ends (a system header, a PES packet, a pack)
-                    if d.get(at + n..at + n + 3).is_none_or(|s| s == [0, 0, 1]) {
-                        return Some((at, Form::Ps));
-                    }
+            if let Some((n, form)) = pack_head(d, at) {
+                // another start code where the pack header ends (a system header, a PES packet, a pack)
+                if d.get(at + n..at + n + 3).is_none_or(|s| s == [0, 0, 1]) {
+                    return Some((at, form));
                 }
-                Some(Err(())) => return Some((at, Form::Ps)),
-                None => {}
             }
         }
     }
@@ -528,6 +703,29 @@ fn find_start(d: &[u8]) -> Option<(usize, Form)> {
 /// packet allowed).
 pub fn sniff(d: &[u8]) -> bool {
     find_start(d).is_some()
+}
+
+#[cfg(test)]
+#[test]
+fn random_octets_are_not_a_transport_stream() {
+    // (one MP3, AAC, AC-3 or DTS file in 140 was: two sync bytes a packet apart at the end of what was read)
+    let mut seed = 5u32;
+    let mut random = |n: usize| -> Vec<u8> {
+        (0..n)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 24) as u8
+            })
+            .collect()
+    };
+    let taken = (0..3000).filter(|_| sniff(&random(1500))).count();
+    assert_eq!(taken, 0);
+    // a short stream still is one: three packets, junk before them or not
+    for junk in [0, 100] {
+        let mut d = random(junk + 3 * 188);
+        d[junk..].chunks_mut(188).for_each(|p| p[0] = 0x47);
+        assert!(sniff(&d), "{junk} octets of junk");
+    }
 }
 
 /// A section being put together for one PID.
@@ -610,12 +808,12 @@ fn sniff_es(sid_kind: Kind, d: &[u8]) -> (Es, u8) {
                     return (Es::Adts, 0);
                 }
             }
-            if let Some(h) = crate::sound::mpa::mp3_header(&d[i..]) {
+            if let Some(h) = crate::sound::mpa::mpa_header(&d[i..]) {
                 if d.get(i + h.size..i + h.size + 2).is_none_or(|n| n[0] == 0xFF && n[1] & 0xE0 == 0xE0) {
-                    return (Es::Mpa, 3);
+                    return (Es::Mpa, h.layer);
                 }
             }
-            // layer I or II: the sync and the layer bits (recognised only, not framed)
+            // layer I or II where the frames do not follow on (free format): the sync and the layer bits
             let layer = match (d[i + 1] >> 1) & 3 {
                 2 => 2,
                 3 => 1,
@@ -651,7 +849,12 @@ fn ts_es(stream_type: u8, reg: Option<[u8; 4]>, tags: &[u8]) -> Es {
         0x83 => Es::TrueHd,
         0x84 | 0x87 => Es::Eac3,
         0x82 | 0x85 | 0x86 | 0x8A => Es::Dts,
+        0x90 => Es::Pgs,
+        0x06 if tags.contains(&0x59) => Es::DvbSub,
         0x06 => match reg.as_ref() {
+            Some(b"Opus") => Es::Opus,
+            Some(b"ULAW") => Es::Ulaw,
+            Some(b"ALAW") => Es::Alaw,
             Some(b"AC-3") => Es::Ac3,
             Some(b"EAC3") => Es::Eac3,
             Some(b"DTS1" | b"DTS2" | b"DTS3") => Es::Dts,
@@ -686,6 +889,7 @@ impl Mpeg {
             Form::Ts { size: 192, .. } => "M2TS",
             Form::Ts { .. } => "MPEG-TS",
             Form::Ps => "MPEG-PS",
+            Form::OldPs => "MPEG-1 system stream",
         }
     }
     /// The program a stream belongs to: its start and end.
@@ -702,7 +906,7 @@ impl Mpeg {
     pub fn note(&self) -> String {
         let mut v = Vec::new();
         if self.first > 0 {
-            v.push(format!("{} octets of junk before the first {}: skipped", self.first, if self.form == Form::Ps { "pack" } else { "packet" }));
+            v.push(format!("{} octets of junk before the first {}: skipped", self.first, if self.form.packs() { "pack" } else { "packet" }));
         }
         if self.damage.any() {
             let span = if self.whole { "".to_string() } else { format!(" in the first {} MB and the last {} MB", HEAD_SCAN >> 20, TAIL_SCAN >> 20) };
@@ -742,12 +946,7 @@ pub fn read_with<R: Read + Seek>(r: &mut R, whole: bool) -> Result<Mpeg> {
     let whole = whole && len <= FULL_SCAN;
     match form {
         Form::Ts { .. } => scan_ts(r, &mut m, whole)?,
-        Form::Ps => {
-            if pack_len(&head, first) == Some(Err(())) {
-                return Err("an MPEG-1 system stream (ISO/IEC 11172-1) is recognised but not read: H.222.0 does not give its syntax".into());
-            }
-            scan_ps(r, &mut m, whole)?
-        }
+        Form::Ps | Form::OldPs => scan_ps(r, &mut m, whole)?,
     }
     finish(&mut m)?;
     Ok(m)
@@ -1121,6 +1320,8 @@ fn take_sections(m: &mut Mpeg, pid: u16, sa: &mut SectionAsm, pat_seen: &mut boo
                         match tag {
                             0x05 if body.len() >= 4 => s.registration = Some([body[0], body[1], body[2], body[3]]),
                             0x0A if body.len() >= 3 => s.language = body[..3].iter().map(|&c| if c.is_ascii_graphic() { c as char } else { '?' }).collect(),
+                            // the subtitling descriptor's first entry: ISO 639 language, type, pages
+                            0x59 if body.len() >= 3 && s.language.is_empty() => s.language = body[..3].iter().map(|&c| if c.is_ascii_graphic() { c as char } else { '?' }).collect(),
                             _ => {}
                         }
                         d += 2 + dl;
@@ -1183,9 +1384,9 @@ fn scan_ps<R: Read + Seek>(r: &mut R, m: &mut Mpeg, whole: bool) -> Result<()> {
         match sid {
             0xBA => {
                 let h = win.get(r, pos, 14)?.to_vec();
-                match pack_len(&h, 0) {
-                    Some(Ok(n)) => pos += n as u64,
-                    _ => {
+                match pack_head(&h, 0) {
+                    Some((n, _)) => pos += n as u64,
+                    None => {
                         // damaged pack header: on to the next start code
                         pos += 4;
                         damage.resyncs += 1;
@@ -1250,7 +1451,7 @@ fn scan_ps<R: Read + Seek>(r: &mut R, m: &mut Mpeg, whole: bool) -> Result<()> {
             0xBE | 0xBF | 0xF0..=0xFF if sid != 0xFD => continue,
             _ => {}
         }
-        let Some(h) = pes_head(&body) else {
+        let Some(h) = m.form.packet_head(&body) else {
             damage.bad_pes += 1;
             continue;
         };
@@ -1268,6 +1469,7 @@ fn scan_ps<R: Read + Seek>(r: &mut R, m: &mut Mpeg, whole: bool) -> Result<()> {
             0xE0..=0xEF => Kind::Video,
             0xBD => match sub {
                 Some(0x80..=0x8F | 0xA0..=0xA7) => Kind::Audio,
+                Some(0x20..=0x3F) => Kind::Subtitle,
                 _ => Kind::Other,
             },
             _ => Kind::Other,
@@ -1317,6 +1519,7 @@ fn scan_ps<R: Read + Seek>(r: &mut R, m: &mut Mpeg, whole: bool) -> Result<()> {
             (0xBD, Some(0x80..=0x87)) => Es::Ac3,
             (0xBD, Some(0x88..=0x8F)) => Es::Dts,
             (0xBD, Some(0xA0..=0xA7)) => Es::DvdLpcm,
+            (0xBD, Some(0x20..=0x3F)) => Es::DvdSub,
             _ => match st.map(|t| ts_es(t, None, &[])) {
                 Some(es) if es != Es::Other => es,
                 _ => Es::Other,
@@ -1338,9 +1541,9 @@ fn ps_resync<R: Read + Seek>(r: &mut R, win: &mut Win, from: u64, len: u64) -> R
         if d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 1 {
             let sid = d[i + 3];
             let ok = match sid {
-                0xBA => matches!(pack_len(&d, i), Some(Ok(_))),
+                0xBA => pack_head(&d, i).is_some(),
                 0xBB | 0xBC | 0xBE | 0xBF => true,
-                0xBD | 0xC0..=0xEF | 0xFD => pes_head(&d[i..]).is_some(),
+                0xBD | 0xC0..=0xEF | 0xFD => pes_head(&d[i..]).or_else(|| old_packet_head(&d[i..])).is_some(),
                 _ => false,
             };
             if ok {
@@ -1359,8 +1562,8 @@ fn finish(m: &mut Mpeg) -> Result<()> {
     for s in &mut m.streams {
         // what the data says: the stream type names the codec family, the data the details (AC-3 or E-AC-3,
         // the MPEG audio layer); a PS stream without a map, or private data in a TS, is known from its data
-        let ps_video = m.form == Form::Ps && (0xE0..=0xEF).contains(&s.pid) && s.sub.is_none();
-        let ps_audio = m.form == Form::Ps && (0xC0..=0xDF).contains(&s.pid) && s.sub.is_none();
+        let ps_video = m.form.packs() && (0xE0..=0xEF).contains(&s.pid) && s.sub.is_none();
+        let ps_audio = m.form.packs() && (0xC0..=0xDF).contains(&s.pid) && s.sub.is_none();
         match s.es {
             Es::Mpa | Es::Ac3 | Es::Eac3 | Es::Dts | Es::Adts => {
                 // the data settles AC-3 against E-AC-3 and the MPEG audio layer, never the family
@@ -1442,6 +1645,12 @@ pub struct Pes {
     pub lost_before: bool,
     /// The DVD LPCM header's format octet.
     pub lpcm: Option<u8>,
+    /// Where in `data` octets of a damaged packet were lost (transport streams: the payload of TS packets lost or
+    /// left out); a damaged packet with none here lost data at an unknown place.
+    pub holes: Vec<usize>,
+    /// Marked by its writer as a picture that lost data before it was written (rtsp::mux::DAMAGED: slices left out,
+    /// what is there whole).
+    pub incomplete: bool,
 }
 
 /// A PES packet being put together from TS packets.
@@ -1454,6 +1663,43 @@ struct Asm {
     pos: u64,
     rai: bool,
     damaged: bool,
+    /// Where in `buf` data was lost.
+    holes: Vec<usize>,
+    /// The first packet carried rtsp::mux::DAMAGED.
+    marked: bool,
+}
+
+impl Asm {
+    /// Data of the packet in progress was lost here (a continuity gap, a packet left out).
+    fn lose(&mut self) {
+        if self.on {
+            self.damaged = true;
+            if self.holes.last() != Some(&self.buf.len()) && self.holes.len() < 64 {
+                self.holes.push(self.buf.len());
+            }
+        }
+    }
+}
+
+/// The picture size in an MPEG-1/2 video stream's first sequence header (00 00 01 B3: 12-bit width, 12-bit
+/// height), from its first PES packets; None when there is none there.
+pub fn mpeg2_size<R: Read + Seek>(r: &mut R, m: &Mpeg, s: &Stream) -> Result<Option<(u32, u32)>> {
+    let mut pes = PesReader::new(m, &[s]);
+    let mut tail: Vec<u8> = Vec::new();
+    for _ in 0..64 {
+        let Some(p) = pes.next(r)? else { break };
+        tail.extend_from_slice(&p.data);
+        if let Some(i) = tail.windows(4).position(|w| w == [0, 0, 1, 0xB3]) {
+            if let Some(b) = tail.get(i + 4..i + 7) {
+                let (w, h) = ((b[0] as u32) << 4 | (b[1] as u32) >> 4, (b[1] as u32 & 15) << 8 | b[2] as u32);
+                return Ok((w > 0 && h > 0).then_some((w, h)));
+            }
+        }
+        // keep only what a header split over two packets needs
+        let keep = tail.len().saturating_sub(6);
+        tail.drain(..keep);
+    }
+    Ok(None)
 }
 
 /// PES packets of chosen streams, in file order.
@@ -1479,7 +1725,7 @@ impl PesReader {
         let keys: Vec<u32> = streams.iter().map(|s| s.key()).collect();
         let asm = match m.form {
             Form::Ts { .. } => streams.iter().map(|s| Asm { pid: s.pid, ..Default::default() }).collect(),
-            Form::Ps => Vec::new(),
+            Form::Ps | Form::OldPs => Vec::new(),
         };
         PesReader { form: m.form, first: m.first, len: m.len, pos: m.first, keys, lost: Vec::new(), asm, ready: VecDeque::new(), win: Win::new(), damage: Damage::default(), ended: false, limit: m.len }
     }
@@ -1498,6 +1744,7 @@ impl PesReader {
             a.on = false;
             a.buf.clear();
             a.damaged = false;
+            a.holes.clear();
         }
         self.ready.clear();
         self.ended = false;
@@ -1514,7 +1761,7 @@ impl PesReader {
             }
             match self.form {
                 Form::Ts { size, lead } => self.ts_packet(r, size as u64, lead as usize)?,
-                Form::Ps => self.ps_packet(r)?,
+                Form::Ps | Form::OldPs => self.ps_packet(r)?,
             }
         }
     }
@@ -1526,7 +1773,8 @@ impl PesReader {
         }
         a.on = false;
         let buf = std::mem::take(&mut a.buf);
-        let (pos, rai, mut damaged, pid) = (a.pos, a.rai, a.damaged, a.pid);
+        let mut holes = std::mem::take(&mut a.holes);
+        let (pos, rai, mut damaged, pid, a_marked) = (a.pos, a.rai, a.damaged, a.pid, a.marked);
         let Some(h) = pes_head(&buf) else {
             self.damage.bad_pes += 1;
             return;
@@ -1537,14 +1785,18 @@ impl PesReader {
                 if data.len() < 6 + n {
                     damaged = true;
                     self.damage.bad_pes += 1;
+                    holes.push(data.len());
                 }
                 (6 + n).min(data.len())
             }
             None => data.len(),
         };
         data.truncate(end);
-        data.drain(..h.payload.min(data.len()));
-        self.ready.push_back(Pes { key: (pid as u32) << 8, pts: h.pts, dts: h.dts, data, pos, rai, damaged, lost_before: false, lpcm: None });
+        let head = h.payload.min(data.len());
+        data.drain(..head);
+        // the holes where they are in the payload (one in the header: at its start)
+        let holes: Vec<usize> = holes.iter().map(|&x| x.saturating_sub(head).min(data.len())).collect();
+        self.ready.push_back(Pes { key: (pid as u32) << 8, pts: h.pts, dts: h.dts, data, pos, rai, damaged, lost_before: false, lpcm: None, holes, incomplete: a_marked });
     }
 
     fn flush(&mut self) {
@@ -1563,7 +1815,7 @@ impl PesReader {
                 let left = self.len.saturating_sub(self.pos);
                 if self.limit >= self.len && left > 0 {
                     for a in self.asm.iter_mut().filter(|a| a.on) {
-                        a.damaged = true;
+                        a.lose();
                     }
                     self.damage.cut = left;
                 }
@@ -1591,7 +1843,7 @@ impl PesReader {
                     self.pos = from + i as u64;
                     // a packet of any stream may have been lost
                     for a in &mut self.asm {
-                        a.damaged |= a.on;
+                        a.lose();
                         a.cc = None;
                     }
                 }
@@ -1612,22 +1864,29 @@ impl PesReader {
             // transport_error_indicator: the packet's data is not to be trusted
             self.damage.tei += 1;
             let a = &mut self.asm[i];
-            a.damaged |= a.on;
+            a.lose();
             a.cc = None;
             return Ok(());
         }
         let pusi = pk[1] & 0x40 != 0;
-        let (mut at, mut disc, mut rai) = (4usize, false, false);
+        let (mut at, mut disc, mut rai, mut marked) = (4usize, false, false, false);
         if afc & 2 != 0 {
             let alen = pk[4] as usize;
             if alen > 183 {
                 let a = &mut self.asm[i];
-                a.damaged |= a.on;
+                a.lose();
                 return Ok(());
             }
             if alen > 0 {
-                disc = pk[5] & 0x80 != 0;
-                rai = pk[5] & 0x40 != 0;
+                let f = pk[5];
+                disc = f & 0x80 != 0;
+                rai = f & 0x40 != 0;
+                if f & 0x02 != 0 {
+                    // transport_private_data after the PCR, OPCR and splice_countdown that are there
+                    let p = 6 + if f & 0x10 != 0 { 6 } else { 0 } + if f & 0x08 != 0 { 6 } else { 0 } + if f & 0x04 != 0 { 1 } else { 0 };
+                    let n = pk.get(p).copied().unwrap_or(0) as usize;
+                    marked = p + 1 + n <= 5 + alen && pk.get(p + 1..p + 1 + n) == Some(&crate::rtsp::mux::DAMAGED[..]);
+                }
             }
             at = 5 + alen;
         }
@@ -1645,7 +1904,7 @@ impl PesReader {
                         self.damage.discontinuities += 1;
                     } else {
                         self.damage.cc_errors += 1;
-                        a.damaged |= a.on;
+                        a.lose();
                     }
                 }
             }
@@ -1658,14 +1917,16 @@ impl PesReader {
             a.buf.clear();
             a.pos = here;
             a.rai = rai;
+            a.marked = marked;
             a.damaged = false;
+            a.holes.clear();
         }
         let a = &mut self.asm[i];
         if !a.on {
             return Ok(());
         }
         if a.buf.len() + (188 - at) > MAX_PES {
-            a.damaged = true;
+            a.lose();
             return Ok(());
         }
         a.buf.extend_from_slice(&pk[at..]);
@@ -1686,7 +1947,7 @@ impl PesReader {
             // in progress may lack its end
             if stop >= self.len {
                 for key in std::mem::take(&mut self.lost) {
-                    self.ready.push_back(Pes { key, pts: None, dts: None, data: Vec::new(), pos: self.pos, rai: false, damaged: false, lost_before: true, lpcm: None });
+                    self.ready.push_back(Pes { key, pts: None, dts: None, data: Vec::new(), pos: self.pos, rai: false, damaged: false, lost_before: true, lpcm: None, holes: Vec::new(), incomplete: false });
                 }
             }
             self.ended = true;
@@ -1710,10 +1971,7 @@ impl PesReader {
         let sid = d[3];
         if sid == 0xBA {
             let h = self.win.get(r, self.pos, 14)?.to_vec();
-            self.pos += match pack_len(&h, 0) {
-                Some(Ok(n)) => n as u64,
-                _ => 4,
-            };
+            self.pos += pack_head(&h, 0).map_or(4, |(n, _)| n as u64);
             return Ok(());
         }
         if sid == 0xB9 {
@@ -1732,7 +1990,7 @@ impl PesReader {
         }
         // a quick look at the sub-stream before reading the whole packet
         let body = self.win.get(r, here, 6 + n)?.to_vec();
-        let Some(h) = pes_head(&body) else {
+        let Some(h) = self.form.packet_head(&body) else {
             self.damage.bad_pes += 1;
             return Ok(());
         };
@@ -1767,7 +2025,7 @@ impl PesReader {
             }
             None => false,
         };
-        self.ready.push_back(Pes { key, pts: h.pts, dts: h.dts, data: payload[skip..].to_vec(), pos: here, rai: false, damaged, lost_before, lpcm });
+        self.ready.push_back(Pes { key, pts: h.pts, dts: h.dts, data: payload[skip..].to_vec(), pos: here, rai: false, damaged, lost_before, lpcm, holes: Vec::new(), incomplete: false });
         Ok(())
     }
 }
@@ -1784,9 +2042,14 @@ pub struct Au {
     pub dts: Option<i64>,
     pub pos: u64,
     pub rai: bool,
-    /// The video's own keyframe test: an IDR picture (H.264), an IRAP picture (HEVC).
+    /// The video's own keyframe test: an IDR picture (H.264), an IRAP picture (HEVC), an I picture (MPEG-2).
     pub key: bool,
     pub damaged: bool,
+    /// Where in `data` octets were lost (transport stream packets missing); empty when nothing was, or when a damaged
+    /// access unit lost data at an unknown place.
+    pub holes: Vec<usize>,
+    /// Its PES packet was marked as a picture that lost data before it was written (Pes::incomplete).
+    pub incomplete: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1798,11 +2061,15 @@ struct Mark {
     rai: bool,
     damaged: bool,
     lost_before: bool,
+    incomplete: bool,
 }
 
-/// Cuts an Annex B stream into access units.
+/// Cuts an Annex B stream (or an MPEG-2 video stream) into access units.
 pub struct Aus {
     hevc: bool,
+    /// MPEG-2 video: start codes, not NAL units; `field` is the parity of a first field whose second has not come.
+    mpeg2: bool,
+    field: Option<u8>,
     buf: Vec<u8>,
     marks: VecDeque<Mark>,
     /// The current access unit's first start code in `buf`, where scanning for the next goes on, and what the
@@ -1813,11 +2080,17 @@ pub struct Aus {
     key: bool,
     /// The PES packet the current access unit starts in.
     containing: Option<Mark>,
+    /// Where in `buf` data was lost (the PES packets' holes).
+    holes: VecDeque<usize>,
 }
 
 impl Aus {
     pub fn new(hevc: bool) -> Aus {
-        Aus { hevc, buf: Vec::new(), marks: VecDeque::new(), start: None, scan: 0, vcl: false, key: false, containing: None }
+        Aus { hevc, mpeg2: false, field: None, buf: Vec::new(), marks: VecDeque::new(), start: None, scan: 0, vcl: false, key: false, containing: None, holes: VecDeque::new() }
+    }
+
+    pub fn new_mpeg2() -> Aus {
+        Aus { mpeg2: true, ..Aus::new(false) }
     }
 
     pub fn reset(&mut self) {
@@ -1828,6 +2101,8 @@ impl Aus {
         self.vcl = false;
         self.key = false;
         self.containing = None;
+        self.field = None;
+        self.holes.clear();
     }
 
     pub fn push(&mut self, p: &Pes) {
@@ -1835,13 +2110,44 @@ impl Aus {
             // no access unit ends in this much data: damage
             self.reset();
         }
-        self.marks.push_back(Mark { at: self.buf.len(), pts: p.pts, dts: p.dts, pos: p.pos, rai: p.rai, damaged: p.damaged, lost_before: p.lost_before });
+        if self.holes.len() < 256 {
+            self.holes.extend(p.holes.iter().map(|&h| self.buf.len() + h));
+        }
+        self.marks.push_back(Mark { at: self.buf.len(), pts: p.pts, dts: p.dts, pos: p.pos, rai: p.rai, damaged: p.damaged, lost_before: p.lost_before, incomplete: p.incomplete });
         self.buf.extend_from_slice(&p.data);
     }
 
     /// Whether the NAL unit whose header starts at `h` begins a new access unit, and what it is (VCL, key).
-    fn nal(&self, h: usize) -> Option<(bool, bool, bool)> {
+    fn nal(&mut self, h: usize) -> Option<(bool, bool, bool)> {
         let b = &self.buf;
+        if self.mpeg2 {
+            // h: the start code value. A picture's slices are its VCL data; a sequence header, a group of pictures
+            // header or a picture start code after them begins the next access unit, except the second field of a
+            // pair (its parity from the first field's picture coding extension)
+            let (code, b1, b3) = (*b.get(h)?, *b.get(h + 1)?, *b.get(h + 3)?);
+            return Some(match code {
+                0x01..=0xAF => (false, true, false),
+                0xB3 | 0xB8 => {
+                    // a pair left without its second field ends here too
+                    self.field = None;
+                    (self.vcl, false, false)
+                }
+                0x00 => {
+                    let key = (*b.get(h + 2)? >> 3) & 7 == 1;
+                    (self.vcl && self.field.is_none(), false, key)
+                }
+                0xB5 if b1 >> 4 == 8 => {
+                    let structure = b3 & 3;
+                    self.field = match (structure, self.field) {
+                        (3, _) => None,
+                        (s, Some(f)) if s != f => None,
+                        (s, _) => Some(s),
+                    };
+                    (false, false, false)
+                }
+                _ => (false, false, false),
+            });
+        }
         if self.hevc {
             let (b0, b1, b2) = (*b.get(h)?, *b.get(h + 1)?, *b.get(h + 2)?);
             let t = (b0 >> 1) & 0x3F;
@@ -1866,7 +2172,7 @@ impl Aus {
 
     /// The next complete access unit (`end`: the stream has ended, the last one is complete as it is).
     pub fn take(&mut self, end: bool) -> Option<Au> {
-        let need = if self.hevc { 3 } else { 2 };
+        let need = if self.mpeg2 { 4 } else if self.hevc { 3 } else { 2 };
         loop {
             let b = &self.buf;
             let mut i = self.scan;
@@ -1891,7 +2197,13 @@ impl Aus {
             self.scan = sc + 3;
             let (new, vcl, key) = self.nal(sc + 3)?;
             match self.start {
+                None if self.mpeg2 && !matches!(self.buf.get(sc + 3), Some(0x00 | 0xB3 | 0xB8)) => {
+                    // MPEG-2 after a restart: the end of a picture (its slices) before the first header is not an
+                    // access unit; dropped with the next one's start, which keeps the time stamp of the packet it
+                    // is in (a seek starts at that packet)
+                }
                 None => {
+                    self.field = None;
                     // the first access unit begins at the first start code; data before it is dropped
                     let at = if sc > 0 && self.buf[sc - 1] == 0 { sc - 1 } else { sc };
                     self.drop_before(at);
@@ -1901,8 +2213,9 @@ impl Aus {
                     self.key = key;
                 }
                 Some(_) if new => {
-                    // the zero_byte before a 4-octet start code goes with the new access unit
-                    let cut = if sc > 0 && self.buf[sc - 1] == 0 { sc - 1 } else { sc };
+                    // the zero_byte before a 4-octet start code goes with the new access unit (in MPEG-2 the octet before
+                    // may be the last slice's own: its codes can end in zeros)
+                    let cut = if !self.mpeg2 && sc > 0 && self.buf[sc - 1] == 0 { sc - 1 } else { sc };
                     let au = self.cut(cut);
                     self.scan = sc - cut + 3;
                     self.vcl = vcl;
@@ -1924,6 +2237,10 @@ impl Aus {
         self.buf.drain(..at);
         for m in &mut self.marks {
             m.at = m.at.saturating_sub(at);
+        }
+        self.holes.retain(|&h| h >= at);
+        for h in &mut self.holes {
+            *h -= at;
         }
     }
 
@@ -1955,8 +2272,20 @@ impl Aus {
         for m in &mut self.marks {
             m.at = m.at.saturating_sub(end);
         }
+        // a hole at the very end goes with this access unit (its last NAL unit may be cut short)
+        let mut holes = Vec::new();
+        while let Some(&h) = self.holes.front() {
+            if h > end {
+                break;
+            }
+            holes.push(h);
+            self.holes.pop_front();
+        }
+        for h in &mut self.holes {
+            *h -= end;
+        }
         let (pts, dts) = taken.map_or((None, None), |m| (m.pts, m.dts));
-        Some(Au { data, pts, dts, pos: c.map_or(0, |m| m.pos), rai: c.is_some_and(|m| m.rai), key: self.key, damaged })
+        Some(Au { data, pts, dts, pos: c.map_or(0, |m| m.pos), rai: c.is_some_and(|m| m.rai), key: self.key, damaged: damaged || !holes.is_empty(), holes, incomplete: c.is_some_and(|m| m.incomplete) })
     }
 }
 
@@ -1987,25 +2316,70 @@ pub struct Frames {
     lpcm_whole: bool,
     /// The LPCM group boundary is to be found again (after a loss or a seek).
     realign: bool,
+    /// MPEG audio: the stream's layer (0: any).
+    pub layer: u8,
 }
 
 /// The frame at the start of `d`: its length, samples and rate; None when no frame starts there.
-fn frame_at(es: Es, d: &[u8]) -> Option<(usize, u32, u32, bool)> {
+fn frame_at(es: Es, layer: u8, d: &[u8]) -> Option<(usize, u32, u32, bool)> {
     match es {
         Es::Adts => crate::sound::mpa::adts_header(d).map(|h| (h.size, 1024 * h.blocks as u32, h.rate, true)),
-        Es::Mpa => crate::sound::mpa::mp3_header(d).map(|h| (h.size, h.samples, h.rate, true)),
+        // MPEG audio: frames of the stream's layer (any, when it is not known)
+        Es::Mpa => crate::sound::mpa::mpa_header(d).filter(|h| layer == 0 || h.layer == layer).map(|h| (h.size, h.samples, h.rate, true)),
         Es::Ac3 | Es::Eac3 => crate::sound::ac3::sync(d).map(|s| (s.size, 256 * s.blocks as u32, s.rate, s.starts_unit())),
         Es::Dts => match crate::sound::dts::sync(d) {
             Some(s) => Some((s.file_len, s.samples, s.rate, true)),
             None => crate::sound::dts::ext_len(d).map(|n| (n, 0, 0, false)),
         },
+        // Blu-ray LPCM: one frame a packet, its header giving its length
+        Es::BdLpcm => BdLpcm::parse(d).map(|h| (4 + h.payload, h.samples(), h.rate, true)),
+        Es::Opus | Es::Ulaw | Es::Alaw => control_frame(d).map(|(head, n)| {
+            let body = &d[head.min(d.len())..(head + n).min(d.len())];
+            if es == Es::Opus {
+                (head + n, crate::sound::opus::Decoder::packet_samples(body) as u32, 48_000, true)
+            } else {
+                (head + n, n as u32, 8_000, true)
+            }
+        }),
         _ => None,
     }
 }
 
+/// An opus_control_header at the start of `d` (ETSI TS 102 366 annex: the 11-bit prefix 0x3FF, trim and extension
+/// flags, au_size as 0xFF octets and a last one, then the trims and the extension): (its length, the packet's).
+pub fn control_frame(d: &[u8]) -> Option<(usize, usize)> {
+    if d.len() < 3 || d[0] != 0x7F || d[1] & 0xE0 != 0xE0 {
+        return None;
+    }
+    let flags = d[1];
+    let mut i = 2;
+    let mut n = 0usize;
+    loop {
+        let b = *d.get(i)?;
+        i += 1;
+        n += b as usize;
+        if b != 0xFF {
+            break;
+        }
+        if n > 1 << 20 {
+            return None;
+        }
+    }
+    if flags & 0x10 != 0 {
+        i += 2;
+    }
+    if flags & 0x08 != 0 {
+        i += 2;
+    }
+    if flags & 0x04 != 0 {
+        i += 1 + *d.get(i)? as usize;
+    }
+    (n > 0).then_some((i, n))
+}
+
 impl Frames {
     pub fn new(es: Es, lpcm: Option<Lpcm>) -> Frames {
-        Frames { es, buf: Vec::new(), marks: VecDeque::new(), containing: None, locked: false, lpcm, lpcm_whole: true, realign: false }
+        Frames { es, buf: Vec::new(), marks: VecDeque::new(), containing: None, locked: false, lpcm, lpcm_whole: true, realign: false, layer: 0 }
     }
 
     pub fn reset(&mut self) {
@@ -2031,7 +2405,7 @@ impl Frames {
                 self.lpcm_whole &= p.data.len().is_multiple_of(l.group());
             }
         }
-        self.marks.push_back(Mark { at: self.buf.len(), pts: p.pts, dts: p.dts, pos: p.pos, rai: p.rai, damaged: p.damaged, lost_before: p.lost_before });
+        self.marks.push_back(Mark { at: self.buf.len(), pts: p.pts, dts: p.dts, pos: p.pos, rai: p.rai, damaged: p.damaged, lost_before: p.lost_before, incomplete: p.incomplete });
         self.buf.extend_from_slice(&p.data);
     }
 
@@ -2071,7 +2445,7 @@ impl Frames {
         let mut i = 0;
         let mut got = None;
         while i + 16 <= self.buf.len() || (end && i + 7 <= self.buf.len()) {
-            let Some((n, samples, rate, starts)) = frame_at(self.es, &self.buf[i..]).filter(|f| f.0 > 0 && f.3) else {
+            let Some((n, samples, rate, starts)) = frame_at(self.es, self.layer, &self.buf[i..]).filter(|f| f.0 > 0 && f.3) else {
                 i += 1;
                 continue;
             };
@@ -2082,7 +2456,7 @@ impl Frames {
                 if i + len + 16 > self.buf.len() && !end {
                     break None;
                 }
-                match self.buf.get(i + len..).and_then(|d| frame_at(self.es, d)) {
+                match self.buf.get(i + len..).and_then(|d| frame_at(self.es, self.layer, d)) {
                     Some((m, _, _, false)) if m > 0 => len += m,
                     Some(_) => break Some(true),
                     None => break Some(i + len >= self.buf.len()),
@@ -2355,6 +2729,57 @@ pub struct VideoTrack {
     ahead: VecDeque<Au>,
     /// The RASL pictures after the keyframe decoding starts at are being dropped (HEVC).
     drop_rasl: bool,
+    /// A live stream that loses data (H.264 and HEVC): once a keyframe has started decoding, a damaged access unit
+    /// is handed on with the NAL units data was lost from taken out (`conceal_nals`), and one with nothing left (or
+    /// lost at an unknown place) is left out, instead of everything waiting for the next keyframe; the player
+    /// conceals what is missing.
+    pub conceal: bool,
+    /// Damaged access units handed on with what was left of them.
+    pub concealed: u64,
+    /// The access unit handed out last lost data (on the network before it was written, or in this stream): the
+    /// player conceals what is missing.
+    pub last_damaged: bool,
+    /// Where seeks start looking: (time, unwrapped like the PTS, file offset) pairs in time order, a DVD title's time
+    /// map; empty: the whole file is bisected.
+    pub index: Vec<(i64, u64)>,
+}
+
+/// An access unit's NAL units with every one that data was lost from (a hole at `holes`) taken out: from the last
+/// start code wholly before a hole to the first one at or after it (a start code made across a hole is not one).
+/// None when no VCL NAL unit is left (`vcl`: whether a NAL unit's first header octet is a slice's).
+pub fn conceal_nals(data: &[u8], holes: &[usize], vcl: impl Fn(u8) -> bool) -> Option<Vec<u8>> {
+    let mut starts = Vec::new();
+    let mut i = 0;
+    while i + 3 <= data.len() {
+        if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            starts.push(i);
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    // the spans taken out
+    let mut cut: Vec<(usize, usize)> = Vec::new();
+    for &h in holes {
+        let from = starts.iter().rev().find(|&&s| s + 3 <= h).copied().unwrap_or(0);
+        let to = starts.iter().find(|&&s| s >= h).copied().unwrap_or(data.len());
+        cut.push((from, to));
+    }
+    let gone = |s: usize| cut.iter().any(|&(a, b)| s >= a && s < b);
+    let mut out = Vec::with_capacity(data.len());
+    let mut any_vcl = false;
+    for (k, &s) in starts.iter().enumerate() {
+        if gone(s) {
+            continue;
+        }
+        let end = starts.get(k + 1).copied().unwrap_or(data.len());
+        let end = cut.iter().filter(|&&(a, _)| a > s && a < end).map(|&(a, _)| a).min().unwrap_or(end);
+        if data.get(s + 3).is_some_and(|&b| vcl(b)) {
+            any_vcl = true;
+        }
+        out.extend_from_slice(&data[s..end]);
+    }
+    any_vcl.then_some(out)
 }
 
 /// An access unit handed out: presentation time in ticks from the program's start; `exact` when it came with its
@@ -2372,13 +2797,24 @@ impl VideoTrack {
         let (t0, end) = m.span(&s);
         let pes = PesReader::new(m, &[&s]);
         let hevc = s.es == Es::Hevc;
+        let aus = if s.es == Es::Mpeg2Video { Aus::new_mpeg2() } else { Aus::new(hevc) };
         let mut line = Line::default();
         line.reset(s.first.unwrap_or(t0));
-        VideoTrack { program: s.program, stream: s, pes, aus: Aus::new(hevc), t0, end, line, need_key: true, max_pts: None, last_tag: 0, damaged: 0, waited: 0, eos: false, first: m.first, len: m.len, time_span: (t0, end), decode_times: false, ahead: VecDeque::new(), drop_rasl: false }
+        VideoTrack { program: s.program, stream: s, pes, aus, t0, end, line, need_key: true, max_pts: None, last_tag: 0, damaged: 0, waited: 0, eos: false, first: m.first, len: m.len, time_span: (t0, end), decode_times: false, ahead: VecDeque::new(), drop_rasl: false, conceal: false, concealed: 0, last_damaged: false, index: Vec::new() }
     }
 
     pub fn damage(&self) -> Damage {
         self.pes.damage
+    }
+
+    /// Reads on from the first picture, keyframe or not (a piece that goes on from the one before it).
+    pub fn go_on(&mut self) {
+        self.need_key = false;
+    }
+
+    /// The program's start (ticks, unwrapped): the time the track's times count from.
+    pub fn origin(&self) -> i64 {
+        self.t0
     }
 
     fn time_at(&self, pos: u64) -> i64 {
@@ -2408,15 +2844,30 @@ impl VideoTrack {
         }
     }
 
-    /// The next access unit to decode (damaged ones skipped, then everything up to the next keyframe).
+    /// The next access unit to decode (damaged ones skipped, then everything up to the next keyframe; with `conceal`,
+    /// after the first keyframe, damaged ones handed on with what is left of them).
     pub fn next<R: Read + Seek>(&mut self, r: &mut R) -> Result<Option<VideoAu>> {
         let period = self.stream.period.max(1);
+        let hevc = self.stream.es == Es::Hevc;
+        let nal_codec = matches!(self.stream.es, Es::H264 | Es::Hevc);
         loop {
-            let Some(au) = self.raw_next(r)? else { return Ok(None) };
+            let Some(mut au) = self.raw_next(r)? else { return Ok(None) };
             if au.damaged {
                 self.damaged += 1;
-                self.need_key = true;
-                continue;
+                if !(self.conceal && nal_codec && !self.need_key) {
+                    self.need_key = true;
+                    continue;
+                }
+                let vcl = |b: u8| if hevc { (b >> 1) & 0x3F < 32 } else { matches!(b & 0x1F, 1 | 5) };
+                match conceal_nals(&au.data, &au.holes, vcl) {
+                    Some(d) if !au.holes.is_empty() => {
+                        au.data = d;
+                        self.concealed += 1;
+                    }
+                    // lost at an unknown place, or no picture data left: this one is left out (the pictures after
+                    // it are decoded against the nearest picture there is)
+                    _ => continue,
+                }
             }
             if self.need_key && !au.key {
                 self.waited += 1;
@@ -2458,6 +2909,7 @@ impl VideoTrack {
             }
             self.max_pts = Some(self.max_pts.map_or(pts, |m| m.max(pts)));
             self.last_tag = pts;
+            self.last_damaged = au.damaged || au.incomplete;
             return Ok(Some(VideoAu { au, pts, exact }));
         }
     }
@@ -2508,8 +2960,18 @@ impl VideoTrack {
     /// keyframe when there is none before); returns that keyframe's time.
     pub fn seek<R: Read + Seek>(&mut self, r: &mut R, t: i64) -> Result<Option<i64>> {
         let target = self.t0 + t.max(0);
-        // bisection: the last position whose first time stamp is at or before the target
+        // bisection: the last position whose first time stamp is at or before the target (between the index's
+        // entries around it when there is an index)
         let (mut lo, mut hi) = (self.first, self.len);
+        if !self.index.is_empty() {
+            let k = self.index.partition_point(|e| e.0 <= target);
+            if k > 0 {
+                lo = self.index[k - 1].1.clamp(self.first, self.len);
+            }
+            if let Some(e) = self.index.get(k + 1) {
+                hi = e.1.clamp(lo, self.len);
+            }
+        }
         while hi - lo > BISECT_SPAN {
             let mid = lo + (hi - lo) / 2;
             match self.probe(r, mid)? {
@@ -2618,7 +3080,8 @@ impl SoundTrack {
         let pes = PesReader::new(m, &[&s]);
         let mut line = Line::default();
         line.reset(s.first.unwrap_or(t0));
-        let frames = Frames::new(s.es, s.lpcm);
+        let mut frames = Frames::new(s.es, s.lpcm);
+        frames.layer = s.layer;
         SoundTrack { stream: s, pes, frames, t0, line, eos: false, first: m.first, len: m.len, span: (t0, end), rate: 0, next_pos: None, damaged: 0 }
     }
 
@@ -2785,6 +3248,17 @@ pub(crate) mod tests {
     use super::*;
     use std::io::Cursor;
 
+    #[test]
+    fn subtitle_streams_by_stream_type_and_descriptor() {
+        assert_eq!(ts_es(0x06, None, &[0x0A, 0x59]), Es::DvbSub);
+        assert_eq!(ts_es(0x90, None, &[]), Es::Pgs);
+        // private data without the subtitling descriptor stays unknown (then sniffed for sound), not subtitles
+        assert_eq!(ts_es(0x06, None, &[0x0A]), Es::Other);
+        assert_eq!(ts_es(0x06, Some(*b"AC-3"), &[]), Es::Ac3);
+        assert_eq!([Es::DvbSub.kind(), Es::Pgs.kind(), Es::DvdSub.kind()], [Kind::Subtitle; 3]);
+        assert_eq!(Es::DvbSub.name(), "dvb_subtitle");
+    }
+
     /// A 5-octet time stamp field with prefix `p` ('0010' PTS only, '0011' PTS with DTS, '0001' DTS).
     fn ts_field(p: u8, t: i64) -> [u8; 5] {
         let t = t & (WRAP - 1);
@@ -2853,6 +3327,89 @@ pub(crate) mod tests {
             at += take;
             first = false;
         }
+    }
+
+    /// A Blu-ray LPCM frame: the 4-octet header (`assignment`, rate code, bits code), then `samples` groups of
+    /// `coded` channels with the value of `value(sample, channel)` (big-endian, 2 or 3 octets).
+    pub fn bd_lpcm_frame(assignment: u8, rate_code: u8, bits_code: u8, coded: usize, samples: usize, value: impl Fn(usize, usize) -> i32) -> Vec<u8> {
+        let w = if bits_code == 1 { 2 } else { 3 };
+        let payload = samples * coded * w;
+        let mut f = (payload as u16).to_be_bytes().to_vec();
+        f.extend([(assignment << 4) | rate_code, (bits_code << 6) | 0x20]);
+        for s in 0..samples {
+            for c in 0..coded {
+                f.extend(&value(s, c).to_be_bytes()[4 - w..]);
+            }
+        }
+        f
+    }
+
+    /// A small TS holding one Blu-ray LPCM stream (stream type 0x80 on PID 0x1100): one frame a PES packet (private
+    /// stream 1), each frame's PTS after the one before (`step` ticks apart from 90000).
+    pub fn bd_lpcm_file(frames: &[Vec<u8>], step: i64) -> Vec<u8> {
+        let mut out = Vec::new();
+        let (mut c0, mut c1, mut ca) = (0u8, 0u8, 0u8);
+        let mut pat = vec![0u8];
+        pat.extend(section(0, 1, &[0, 1, 0xF0, 0x00]));
+        packets(0, &pat, &mut c0, false, &mut out);
+        let mut pmt = vec![0u8];
+        pmt.extend(section(2, 1, &[0xF1, 0x00, 0xF0, 0x00, 0x80, 0xF1, 0x00, 0xF0, 0x00]));
+        packets(0x1000, &pmt, &mut c1, false, &mut out);
+        for (k, f) in frames.iter().enumerate() {
+            packets(0x1100, &pes(0xBD, Some(90000 + step * k as i64), None, f, true), &mut ca, k == 0, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn blu_ray_lpcm_headers_as_the_patents_describe_them() {
+        // the patent's example: 48 kHz, 24 bits, 6 channels (3/2+LFE), 240 samples a frame: 4,320 octets
+        let h = BdLpcm::parse(&[0x10, 0xE0, 0x91, 0xC0]).unwrap();
+        assert_eq!((h.payload, h.assignment, h.rate, h.bits, h.channels(), h.mask(), h.samples()), (4320, 9, 48000, 24, 6, 0x60F, 240));
+        // bd-h264's German track: 960 octets, stereo, 48 kHz, 16 bits, the start flag set
+        let h = BdLpcm::parse(&[0x03, 0xC0, 0x31, 0x60]).unwrap();
+        assert_eq!((h.payload, h.channels(), h.rate, h.bits, h.samples(), h.group()), (960, 2, 48000, 16, 240, 4));
+        // 96 and 192 kHz, 20 bits (carried in 3 octets)
+        assert_eq!(BdLpcm::parse(&[0x00, 0x30, 0x34, 0x80]).map(|h| (h.rate, h.bits, h.sample_octets())), Some((96000, 20, 3)));
+        assert_eq!(BdLpcm::parse(&[0x00, 0x30, 0x35, 0xC0]).map(|h| h.rate), Some(192000));
+        // padding: an odd channel count is coded as the next even one
+        assert_eq!(BdLpcm::parse(&[0x00, 0x08, 0x11, 0x40]).map(|h| (h.channels(), h.group(), h.samples())), Some((1, 4, 2)));
+        assert_eq!(BdLpcm::parse(&[0x00, 0x30, 0xA1, 0xC0]).map(|h| (h.channels(), h.group(), h.mask())), Some((7, 24, 0x637)));
+        // reserved values and payloads that are not whole groups are no header
+        for bad in [[0x03, 0xC0, 0x30, 0x60], [0x03, 0xC0, 0x32, 0x60], [0x03, 0xC0, 0x36, 0x60], [0x03, 0xC0, 0x31, 0x00], [0x03, 0xC0, 0x01, 0x60], [0x03, 0xC0, 0x21, 0x60], [0x03, 0xC0, 0xC1, 0x60], [0x03, 0xC0, 0xF1, 0x60], [0x00, 0x00, 0x31, 0x60], [0x03, 0xC1, 0x31, 0x60], [0x00, 0x0A, 0x91, 0xC0]] {
+            assert_eq!(BdLpcm::parse(&bad), None, "{bad:02x?}");
+        }
+        assert_eq!(BdLpcm::parse(&[0x03, 0xC0, 0x31]), None);
+    }
+
+    #[test]
+    fn blu_ray_lpcm_samples_come_out_in_wave_order_without_the_padding() {
+        // 3/0 coded L R C X: WAVE order is L R C, the padding left out
+        let f = bd_lpcm_frame(4, 1, 1, 4, 2, |s, c| (s as i32 * 16 + c as i32 + 1) * if c == 3 { 0 } else { 1 });
+        let h = BdLpcm::parse(&f).unwrap();
+        let mut out = Vec::new();
+        h.plain(&f[4..], 0, &mut out);
+        let v: Vec<i16> = out.as_chunks::<2>().0.iter().map(|c| i16::from_be_bytes(*c)).collect();
+        assert_eq!(v, [1, 2, 3, 17, 18, 19]);
+        // 3/4+LFE coded L R C LS Lb Rb RS LFE: WAVE order L R C LFE Lb Rb LS RS, 24 bits
+        let f = bd_lpcm_frame(11, 5, 3, 8, 1, |_, c| -(c as i32 + 1) * 4096);
+        let h = BdLpcm::parse(&f).unwrap();
+        out.clear();
+        h.plain(&f[4..], 0, &mut out);
+        let v: Vec<i32> = out.as_chunks::<3>().0.iter().map(|c| i32::from_be_bytes([c[0], c[1], c[2], 0]) >> 8).collect();
+        assert_eq!(v.iter().map(|x| -x / 4096 - 1).collect::<Vec<_>>(), [0, 1, 2, 7, 4, 5, 3, 6]);
+        // the controls change the samples: the channels reversed, each sample's octets reversed
+        let (mut rev, mut bytes) = (Vec::new(), Vec::new());
+        h.plain(&f[4..], 3, &mut rev);
+        h.plain(&f[4..], 5, &mut bytes);
+        assert_ne!(rev, out);
+        assert_ne!(bytes, out);
+        assert_eq!(rev.len(), out.len());
+        // 20 bits: carried in 3 octets, the 4 bits below the sample left out
+        let f = bd_lpcm_frame(3, 4, 2, 2, 1, |_, c| 0x12345F + c as i32);
+        out.clear();
+        BdLpcm::parse(&f).unwrap().plain(&f[4..], 0, &mut out);
+        assert_eq!(out, [0x12, 0x34, 0x50, 0x12, 0x34, 0x60]);
     }
 
     /// A small TS: PAT, a PMT for program 1 (H.264 on 0x100, ADTS on 0x101), then `n` pictures (every third an
@@ -3081,11 +3638,48 @@ pub(crate) mod tests {
             got.push((pos / 1536, f.data[7] as i64));
         }
         assert_eq!(got, [0, 1, 2, 3, 4, 7, 8, 9, 10, 11].iter().map(|&k| (k, k)).collect::<Vec<_>>());
-        // an MPEG-1 system stream is refused with the reason
-        let mut m1 = vec![0, 0, 1, 0xBA, 0x21, 0, 1, 0, 1, 0x80, 0, 1];
-        m1.extend(&out[14..]);
-        let e = read(&mut Cursor::new(&m1)).err().unwrap();
-        assert!(e.contains("MPEG-1 system stream"), "{e}");
+        // the same as an MPEG-1 system stream: its own pack and packet headers, stuffing and the buffer's size in them
+        let mut m1 = Vec::new();
+        let mut i = 0;
+        while i + 4 <= out.len() {
+            match (out[i + 3], pes_head(&out[i..])) {
+                (0xBA, _) => {
+                    m1.extend([0, 0, 1, 0xBA, 0x21, 0, 1, 0, 1, 0x80, 0, 1]);
+                    i += 14 + (out[i + 13] & 7) as usize;
+                }
+                (0xBD | 0xE0, Some(h)) => {
+                    let n = u16::from_be_bytes([out[i + 4], out[i + 5]]) as usize;
+                    let mut body = vec![0xFF, 0xFF, 0x60, 0x20];
+                    let stamps = &out[i + 9..i + h.payload];
+                    match h.pts {
+                        Some(_) => body.extend(&stamps[..if h.dts.is_some() { 10 } else { 5 }]),
+                        None => body.push(0x0F),
+                    }
+                    body.extend(&out[i + h.payload..i + 6 + n]);
+                    m1.extend([0, 0, 1, out[i + 3], (body.len() >> 8) as u8, body.len() as u8]);
+                    m1.extend(body);
+                    i += 6 + n;
+                }
+                _ => {
+                    let n = if out[i + 3] == 0xB9 { 4 } else { 6 + u16::from_be_bytes([out[i + 4], out[i + 5]]) as usize };
+                    m1.extend(&out[i..(i + n).min(out.len())]);
+                    i += n;
+                }
+            }
+        }
+        let (a, b) = (read(&mut Cursor::new(&out)).unwrap(), read(&mut Cursor::new(&m1)).unwrap());
+        assert_eq!((a.form, b.form), (Form::Ps, Form::OldPs));
+        let all = |m: &Mpeg, d: &[u8]| {
+            let mut v = VideoTrack::open(m, 0);
+            let mut got = Vec::new();
+            while let Some(a) = v.next(&mut Cursor::new(d)).unwrap() {
+                got.push((a.pts, a.au.data));
+            }
+            got
+        };
+        let (a, b) = (all(&a, &out), all(&b, &m1));
+        assert_eq!(a.len(), 12);
+        assert!(a == b, "the same pictures at the same times");
     }
 
     #[test]
@@ -3127,7 +3721,7 @@ pub(crate) mod tests {
             u.iter().for_each(|v| stream.extend_from_slice(&[(v >> 16) as u8, (v >> 8) as u8]));
             u.iter().for_each(|v| stream.push(*v as u8));
         }
-        let packet = |k: usize| Pes { key: 0, pts: Some(90000 + 210 * k as i64), dts: None, data: stream[1998 * k..1998 * (k + 1)].to_vec(), pos: 0, rai: false, damaged: false, lost_before: false, lpcm: Some(0x85) };
+        let packet = |k: usize| Pes { key: 0, pts: Some(90000 + 210 * k as i64), dts: None, data: stream[1998 * k..1998 * (k + 1)].to_vec(), pos: 0, rai: false, damaged: false, lost_before: false, lpcm: Some(0x85), holes: Vec::new(), incomplete: false };
         let plain = |f: &Frame| {
             let mut out = Vec::new();
             lpcm_plain(&l, &f.data, &mut out);
@@ -3165,5 +3759,49 @@ pub(crate) mod tests {
         assert_eq!(crc32(&s), 0);
         s[4] ^= 1;
         assert_ne!(crc32(&s), 0);
+    }
+
+    /// MPEG-2 video access units: cut at a sequence header, GOP header or picture start code after a picture's
+    /// slices, a field pair kept together, and each with the time stamp of the packet its first start code is in.
+    /// After a restart in the middle of a picture, its tail (slices only) is no access unit and does not take the
+    /// next one's time stamp (a seek into a VOB placed the keyframe a frame late before).
+    #[test]
+    fn mpeg2_access_units_are_cut_at_headers_and_keep_their_time_stamps() {
+        use crate::mpeg2::tests::{picture, sequence, slice, Writer};
+        use crate::mpeg2::{BOTTOM_FIELD, I, P, TOP_FIELD};
+        let pes = |data: Vec<u8>, pts: Option<i64>| Pes { data, pts, ..Default::default() };
+        let mut key = Writer::default();
+        sequence(&mut key, 1, false);
+        picture(&mut key, 0, I, 3, false);
+        slice(&mut key, 1, 7, 0, false);
+        let mut pair = Writer::default();
+        picture(&mut pair, 1, P, TOP_FIELD as u32, false);
+        slice(&mut pair, 1, 7, 0, false);
+        picture(&mut pair, 1, P, BOTTOM_FIELD as u32, false);
+        slice(&mut pair, 1, 7, 0, false);
+        let mut a = Aus::new_mpeg2();
+        a.push(&pes(key.d.clone(), Some(1000)));
+        a.push(&pes(pair.d.clone(), Some(2000)));
+        a.push(&pes(key.d.clone(), Some(3000)));
+        let mut got = Vec::new();
+        while let Some(u) = a.take(false) {
+            got.push(u);
+        }
+        if let Some(u) = a.take(true) {
+            got.push(u);
+        }
+        let seen: Vec<(usize, Option<i64>, bool)> = got.iter().map(|u| (u.data.len(), u.pts, u.key)).collect();
+        assert_eq!(seen, vec![(key.d.len(), Some(1000), true), (pair.d.len(), Some(2000), false), (key.d.len(), Some(3000), true)]);
+
+        // a restart into the middle of a picture: its last slice, then the next keyframe in the same packet
+        let mut tail = Writer::default();
+        slice(&mut tail, 36, 3, 0, false);
+        let mut a = Aus::new_mpeg2();
+        let mut first = tail.d.clone();
+        first.extend_from_slice(&key.d);
+        a.push(&pes(first, Some(5000)));
+        a.push(&pes(pair.d.clone(), Some(6000)));
+        let u = a.take(false).unwrap();
+        assert_eq!((u.data.len(), u.pts, u.key), (key.d.len(), Some(5000), true));
     }
 }

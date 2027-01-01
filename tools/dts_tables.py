@@ -36,8 +36,7 @@ def section(start, stop_patterns, after=ANNEX_D):
 
 def tokens(sec):
     for line in sec:
-        for tok in line.split():
-            yield tok
+        yield from line.split()
 
 
 def num(tok):

@@ -4,18 +4,23 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "reelport"
-version = "0.0.1"
-description = "Python bindings for reelport, the player library that plays sound and video without FFmpeg"
+version = "0.1.0"
+description = "Python bindings for reelport, a media library with its own readers and decoders for common sound and video formats"
 readme = "README.md"
 license = "MIT"
-authors = [{ name = "Pure Tech" }]
+authors = [{ name = "Crisp Tech" }]
 requires-python = ">=3.10"
 classifiers = [
     "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
     "Topic :: Multimedia :: Sound/Audio :: Players",
     "Topic :: Multimedia :: Video :: Display",
 ]
+
+[project.urls]
+Homepage = "https://github.com/crisptech/reelport"
+Changelog = "https://github.com/crisptech/reelport/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 test = ["pytest"]
@@ -24,7 +29,7 @@ test = ["pytest"]
 packages = ["reelport"]
 
 [tool.setuptools.package-data]
-reelport = ["py.typed", "*.dll"]
+reelport = ["py.typed", "*.dll", "*.so", "*.dylib"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

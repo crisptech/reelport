@@ -47,13 +47,13 @@ if _busy:
     rp.rp_mark(handle, b"busy end")
 
 # ---- only now the heavy part ------------------------------------------------------------------------------------
-import socket  # noqa: E402
-import threading  # noqa: E402
-from ctypes import wintypes  # noqa: E402
+import socket
+import threading
+from ctypes import wintypes
 
-from PySide6.QtCore import QPoint, QRect, Qt, QTimer  # noqa: E402
-from PySide6.QtGui import QColor, QFont, QPainter, QPolygon  # noqa: E402
-from PySide6.QtWidgets import QApplication, QWidget  # noqa: E402
+from PySide6.QtCore import QPoint, QRect, Qt, QTimer
+from PySide6.QtGui import QColor, QFont, QPainter, QPolygon
+from PySide6.QtWidgets import QApplication, QWidget
 
 for name, res, argt in (("rp_window", ctypes.c_ssize_t, [ctypes.c_void_p]),
                         ("rp_is_open", ctypes.c_int, [ctypes.c_void_p]),

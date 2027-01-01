@@ -11,6 +11,8 @@ use std::sync::{Condvar, Mutex, MutexGuard};
 
 static VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nv12_vs.cso"));
 static PS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nv12_ps.cso"));
+static OVERLAY_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/overlay_vs.cso"));
+static OVERLAY_PS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/overlay_ps.cso"));
 
 type Hr = Result<(), String>;
 
@@ -31,7 +33,7 @@ pub struct Device {
 static POOL: std::sync::Mutex<Vec<(u32, Device)>> = std::sync::Mutex::new(Vec::new());
 /// Idle devices kept at most (beyond it the oldest is freed).
 const POOL_MAX: usize = 2;
-const POOL_FLAGS: u32 = flags::WARP | flags::NO_VIDEO_SUPPORT | flags::DRIVER_THREADS | flags::LEVEL_11_0 | flags::EXPLICIT_ADAPTER | flags::INTEGRATED_GPU;
+const POOL_FLAGS: u32 = flags::ON_PROCESSOR | flags::NO_VIDEO_SUPPORT | flags::DRIVER_THREADS | flags::LEVEL_11_0 | flags::EXPLICIT_ADAPTER | flags::INTEGRATED_GPU;
 
 /// Whether the device still works (not removed by a driver reset or update).
 unsafe fn alive(device: &Com) -> bool {
@@ -154,10 +156,22 @@ pub fn create_device(f: u32, mark: &dyn Fn(&str)) -> Result<Device, String> {
     make_device(f, mark)
 }
 
+/// Whether pictures are drawn on the processor: off Windows, with the flag, and with REELPORT_TEST_ON_PROCESSOR=1 in the
+/// environment (which has every test of the pictures hold for it too).
+pub fn on_processor(f: u32) -> bool {
+    static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cfg!(not(windows)) || f & flags::ON_PROCESSOR != 0 || *ALL.get_or_init(|| std::env::var_os("REELPORT_TEST_ON_PROCESSOR").is_some_and(|v| v == "1"))
+}
+
 /// A new device for the flags (never one from the pool); it goes to the pool when dropped unless
 /// flags::TEST_NO_DEVICE_POOL is set.
 fn make_device(f: u32, mark: &dyn Fn(&str)) -> Result<Device, String> {
     let key = f & POOL_FLAGS;
+    if on_processor(f) {
+        let (device, context) = crate::cpu3d::create();
+        mark("drawing on the processor");
+        return Ok(Device { device, context, adapter: crate::cpu3d::NAME.into(), pool: (f & flags::TEST_NO_DEVICE_POOL == 0).then_some(key) });
+    }
     // SAFETY: system DLLs loaded by name; the function pointers are the documented exports
     unsafe {
         let d3d11 = LoadLibraryW(wide("d3d11.dll").as_ptr());
@@ -171,12 +185,12 @@ fn make_device(f: u32, mark: &dyn Fn(&str)) -> Result<Device, String> {
         let create: D3D11CreateDevice = std::mem::transmute(p);
         mark("d3d11.dll loaded");
         let mut adapter = Com::null();
-        let mut driver = if f & flags::WARP != 0 { D3D_DRIVER_TYPE_WARP } else { D3D_DRIVER_TYPE_HARDWARE };
+        let mut driver = D3D_DRIVER_TYPE_HARDWARE;
         if f & flags::INTEGRATED_GPU != 0 {
             adapter = intel_adapter()?;
             driver = D3D_DRIVER_TYPE_UNKNOWN;
             mark("adapter found");
-        } else if f & flags::EXPLICIT_ADAPTER != 0 && f & flags::WARP == 0 {
+        } else if f & flags::EXPLICIT_ADAPTER != 0 {
             let dxgi = LoadLibraryW(wide("dxgi.dll").as_ptr());
             let p = GetProcAddress(dxgi, c"CreateDXGIFactory1".as_ptr().cast());
             if p.is_null() {
@@ -191,8 +205,7 @@ fn make_device(f: u32, mark: &dyn Fn(&str)) -> Result<Device, String> {
             mark("adapter found");
         }
         let mut cflags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-        // WARP has no video decoding: with VIDEO_SUPPORT it fails with DXGI_ERROR_UNSUPPORTED
-        if f & (flags::NO_VIDEO_SUPPORT | flags::WARP) == 0 {
+        if f & flags::NO_VIDEO_SUPPORT == 0 {
             cflags |= D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
         }
         if f & flags::DRIVER_THREADS == 0 {
@@ -263,6 +276,37 @@ pub struct Colour {
     pub rows: [[f32; 4]; 3],
     /// texture coordinate = uv * xy + zw (the visible part of the coded picture)
     pub uv: [f32; 4],
+    /// How the numbers stand for light (light::of_transfer), then how far to look aside for the colours (in texture
+    /// coordinates), then nothing.
+    pub light: [f32; 4],
+}
+
+impl Colour {
+    /// The same for a stream whose numbers stand for light in this way (light::of_transfer).
+    pub fn lit(mut self, light: u8) -> Colour {
+        self.light[0] = light as f32;
+        self
+    }
+
+    /// The same for a stream whose colour samples lie so (H.264's chroma_sample_loc_type, Figure E-1) in pictures of
+    /// this coded size. Sampled like the brightness, they are taken to lie in the middle of their four pixels.
+    pub fn sited(mut self, siting: u8, coded: (u32, u32)) -> Colour {
+        let (across, down) = aside(siting);
+        self.light[1] = across / coded.0 as f32;
+        self.light[2] = down / coded.1 as f32;
+        self
+    }
+}
+
+/// How many pixels to look aside (across, down) for the colours when their samples lie so (chroma_sample_loc_type) and are
+/// looked up as if they lay in the middle of their four pixels.
+pub fn aside(siting: u8) -> (f32, f32) {
+    let down = match siting {
+        2 | 3 => 0.5,
+        4 | 5 => -0.5,
+        _ => 0.0,
+    };
+    (if matches!(siting, 0 | 2 | 4) { 0.5 } else { 0.0 }, down)
 }
 
 /// Whether a picture of this size (as stored, before any turn) that names no colour matrix is HD: 1280 or more
@@ -320,6 +364,7 @@ pub fn colour_bits(matrix: u8, full_range: bool, visible: (u32, u32, u32, u32), 
             x as f32 / coded.0 as f32,
             y as f32 / coded.1 as f32,
         ],
+        light: [0.0; 4],
     }
 }
 
@@ -367,6 +412,8 @@ pub struct Renderer {
     turn: Com,
     degrees: i32,
     frame_size: (u32, u32),
+    /// The shape of a stored pixel: pictures are drawn at their display shape (crate::shape).
+    sar: crate::shape::Sar,
     swap: Com,
     output: Com,
     /// No output to wait on for the vertical blank (frames for the host on an adapter without a screen).
@@ -378,8 +425,103 @@ pub struct Renderer {
     /// they are drawn for (Shared::asked's count).
     pub preview: bool,
     pub stamp: u64,
+    /// The file's subtitles (drawn by their own thread; laid over each picture here), and the graphics card's side
+    /// of that, made on first use.
+    pub subs: Option<std::sync::Arc<crate::subs::live::Live>>,
+    overlay: Option<OverlayGpu>,
     /// Last, so it is dropped after everything made on it (it goes back to the pool).
     pub dev: Device,
+}
+
+/// What laying subtitle overlays over pictures takes on the graphics card: the shaders, a premultiplied blend
+/// (ONE, INV_SRC_ALPHA), the overlay's place, and a texture holding the last overlay uploaded (`id`), grown as
+/// overlays need.
+struct OverlayGpu {
+    vs: Com,
+    ps: Com,
+    blend: Com,
+    place: Com,
+    tex: Com,
+    view: Com,
+    cap: (u32, u32),
+    id: u64,
+}
+
+impl OverlayGpu {
+    fn new(device: &Com) -> Result<OverlayGpu, String> {
+        let mut g = OverlayGpu { vs: Com::null(), ps: Com::null(), blend: Com::null(), place: Com::null(), tex: Com::null(), view: Com::null(), cap: (0, 0), id: 0 };
+        // SAFETY: ID3D11Device methods with valid bytecode and descriptions
+        unsafe {
+            let make_vs: unsafe extern "system" fn(*mut c_void, *const u8, usize, *mut c_void, *mut *mut c_void) -> i32 =
+                device.method(slot::DEV_CREATE_VERTEX_SHADER);
+            check(make_vs(device.0, OVERLAY_VS.as_ptr(), OVERLAY_VS.len(), null_mut(), &mut g.vs.0), "CreateVertexShader (subtitles)")?;
+            let make_ps: unsafe extern "system" fn(*mut c_void, *const u8, usize, *mut c_void, *mut *mut c_void) -> i32 =
+                device.method(slot::DEV_CREATE_PIXEL_SHADER);
+            check(make_ps(device.0, OVERLAY_PS.as_ptr(), OVERLAY_PS.len(), null_mut(), &mut g.ps.0), "CreatePixelShader (subtitles)")?;
+            let rt = D3D11_RENDER_TARGET_BLEND_DESC {
+                BlendEnable: 1,
+                SrcBlend: D3D11_BLEND_ONE,
+                DestBlend: D3D11_BLEND_INV_SRC_ALPHA,
+                BlendOp: D3D11_BLEND_OP_ADD,
+                SrcBlendAlpha: D3D11_BLEND_ZERO,
+                DestBlendAlpha: D3D11_BLEND_ONE,
+                BlendOpAlpha: D3D11_BLEND_OP_ADD,
+                RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL,
+            };
+            let desc = D3D11_BLEND_DESC { AlphaToCoverageEnable: 0, IndependentBlendEnable: 0, RenderTarget: [rt; 8] };
+            let make_blend: unsafe extern "system" fn(*mut c_void, *const D3D11_BLEND_DESC, *mut *mut c_void) -> i32 =
+                device.method(slot::DEV_CREATE_BLEND_STATE);
+            check(make_blend(device.0, &desc, &mut g.blend.0), "CreateBlendState (subtitles)")?;
+            let desc = D3D11_BUFFER_DESC {
+                ByteWidth: 16,
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_CONSTANT_BUFFER,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+                StructureByteStride: 0,
+            };
+            let make: unsafe extern "system" fn(*mut c_void, *const D3D11_BUFFER_DESC, *const D3D11_SUBRESOURCE_DATA, *mut *mut c_void) -> i32 =
+                device.method(slot::DEV_CREATE_BUFFER);
+            check(make(device.0, &desc, null(), &mut g.place.0), "CreateBuffer (subtitle place)")?;
+        }
+        Ok(g)
+    }
+
+    /// Puts overlay `ov` in the texture (nothing to do when it is the one there already).
+    fn upload(&mut self, device: &Com, ctx: &Com, ov: &crate::subs::live::Overlay) -> Hr {
+        if self.id == ov.id && !self.tex.is_null() {
+            return Ok(());
+        }
+        if self.tex.is_null() || self.cap.0 < ov.w || self.cap.1 < ov.h {
+            let cap = (ov.w.max(self.cap.0).next_multiple_of(64), ov.h.max(self.cap.1).next_multiple_of(64));
+            self.view = Com::null();
+            self.tex = texture(device, cap, D3D11_USAGE_DYNAMIC, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_WRITE)?;
+            self.cap = cap;
+            // SAFETY: a view of a texture made with the shader resource binding (its own format, all of it)
+            unsafe {
+                let view: unsafe extern "system" fn(*mut c_void, *mut c_void, *const c_void, *mut *mut c_void) -> i32 =
+                    device.method(slot::DEV_CREATE_SHADER_RESOURCE_VIEW);
+                check(view(device.0, self.tex.0, null(), &mut self.view.0), "CreateShaderResourceView (subtitles)")?;
+            }
+        }
+        // SAFETY: the texture is mapped for writing; every row written lies inside its pitch and height (the overlay
+        // fits the texture: grown above when it would not)
+        unsafe {
+            let map: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, u32, *mut D3D11_MAPPED_SUBRESOURCE) -> i32 = ctx.method(slot::CTX_MAP);
+            let mut m = D3D11_MAPPED_SUBRESOURCE { pData: null_mut(), RowPitch: 0, DepthPitch: 0 };
+            check(map(ctx.0, self.tex.0, 0, D3D11_MAP_WRITE_DISCARD, 0, &mut m), "Map (subtitles)")?;
+            let (pitch, row) = (m.RowPitch as usize, ov.w as usize * 4);
+            let base = m.pData as *mut u8;
+            if !base.is_null() && pitch >= row {
+                for (y, src) in ov.px.chunks_exact(row).enumerate() {
+                    std::slice::from_raw_parts_mut(base.add(y * pitch), row).copy_from_slice(src);
+                }
+            }
+            unmap(ctx, &self.tex);
+        }
+        self.id = ov.id;
+        Ok(())
+    }
 }
 
 // ---- frames for the host (RP_HOST_FRAMES) -------------------------------------------------------------------------
@@ -437,12 +579,66 @@ pub struct FrameInfo {
     pub preview: bool,
 }
 
+/// Tells the host that a frame waits: on Windows an auto-reset event, elsewhere a file descriptor that can be read from
+/// until the host comes for the frame (what event loops there watch).
+pub struct Bell {
+    #[cfg(windows)]
+    event: Event,
+    #[cfg(not(windows))]
+    ends: Option<(std::os::unix::net::UnixStream, std::os::unix::net::UnixStream)>,
+}
+
+#[cfg(windows)]
+impl Bell {
+    fn new() -> Bell {
+        Bell { event: Event::new() }
+    }
+
+    fn ring(&self) {
+        self.event.set();
+    }
+
+    fn heard(&self) {}
+
+    /// The event, or the descriptor.
+    pub fn handle(&self) -> isize {
+        self.event.0
+    }
+}
+
+#[cfg(not(windows))]
+impl Bell {
+    fn new() -> Bell {
+        let ends = std::os::unix::net::UnixStream::pair().ok().filter(|(a, b)| a.set_nonblocking(true).is_ok() && b.set_nonblocking(true).is_ok());
+        Bell { ends }
+    }
+
+    fn ring(&self) {
+        // (full: it rings already)
+        if let Some((_, to)) = &self.ends {
+            let _ = std::io::Write::write(&mut &*to, &[1]);
+        }
+    }
+
+    /// The host is here: quiet until the next frame.
+    fn heard(&self) {
+        if let Some((from, _)) = &self.ends {
+            while std::io::Read::read(&mut &*from, &mut [0; 256]).is_ok_and(|n| n == 256) {}
+        }
+    }
+
+    /// The event, or the descriptor.
+    pub fn handle(&self) -> isize {
+        self.ends.as_ref().map_or(0, |(from, _)| std::os::fd::AsRawFd::as_raw_fd(from) as isize)
+    }
+}
+
 /// The frames a session hands its host: only the newest is kept (a slow host skips frames, it never falls
 /// behind). The render thread draws each picture scaled into a staging texture and leaves it mapped; the host's
 /// copy out of it (`take`) is the only copy on the processor.
 pub struct FrameOut {
-    /// Auto-reset: set whenever a new frame waits.
-    pub event: Event,
+    /// Rung whenever a new frame waits.
+    pub bell: Bell,
     slots: Mutex<Slots>,
     done: Condvar,
     /// The box frames are scaled to fit, aspect kept and never above the video's own size (0: no limit).
@@ -452,7 +648,7 @@ pub struct FrameOut {
 impl FrameOut {
     pub fn new(size: (u32, u32)) -> FrameOut {
         FrameOut {
-            event: Event::new(),
+            bell: Bell::new(),
             slots: Mutex::new(Slots { ring: [Slot::EMPTY; RING], latest: None, reading: None, seq: 0, taken: 0, skipped: 0, wanted: 0, held_back: 0 }),
             done: Condvar::new(),
             size: Mutex::new(size),
@@ -495,7 +691,7 @@ impl FrameOut {
             s.ring[k] = Slot { data, pitch, size, pts, seq: s.seq, preview };
             s.latest = Some(k);
         }
-        self.event.set();
+        self.bell.ring();
     }
 
     /// Seek `n` was asked (0: a file was just loaded): frames drawn for an earlier one are not handed over from now
@@ -553,6 +749,7 @@ impl FrameOut {
     /// # Safety
     /// `buf` is null or has room for `cap` octets.
     pub unsafe fn take(&self, buf: *mut u8, cap: usize) -> Result<Option<FrameInfo>, FrameInfo> {
+        self.bell.heard();
         let (slot, info) = {
             let mut s = self.lock();
             let Some((k, slot)) = Self::waiting(&s) else { return Ok(None) };
@@ -682,6 +879,55 @@ fn turn_buffer(device: &Com, turn: &Turn) -> Result<Com, String> {
     Ok(cb)
 }
 
+/// A flip-model swap chain for the window (DXGI factory taken from the device, so it is the same adapter),
+/// at most one frame queued so a present lands on the next vertical blank.
+pub fn swap_chain(dev: &Device, hwnd: HWND, (w, h): (u32, u32)) -> Result<Com, String> {
+    if dev.adapter == crate::cpu3d::NAME {
+        return Err("pictures drawn on the processor go to the host (RP_HOST_FRAMES), not to a window".into());
+    }
+    let mut swap = Com::null();
+    // SAFETY: DXGI methods on live objects with valid descriptions
+    unsafe {
+        let dxgi_device = dev.device.query(&IID_IDXGIDEVICE).map_err(|hr| format!("IDXGIDevice ({hr:#x})"))?;
+        if let Ok(d1) = dev.device.query(&IID_IDXGIDEVICE1) {
+            let latency: unsafe extern "system" fn(*mut c_void, u32) -> i32 = d1.method(slot::DXGIDEV1_SET_MAXIMUM_FRAME_LATENCY);
+            latency(d1.0, 1);
+        }
+        let mut adapter = Com::null();
+        let get_adapter: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 = dxgi_device.method(slot::DXGIDEV_GET_ADAPTER);
+        check(get_adapter(dxgi_device.0, &mut adapter.0), "GetAdapter")?;
+        let mut factory = Com::null();
+        let parent: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32 = adapter.method(slot::OBJ_GET_PARENT);
+        check(parent(adapter.0, &IID_IDXGIFACTORY2, &mut factory.0), "IDXGIFactory2")?;
+        let desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: w,
+            Height: h,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            Stereo: 0,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 2,
+            Scaling: DXGI_SCALING_STRETCH,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+            Flags: 0,
+        };
+        let make: unsafe extern "system" fn(
+            *mut c_void,
+            *mut c_void,
+            HWND,
+            *const DXGI_SWAP_CHAIN_DESC1,
+            *const c_void,
+            *mut c_void,
+            *mut *mut c_void,
+        ) -> i32 = factory.method(slot::FAC_CREATE_SWAP_CHAIN_FOR_HWND);
+        check(make(factory.0, dev.device.0, hwnd, &desc, null(), null_mut(), &mut swap.0), "CreateSwapChainForHwnd")?;
+        let assoc: unsafe extern "system" fn(*mut c_void, HWND, u32) -> i32 = factory.method(slot::FAC_MAKE_WINDOW_ASSOCIATION);
+        assoc(factory.0, hwnd, DXGI_MWA_NO_ALT_ENTER);
+    }
+    Ok(swap)
+}
+
 impl Renderer {
     /// Shaders and the sampler: these need only the device, so they are made while the window and the first
     /// picture are still on their way.
@@ -722,6 +968,7 @@ impl Renderer {
             turn,
             degrees: 0,
             frame_size: (0, 0),
+            sar: crate::shape::SQUARE,
             swap: Com::null(),
             output: Com::null(),
             no_output: false,
@@ -729,6 +976,8 @@ impl Renderer {
             host: None,
             preview: false,
             stamp: 0,
+            subs: None,
+            overlay: None,
         })
     }
 
@@ -751,9 +1000,20 @@ impl Renderer {
         Ok(())
     }
 
-    /// The picture's size as shown (turned).
+    /// Pictures are shown with stored pixels of this shape (width : height).
+    pub fn set_sar(&mut self, sar: crate::shape::Sar) {
+        self.sar = sar;
+    }
+
+    /// The picture's size as shown: at its display shape (the stored width scaled by the pixels' shape), turned.
     pub fn shown_size(&self) -> (u32, u32) {
-        let (w, h) = self.frame_size;
+        let (w, h) = crate::shape::display_size(self.frame_size.0, self.frame_size.1, self.sar);
+        if sideways(self.degrees) { (h, w) } else { (w, h) }
+    }
+
+    /// shown_size unrounded (the picture fitted into a window exactly).
+    fn shown_shape(&self) -> (f64, f64) {
+        let (w, h) = (crate::shape::display_width(self.frame_size.0, self.sar), self.frame_size.1 as f64);
         if sideways(self.degrees) { (h, w) } else { (w, h) }
     }
 
@@ -800,7 +1060,8 @@ impl Renderer {
     /// Draws decode surface `surface` scaled to `size` (all of it, the picture turned) into a render target of
     /// that size and copies it to `staging` (a BGRA staging texture of the same size). The render target is kept
     /// for the next call of the same size.
-    pub fn draw_off_screen(&mut self, surface: Option<u32>, size: (u32, u32), staging: &Com, keep: &mut (Com, Com, (u32, u32))) -> Hr {
+    /// With `subs_at` (the picture's time), the subtitle overlay for it is laid over it.
+    pub fn draw_off_screen(&mut self, surface: Option<u32>, size: (u32, u32), staging: &Com, keep: &mut (Com, Com, (u32, u32)), subs_at: Option<f64>) -> Hr {
         if keep.0.is_null() || keep.2 != size {
             let tex = texture(&self.dev.device, size, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0)?;
             let mut rtv = Com::null();
@@ -813,6 +1074,9 @@ impl Renderer {
             *keep = (tex, rtv, size);
         }
         self.draw_picture(&keep.1, surface, (0.0, 0.0, size.0 as f32, size.1 as f32));
+        if let Some(pts) = subs_at {
+            self.draw_subs(&keep.1, (0.0, 0.0, size.0 as f32, size.1 as f32), pts, size.1 as f32)?;
+        }
         let ctx = &self.dev.context;
         // SAFETY: both textures are this device's, of the same size and format; the target is unbound first
         unsafe {
@@ -849,7 +1113,7 @@ impl Renderer {
             }
         }
         let mut keep = (std::mem::replace(&mut host.target, Com::null()), std::mem::replace(&mut host.rtv, Com::null()), host.size);
-        let drawn = self.draw_off_screen(surface, size, &host.staging[k].0, &mut keep);
+        let drawn = self.draw_off_screen(surface, size, &host.staging[k].0, &mut keep, Some(pts));
         (host.target, host.rtv, host.size) = keep;
         drawn?;
         // SAFETY: the staging texture was just copied into and is not mapped
@@ -905,49 +1169,10 @@ impl Renderer {
         Ok(())
     }
 
-    /// A flip-model swap chain for the window (DXGI factory taken from the device, so it is the same adapter),
-    /// at most one frame queued so a present lands on the next vertical blank.
+    /// A swap chain for the window (`swap_chain`).
     pub fn attach(&mut self, hwnd: HWND, w: u32, h: u32) -> Hr {
         let (w, h) = (w.max(1), h.max(1));
-        // SAFETY: DXGI methods on live objects with valid descriptions
-        unsafe {
-            let dxgi_device = self.dev.device.query(&IID_IDXGIDEVICE).map_err(|hr| format!("IDXGIDevice ({hr:#x})"))?;
-            if let Ok(d1) = self.dev.device.query(&IID_IDXGIDEVICE1) {
-                let latency: unsafe extern "system" fn(*mut c_void, u32) -> i32 = d1.method(slot::DXGIDEV1_SET_MAXIMUM_FRAME_LATENCY);
-                latency(d1.0, 1);
-            }
-            let mut adapter = Com::null();
-            let get_adapter: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 = dxgi_device.method(slot::DXGIDEV_GET_ADAPTER);
-            check(get_adapter(dxgi_device.0, &mut adapter.0), "GetAdapter")?;
-            let mut factory = Com::null();
-            let parent: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32 = adapter.method(slot::OBJ_GET_PARENT);
-            check(parent(adapter.0, &IID_IDXGIFACTORY2, &mut factory.0), "IDXGIFactory2")?;
-            let desc = DXGI_SWAP_CHAIN_DESC1 {
-                Width: w,
-                Height: h,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                Stereo: 0,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: 2,
-                Scaling: DXGI_SCALING_STRETCH,
-                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-                AlphaMode: DXGI_ALPHA_MODE_IGNORE,
-                Flags: 0,
-            };
-            let make: unsafe extern "system" fn(
-                *mut c_void,
-                *mut c_void,
-                HWND,
-                *const DXGI_SWAP_CHAIN_DESC1,
-                *const c_void,
-                *mut c_void,
-                *mut *mut c_void,
-            ) -> i32 = factory.method(slot::FAC_CREATE_SWAP_CHAIN_FOR_HWND);
-            check(make(factory.0, self.dev.device.0, hwnd, &desc, null(), null_mut(), &mut self.swap.0), "CreateSwapChainForHwnd")?;
-            let assoc: unsafe extern "system" fn(*mut c_void, HWND, u32) -> i32 = factory.method(slot::FAC_MAKE_WINDOW_ASSOCIATION);
-            assoc(factory.0, hwnd, DXGI_MWA_NO_ALT_ENTER);
-        }
+        self.swap = swap_chain(&self.dev, hwnd, (w, h))?;
         self.size = (w, h);
         Ok(())
     }
@@ -959,23 +1184,80 @@ impl Renderer {
         if self.host.is_some() {
             return self.draw_host(surface, pts);
         }
-        let (dev, ctx) = (&self.dev.device, &self.dev.context);
-        // SAFETY: device context methods on objects made by this device
+        let mut rtv = Com::null();
+        // SAFETY: the swap chain's back buffer and a render target view of it, on this device
         unsafe {
             let mut buffer = Com::null();
             let get: unsafe extern "system" fn(*mut c_void, u32, *const GUID, *mut *mut c_void) -> i32 = self.swap.method(slot::SC_GET_BUFFER);
             check(get(self.swap.0, 0, &IID_ID3D11TEXTURE2D, &mut buffer.0), "GetBuffer")?;
-            let mut rtv = Com::null();
             let make_rtv: unsafe extern "system" fn(*mut c_void, *mut c_void, *const c_void, *mut *mut c_void) -> i32 =
-                dev.method(slot::DEV_CREATE_RENDER_TARGET_VIEW);
-            check(make_rtv(dev.0, buffer.0, null(), &mut rtv.0), "CreateRenderTargetView")?;
-            let (sw, sh) = self.shown_size();
-            self.draw_picture(&rtv, surface, fit(sw, sh, self.size.0, self.size.1));
+                self.dev.device.method(slot::DEV_CREATE_RENDER_TARGET_VIEW);
+            check(make_rtv(self.dev.device.0, buffer.0, null(), &mut rtv.0), "CreateRenderTargetView")?;
+        }
+        let (sw, sh) = self.shown_shape();
+        let vp = fit(sw, sh, self.size.0, self.size.1);
+        self.draw_picture(&rtv, surface, vp);
+        let subs = self.draw_subs(&rtv, vp, pts, self.size.1 as f32);
+        let ctx = &self.dev.context;
+        // SAFETY: device context methods on objects made by this device
+        unsafe {
             let present: unsafe extern "system" fn(*mut c_void, u32, u32) -> i32 = self.swap.method(slot::SC_PRESENT);
             check(present(self.swap.0, sync, 0), "Present")?;
             // the back buffer's view must not outlive this frame (ResizeBuffers needs every reference gone)
             let set_rt: unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void, *mut c_void) = ctx.method(slot::CTX_OM_SET_RENDER_TARGETS);
             set_rt(ctx.0, 0, null(), null_mut());
+        }
+        subs
+    }
+
+    /// Lays the subtitle overlay for the picture at `pts` (seconds) over the picture drawn into `rtv` within the
+    /// viewport `vp` (x, y, w, h): drawn at the size the picture is shown at, by the subtitle thread.
+    fn draw_subs(&mut self, rtv: &Com, vp: (f32, f32, f32, f32), pts: f64, target_h: f32) -> Hr {
+        let Some(live) = self.subs.clone() else { return Ok(()) };
+        let size = (vp.2.round().max(1.0) as u32, vp.3.round().max(1.0) as u32);
+        let Some(ov) = live.overlay(crate::subs::live::ms_of(pts), size) else { return Ok(()) };
+        if self.overlay.is_none() {
+            self.overlay = Some(OverlayGpu::new(&self.dev.device)?);
+        }
+        let Some(g) = self.overlay.as_mut() else { return Ok(()) };
+        g.upload(&self.dev.device, &self.dev.context, &ov)?;
+        let (x, mut y) = (vp.0.round() + ov.x as f32, vp.1.round() + ov.y as f32);
+        // above the host's controls while they show: up only as far as needed, never above the picture's top
+        let above = target_h - live.lift() as f32;
+        if y + ov.h as f32 > above {
+            y = (above - ov.h as f32).max(vp.1.round()).min(y);
+        }
+        let ctx = &self.dev.context;
+        // SAFETY: device context methods on objects made by this device; arrays live across each call
+        unsafe {
+            let set_rt: unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void, *mut c_void) = ctx.method(slot::CTX_OM_SET_RENDER_TARGETS);
+            set_rt(ctx.0, 1, &rtv.0, null_mut());
+            let vp = D3D11_VIEWPORT { TopLeftX: x, TopLeftY: y, Width: ov.w as f32, Height: ov.h as f32, MinDepth: 0.0, MaxDepth: 1.0 };
+            let viewports: unsafe extern "system" fn(*mut c_void, u32, *const D3D11_VIEWPORT) = ctx.method(slot::CTX_RS_SET_VIEWPORTS);
+            viewports(ctx.0, 1, &vp);
+            let topology: unsafe extern "system" fn(*mut c_void, u32) = ctx.method(slot::CTX_IA_SET_PRIMITIVE_TOPOLOGY);
+            topology(ctx.0, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            let layout: unsafe extern "system" fn(*mut c_void, *mut c_void) = ctx.method(slot::CTX_IA_SET_INPUT_LAYOUT);
+            layout(ctx.0, null_mut());
+            let vs: unsafe extern "system" fn(*mut c_void, *mut c_void, *const *mut c_void, u32) = ctx.method(slot::CTX_VS_SET_SHADER);
+            vs(ctx.0, g.vs.0, null(), 0);
+            let ps: unsafe extern "system" fn(*mut c_void, *mut c_void, *const *mut c_void, u32) = ctx.method(slot::CTX_PS_SET_SHADER);
+            ps(ctx.0, g.ps.0, null(), 0);
+            let place = [x, y, 0.0f32, 0.0];
+            let update: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *const c_void, *const c_void, u32, u32) = ctx.method(slot::CTX_UPDATE_SUBRESOURCE);
+            update(ctx.0, g.place.0, 0, null(), place.as_ptr().cast(), 0, 0);
+            let cbs: unsafe extern "system" fn(*mut c_void, u32, u32, *const *mut c_void) = ctx.method(slot::CTX_PS_SET_CONSTANT_BUFFERS);
+            cbs(ctx.0, 0, 1, &g.place.0);
+            let srv: unsafe extern "system" fn(*mut c_void, u32, u32, *const *mut c_void) = ctx.method(slot::CTX_PS_SET_SHADER_RESOURCES);
+            srv(ctx.0, 0, 1, &g.view.0);
+            let blend: unsafe extern "system" fn(*mut c_void, *mut c_void, *const [f32; 4], u32) = ctx.method(slot::CTX_OM_SET_BLEND_STATE);
+            blend(ctx.0, g.blend.0, null(), 0xFFFF_FFFF);
+            let draw: unsafe extern "system" fn(*mut c_void, u32, u32) = ctx.method(slot::CTX_DRAW);
+            draw(ctx.0, 3, 0);
+            // the picture's own draw blends nothing
+            blend(ctx.0, null_mut(), null(), 0xFFFF_FFFF);
+            let none = null_mut::<c_void>();
+            srv(ctx.0, 0, 1, &none);
         }
         Ok(())
     }
@@ -1054,32 +1336,78 @@ pub fn client_size(hwnd: HWND) -> (u32, u32) {
     ((r.right - r.left).max(0) as u32, (r.bottom - r.top).max(0) as u32)
 }
 
-/// Where the picture goes in a window of `win_w` x `win_h`: the frame scaled to fit, centred, aspect kept.
-/// Returns (x, y, w, h) in pixels.
-pub fn fit(frame_w: u32, frame_h: u32, win_w: u32, win_h: u32) -> (f32, f32, f32, f32) {
-    if frame_w == 0 || frame_h == 0 || win_w == 0 || win_h == 0 {
+/// Where the picture goes in a window of `win_w` x `win_h`: the frame (its display shape, which need not be whole
+/// pixels) scaled to fit, centred, aspect kept. Returns (x, y, w, h) in pixels.
+pub fn fit(frame_w: f64, frame_h: f64, win_w: u32, win_h: u32) -> (f32, f32, f32, f32) {
+    if frame_w <= 0.0 || frame_h <= 0.0 || win_w == 0 || win_h == 0 {
         return (0.0, 0.0, win_w as f32, win_h as f32);
     }
-    let scale = (win_w as f32 / frame_w as f32).min(win_h as f32 / frame_h as f32);
-    let (w, h) = ((frame_w as f32 * scale).round(), (frame_h as f32 * scale).round());
-    (((win_w as f32 - w) / 2.0).floor(), ((win_h as f32 - h) / 2.0).floor(), w, h)
+    let scale = (win_w as f64 / frame_w).min(win_h as f64 / frame_h);
+    let (w, h) = ((frame_w * scale).round().min(win_w as f64), (frame_h * scale).round().min(win_h as f64));
+    (((win_w as f64 - w) / 2.0).floor() as f32, ((win_h as f64 - h) / 2.0).floor() as f32, w as f32, h as f32)
+}
+
+/// A planar 4:2:0 picture of `w` x `h` (luma, then Cb, then Cr, each chroma plane ceil(w/2) x ceil(h/2); one octet a
+/// sample, or two for 10 bits in 16-bit little-endian words: FFmpeg's yuv420p and yuv420p10le) packed into NV12 or
+/// P010 rows in `dst`: luma row y at `y * pitch`, chroma row y (Cb and Cr interleaved, 10-bit samples shifted up 6
+/// bits as P010 holds them) at `uv_at + y * uv_pitch`.
+#[allow(clippy::too_many_arguments)]
+pub fn pack_planar(src: &[u8], w: usize, h: usize, deep: bool, dst: &mut [u8], pitch: usize, uv_at: usize, uv_pitch: usize) {
+    let bytes = if deep { 2 } else { 1 };
+    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    let (row, crow) = (w * bytes, cw * bytes);
+    let (cb, cr) = (w * h * bytes, (w * h + cw * ch) * bytes);
+    for y in 0..h {
+        let (s, d) = (&src[y * row..][..row], &mut dst[y * pitch..][..row]);
+        if deep {
+            crate::soft::simd::shift6(d, s, &[]);
+        } else {
+            d.copy_from_slice(s);
+        }
+    }
+    for y in 0..ch {
+        let (u, v) = (&src[cb + y * crow..][..crow], &src[cr + y * crow..][..crow]);
+        let d = &mut dst[uv_at + y * uv_pitch..][..2 * crow];
+        if deep {
+            crate::soft::simd::shift6(d, u, v);
+        } else {
+            crate::soft::simd::interleave(d, u, v);
+        }
+    }
+}
+
+/// `pack_planar` into a tightly packed NV12 or P010 picture (as dxva::read_back_at gives them).
+pub fn packed(src: &[u8], w: u32, h: u32, deep: bool) -> Vec<u8> {
+    let (w, h) = (w as usize, h as usize);
+    let bytes = if deep { 2 } else { 1 };
+    let crow = w.div_ceil(2) * 2 * bytes;
+    let mut out = vec![0u8; w * h * bytes + crow * h.div_ceil(2)];
+    pack_planar(src, w, h, deep, &mut out, w * bytes, w * h * bytes, crow);
+    out
 }
 
 /// The texture the software decoder's pictures are copied into for drawing: NV12 of the coded size, written
 /// whole for each picture shown.
 pub struct Upload {
     pub texture: Com,
-    coded: (u32, u32),
+    pub coded: (u32, u32),
+    /// DXGI_FORMAT_NV12, or DXGI_FORMAT_P010 (FFmpeg's pictures of more than 8 bits).
+    pub format: u32,
 }
 
 impl Upload {
     pub fn new(device: &Com, coded: (u32, u32)) -> Result<Upload, String> {
+        Self::with_format(device, coded, DXGI_FORMAT_NV12)
+    }
+
+    /// A texture of `format` (NV12 or P010); `coded` must be even each way.
+    pub fn with_format(device: &Com, coded: (u32, u32), format: u32) -> Result<Upload, String> {
         let desc = D3D11_TEXTURE2D_DESC {
             Width: coded.0,
             Height: coded.1,
             MipLevels: 1,
             ArraySize: 1,
-            Format: DXGI_FORMAT_NV12,
+            Format: format,
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             Usage: D3D11_USAGE_DYNAMIC,
             BindFlags: D3D11_BIND_SHADER_RESOURCE,
@@ -1093,7 +1421,52 @@ impl Upload {
                 device.method(slot::DEV_CREATE_TEXTURE2D);
             check(make(device.0, &desc, null(), &mut texture.0), "CreateTexture2D (software pictures)")?;
         }
-        Ok(Upload { texture, coded })
+        Ok(Upload { texture, coded, format })
+    }
+
+    /// Copies in a planar 4:2:0 picture of `w` x `h` (FFmpeg's yuv420p, or yuv420p10le for a P010 texture), its
+    /// chroma interleaved on the way (`pack_planar`).
+    pub fn write_planar(&self, context: &Com, data: &[u8], w: u32, h: u32) -> Hr {
+        let deep = self.format == DXGI_FORMAT_P010;
+        let bytes = if deep { 2 } else { 1 };
+        let (w, h) = (w as usize, h as usize);
+        let crow = w.div_ceil(2) * 2 * bytes;
+        if data.len() < (w * h + 2 * w.div_ceil(2) * h.div_ceil(2)) * bytes || w > self.coded.0 as usize || h > self.coded.1 as usize {
+            return Err(format!("a {w}x{h} picture of {} octets does not fit the {}x{} texture", data.len(), self.coded.0, self.coded.1));
+        }
+        // SAFETY: the texture is mapped for writing; the slice covers its luma rows and, from `coded.1` rows on, its
+        // chroma rows (half as many), all `RowPitch` apart, which is what a mapped NV12 or P010 texture holds
+        unsafe {
+            let map: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, u32, *mut D3D11_MAPPED_SUBRESOURCE) -> i32 =
+                context.method(slot::CTX_MAP);
+            let mut m = D3D11_MAPPED_SUBRESOURCE { pData: null_mut(), RowPitch: 0, DepthPitch: 0 };
+            check(map(context.0, self.texture.0, 0, D3D11_MAP_WRITE_DISCARD, 0, &mut m), "Map (FFmpeg's pictures)")?;
+            let pitch = m.RowPitch as usize;
+            let base = m.pData as *mut u8;
+            if !base.is_null() && pitch >= crow.max(w * bytes) {
+                // up to the end of the last chroma row written
+                let rows = self.coded.1 as usize + h.div_ceil(2);
+                let dst = std::slice::from_raw_parts_mut(base, pitch * (rows - 1) + crow);
+                pack_planar(data, w, h, deep, dst, pitch, pitch * self.coded.1 as usize, pitch);
+                // the rest of each row zeroed: a discarded map hands back memory as it was left (on a pooled device,
+                // a larger picture of the file before), and the card's sampling at the right edge reads past the
+                // picture's width (a P010 picture after a larger one differed by 1 to 2 on its last column)
+                let uv_at = pitch * self.coded.1 as usize;
+                for y in 0..h {
+                    dst[y * pitch + w * bytes..(y + 1) * pitch].fill(0);
+                }
+                let ch = h.div_ceil(2);
+                for y in 0..ch.saturating_sub(1) {
+                    dst[uv_at + y * pitch + crow..uv_at + (y + 1) * pitch].fill(0);
+                }
+                if ch > 0 && m.DepthPitch as usize >= uv_at + ch * pitch {
+                    std::slice::from_raw_parts_mut(base.add(uv_at + (ch - 1) * pitch + crow), pitch - crow).fill(0);
+                }
+            }
+            let unmap: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) = context.method(slot::CTX_UNMAP);
+            unmap(context.0, self.texture.0, 0);
+        }
+        Ok(())
     }
 
     /// Copies a picture in: `luma(row)` and `chroma(row)` give the rows of the coded picture (chroma as
@@ -1130,11 +1503,52 @@ impl Upload {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    /// The pool and the warm-up lock are the process's: the tests that use them run one at a time.
-    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    /// The pool and the warm-up lock are the process's: the tests that use them (or make devices, which go to the
+    /// pool when dropped) run one at a time.
+    pub(crate) static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn planar_pictures_pack_into_nv12_and_p010_rows() {
+        // odd sizes: chroma rounds up; samples counted so every one is told apart
+        for (w, h) in [(5usize, 3usize), (4, 4), (33, 17)] {
+            let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+            let n = w * h + 2 * cw * ch;
+            let y = |x: usize, r: usize| (r * w + x) as u16;
+            let u = |x: usize, r: usize| (w * h + r * cw + x) as u16;
+            let v = |x: usize, r: usize| (w * h + cw * ch + r * cw + x) as u16;
+            for deep in [false, true] {
+                let sample = |i: u16| if deep { i % 1024 } else { i % 256 };
+                let src: Vec<u8> = (0..n as u16).flat_map(|i| if deep { sample(i).to_le_bytes().to_vec() } else { vec![sample(i) as u8] }).collect();
+                let got = packed(&src, w as u32, h as u32, deep);
+                // the reference: NV12 / P010 written out sample by sample
+                let mut want = Vec::new();
+                let mut put = |s: u16| if deep { want.extend((s << 6).to_le_bytes()) } else { want.push(s as u8) };
+                for r in 0..h {
+                    for x in 0..w {
+                        put(sample(y(x, r)));
+                    }
+                }
+                for r in 0..ch {
+                    for x in 0..cw {
+                        put(sample(u(x, r)));
+                        put(sample(v(x, r)));
+                    }
+                }
+                assert_eq!(got, want, "{w}x{h} deep {deep}");
+                // with pitches: rows land at their pitch, the gaps untouched
+                let mut dst = vec![0xAAu8; 64 * (h + ch) * 2];
+                let pitch = 64 * if deep { 2 } else { 1 };
+                pack_planar(&src, w, h, deep, &mut dst, pitch, pitch * h, pitch);
+                let b = if deep { 2 } else { 1 };
+                assert_eq!(&dst[..w * b], &want[..w * b]);
+                assert_eq!(dst[w * b], 0xAA);
+                assert_eq!(&dst[pitch * h..pitch * h + 2 * cw * b], &want[w * h * b..w * h * b + 2 * cw * b]);
+            }
+        }
+    }
 
     /// Frees the device waiting under `key`, if any (dropped as it is, it would go back to the pool).
     fn free_pooled(key: u32) {
@@ -1332,10 +1746,16 @@ mod tests {
 
     #[test]
     fn fit_keeps_the_aspect_and_centres() {
-        assert_eq!(fit(1920, 1080, 1280, 720), (0.0, 0.0, 1280.0, 720.0));
-        assert_eq!(fit(3840, 2160, 1280, 1000), (0.0, 140.0, 1280.0, 720.0));
-        assert_eq!(fit(1920, 1080, 600, 1080), (0.0, 371.0, 600.0, 338.0));
-        assert_eq!(fit(1080, 1920, 1280, 720), (437.0, 0.0, 405.0, 720.0));
+        assert_eq!(fit(1920.0, 1080.0, 1280, 720), (0.0, 0.0, 1280.0, 720.0));
+        assert_eq!(fit(3840.0, 2160.0, 1280, 1000), (0.0, 140.0, 1280.0, 720.0));
+        assert_eq!(fit(1920.0, 1080.0, 600, 1080), (0.0, 371.0, 600.0, 338.0));
+        assert_eq!(fit(1080.0, 1920.0, 1280, 720), (437.0, 0.0, 405.0, 720.0));
+        // a PAL DVD (720 x 576 stored, pixels 64:45): 1024 x 576 shown, 16:9 in a 16:9 window
+        assert_eq!(fit(crate::shape::display_width(720, (64, 45)), 576.0, 1280, 720), (0.0, 0.0, 1280.0, 720.0));
+        // an NTSC DVD (720 x 480, 32:27): 853.3 x 480, fills 1280 x 720 (the rounding never overshoots the window)
+        assert_eq!(fit(crate::shape::display_width(720, (32, 27)), 480.0, 1280, 720), (0.0, 0.0, 1280.0, 720.0));
+        // square pixels drawn as before: 720 x 576 at 1.25 : 1
+        assert_eq!(fit(720.0, 576.0, 1280, 720), (190.0, 0.0, 900.0, 720.0));
     }
 
     fn apply(c: &Colour, y: f32, cb: f32, cr: f32) -> [f32; 3] {

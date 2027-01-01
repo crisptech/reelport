@@ -1057,7 +1057,7 @@ mod tests {
     /// stretcher stopped on whole hops and left up to 7 ms of its last frame's fade after the end).
     #[test]
     fn the_output_ends_with_the_input() {
-        let x: Vec<f32> = (0..2 * (48000 * 3 + 123)).map(|i| (i as f32 * 0.031).sin() * 0.2 + ((i * 7919 % 997) as f32 / 99700.0)).collect();
+        let x: Vec<f32> = (0..2 * (48000 * 3 + 123)).map(|i| (i as f32 * 0.031).sin() * 0.2 + ((i as u64 * 7919 % 997) as f32 / 99700.0)).collect();
         let (mut s, mut control_off) = (0.25, 0);
         while s <= 4.0 + 1e-9 {
             let speed = round_speed(s).unwrap();

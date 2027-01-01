@@ -246,11 +246,7 @@ impl Sub {
         if !self.dither_on {
             return 0.0;
         }
-        // uniform in [-0.707, 0.707] (clause 6.3.4)
-        self.rng ^= self.rng << 13;
-        self.rng ^= self.rng >> 17;
-        self.rng ^= self.rng << 5;
-        (self.rng as i32 as f32) * (0.707 / 2_147_483_648.0)
+        dither(&mut self.rng)
     }
 
     /// Zero-mean, unit-variance noise for spectral extension (E.2.6.4.2.4): uniform over +-sqrt(3).
@@ -303,17 +299,17 @@ impl Sub {
                 let slot = if ch < self.nfchans { ch } else { LFE };
                 let oc = if ch < self.nfchans { ch } else { 5 };
                 let short = ch < self.nfchans && self.blksw[ch];
-                let mut x = self.coef[slot];
+                let x = &mut self.last[oc];
+                *x = self.coef[slot];
                 let g = if self.bsi.acmod == 0 && ch == 1 { self.dynrng[1] } else { self.dynrng[0] };
                 let g = if self.drc == 1.0 { g } else { g.powf(self.drc) };
                 if g != 1.0 {
                     x.iter_mut().for_each(|v| *v *= g);
                 }
-                self.last[oc] = x;
                 let start = pcm[ch].len();
                 pcm[ch].resize(start + 256, 0.0);
                 let (delay, imdct) = (&mut self.delay[oc], &mut self.imdct);
-                imdct.block(&x, short, delay, &mut pcm[ch][start..]);
+                imdct.block(&self.last[oc], short, delay, &mut pcm[ch][start..]);
             }
         }
         self.conceal = 0;
@@ -1576,82 +1572,95 @@ impl Sub {
             }
             return Ok(());
         }
-        for bin in start..end {
-            let bap = self.bap[s][bin];
-            let v: f32 = match bap {
-                0 => {
-                    if s == CPL {
-                        self.cpl_zero[bin] = true;
-                        0.0
-                    } else if s < 5 && self.dithflag[s] {
-                        self.dither()
-                    } else {
-                        0.0
-                    }
-                }
-                1 => {
-                    if g.g1.1 == 0 {
-                        let c = b.u(5) as i32;
-                        if c > 26 {
-                            return Err("3-level mantissa group above 26");
-                        }
-                        g.g1.0 = [(c / 9 - 1) as f32 * (2.0 / 3.0), ((c % 9) / 3 - 1) as f32 * (2.0 / 3.0), (c % 3 - 1) as f32 * (2.0 / 3.0)];
-                        g.g1.1 = 3;
-                    }
-                    g.g1.1 -= 1;
-                    g.g1.0[2 - g.g1.1]
-                }
-                2 => {
-                    if g.g2.1 == 0 {
-                        let c = b.u(7) as i32;
-                        if c > 124 {
-                            return Err("5-level mantissa group above 124");
-                        }
-                        let f = |m: i32| (2 * m - 4) as f32 / 5.0;
-                        g.g2.0 = [f(c / 25), f((c % 25) / 5), f(c % 5)];
-                        g.g2.1 = 3;
-                    }
-                    g.g2.1 -= 1;
-                    g.g2.0[2 - g.g2.1]
-                }
-                3 => {
-                    let c = b.u(3) as i32;
-                    if c == 7 {
-                        return Err("7-level mantissa code 7");
-                    }
-                    (2 * c - 6) as f32 / 7.0
-                }
-                4 => {
-                    if g.g4.1 == 0 {
-                        let c = b.u(7) as i32;
-                        if c > 120 {
-                            return Err("11-level mantissa group above 120");
-                        }
-                        let f = |m: i32| (2 * m - 10) as f32 / 11.0;
-                        g.g4.0 = [f(c / 11), f(c % 11)];
-                        g.g4.1 = 2;
-                    }
-                    g.g4.1 -= 1;
-                    g.g4.0[1 - g.g4.1]
-                }
-                5 => {
-                    let c = b.u(4) as i32;
-                    if c == 15 {
-                        return Err("15-level mantissa code 15");
-                    }
-                    (2 * c - 14) as f32 / 15.0
-                }
-                _ => {
-                    let bits = QNTZTAB[bap as usize];
-                    b.s(bits) as f32 * pow2(bits as i32 - 1)
-                }
-            };
-            if s == CPL && bap != 0 {
-                self.cpl_zero[bin] = false;
-            }
-            self.coef[s][bin] = v * pow2(self.exp[s][bin] as i32);
+        if start >= end {
+            return Ok(());
         }
-        Ok(())
+        let mut bits = Cache::new(b);
+        let dithered = s < 5 && self.dithflag[s] && self.dither_on;
+        let mut rng = self.rng;
+        let (bap, exp, coef) = (&self.bap[s][start..end], &self.exp[s][start..end], &mut self.coef[s][start..end]);
+        let n = bap.len();
+        let (exp, coef) = (&exp[..n], &mut coef[..n]);
+        // a bad code leaves the dither sequence where it got to, for the frames after this one
+        let read = 'bins: {
+            for i in 0..n {
+                let bap = bap[i];
+                let v: f32 = match bap {
+                    0 => {
+                        if s == CPL {
+                            self.cpl_zero[start + i] = true;
+                            0.0
+                        } else if dithered {
+                            dither(&mut rng)
+                        } else {
+                            0.0
+                        }
+                    }
+                    1 => {
+                        if g.g1.1 == 0 {
+                            let c = bits.u(5) as usize;
+                            if c > 26 {
+                                break 'bins Err("3-level mantissa group above 26");
+                            }
+                            g.g1.0 = GROUP3[c];
+                            g.g1.1 = 3;
+                        }
+                        g.g1.1 -= 1;
+                        g.g1.0[2 - g.g1.1]
+                    }
+                    2 => {
+                        if g.g2.1 == 0 {
+                            let c = bits.u(7) as usize;
+                            if c > 124 {
+                                break 'bins Err("5-level mantissa group above 124");
+                            }
+                            g.g2.0 = GROUP5[c];
+                            g.g2.1 = 3;
+                        }
+                        g.g2.1 -= 1;
+                        g.g2.0[2 - g.g2.1]
+                    }
+                    3 => {
+                        let c = bits.u(3) as usize;
+                        if c == 7 {
+                            break 'bins Err("7-level mantissa code 7");
+                        }
+                        LEVEL7[c]
+                    }
+                    4 => {
+                        if g.g4.1 == 0 {
+                            let c = bits.u(7) as usize;
+                            if c > 120 {
+                                break 'bins Err("11-level mantissa group above 120");
+                            }
+                            g.g4.0 = GROUP11[c];
+                            g.g4.1 = 2;
+                        }
+                        g.g4.1 -= 1;
+                        g.g4.0[1 - g.g4.1]
+                    }
+                    5 => {
+                        let c = bits.u(4) as usize;
+                        if c == 15 {
+                            break 'bins Err("15-level mantissa code 15");
+                        }
+                        LEVEL15[c]
+                    }
+                    _ => {
+                        let w = QNTZTAB[bap as usize];
+                        bits.s(w) as f32 * pow2(w as i32 - 1)
+                    }
+                };
+                if s == CPL && bap != 0 {
+                    self.cpl_zero[start + i] = false;
+                }
+                coef[i] = v * pow2(exp[i] as i32);
+            }
+            Ok(())
+        };
+        bits.end();
+        self.rng = rng;
+        read
     }
 
     /// Reads all six blocks' mantissas of an AHT channel (E.1.2.4, E.2.4) and inverts the DCT (E.2.4.5):
@@ -1933,6 +1942,108 @@ struct Frame {
     cpl_seen: bool,
     ecpl_seen: bool,
 }
+
+/// Uniform in [-0.707, 0.707] (clause 6.3.4).
+#[inline(always)]
+fn dither(rng: &mut u32) -> f32 {
+    *rng ^= *rng << 13;
+    *rng ^= *rng >> 17;
+    *rng ^= *rng << 5;
+    (*rng as i32 as f32) * (0.707 / 2_147_483_648.0)
+}
+
+/// The next bits of a reader held here, so that a mantissa costs a shift and not a load: up to 56 bits are
+/// looked at together and the reader is moved on when they run out, or at the `end`.
+struct Cache<'r, 'd> {
+    b: &'r mut Msb<'d>,
+    /// The bits not yet read, from the top.
+    v: u64,
+    left: u32,
+    used: u32,
+}
+
+impl<'r, 'd> Cache<'r, 'd> {
+    fn new(b: &'r mut Msb<'d>) -> Cache<'r, 'd> {
+        let v = b.look(56) << 8;
+        Cache { b, v, left: 56, used: 0 }
+    }
+
+    /// `n` bits (1 to 16).
+    #[inline(always)]
+    fn u(&mut self, n: u32) -> u32 {
+        if n > self.left {
+            self.b.skip(self.used);
+            self.v = self.b.look(56) << 8;
+            (self.left, self.used) = (56, 0);
+        }
+        let out = (self.v >> (64 - n)) as u32;
+        self.v <<= n;
+        self.left -= n;
+        self.used += n;
+        out
+    }
+
+    /// `n` bits (1 to 16) as a two's complement number.
+    #[inline(always)]
+    fn s(&mut self, n: u32) -> i32 {
+        ((self.u(n) << (32 - n)) as i32) >> (32 - n)
+    }
+
+    /// Moves the reader past what was read.
+    fn end(self) {
+        self.b.skip(self.used);
+    }
+}
+
+/// The values of the symmetric quantizers (Tables 6.19 to 6.23), and of their grouped codes (clause 6.3.5).
+const LEVEL7: [f32; 7] = {
+    let mut t = [0.0; 7];
+    let mut c = 0;
+    while c < 7 {
+        t[c] = (2 * c as i32 - 6) as f32 / 7.0;
+        c += 1;
+    }
+    t
+};
+const LEVEL15: [f32; 15] = {
+    let mut t = [0.0; 15];
+    let mut c = 0;
+    while c < 15 {
+        t[c] = (2 * c as i32 - 14) as f32 / 15.0;
+        c += 1;
+    }
+    t
+};
+const GROUP3: [[f32; 3]; 27] = {
+    let mut t = [[0.0; 3]; 27];
+    let mut c = 0;
+    while c < 27 {
+        let m = c as i32;
+        t[c] = [(m / 9 - 1) as f32 * (2.0 / 3.0), ((m % 9) / 3 - 1) as f32 * (2.0 / 3.0), (m % 3 - 1) as f32 * (2.0 / 3.0)];
+        c += 1;
+    }
+    t
+};
+const GROUP5: [[f32; 3]; 125] = {
+    let mut t = [[0.0; 3]; 125];
+    let mut c = 0;
+    while c < 125 {
+        let m = c as i32;
+        t[c] = [(2 * (m / 25) - 4) as f32 / 5.0, (2 * ((m % 25) / 5) - 4) as f32 / 5.0, (2 * (m % 5) - 4) as f32 / 5.0];
+        c += 1;
+    }
+    t
+};
+const GROUP11: [[f32; 2]; 121] = {
+    let mut t = [[0.0; 2]; 121];
+    let mut c = 0;
+    while c < 121 {
+        let m = c as i32;
+        t[c] = [(2 * (m / 11) - 10) as f32 / 11.0, (2 * (m % 11) - 10) as f32 / 11.0];
+        c += 1;
+    }
+    t
+};
 
 const QNTZTAB: [u32; 16] = [0, 0, 0, 0, 0, 0, 5, 6, 7, 8, 9, 10, 11, 12, 14, 16];
 

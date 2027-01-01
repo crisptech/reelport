@@ -17,34 +17,66 @@
 //! With the environment variable REELPORT_TRACE set to a file path, the trace is written there once the first
 //! frame is up and again on every later moment.
 
+// what only the Windows half uses (see elsewhere.rs)
+#![cfg_attr(not(windows), allow(dead_code))]
+
+#[macro_use]
+mod elsewhere;
 pub mod av1;
 pub mod avi;
 pub mod mpeg;
+pub mod mpeg2;
 pub mod clock;
+pub mod compose;
+mod cpu3d;
+pub mod dash;
+pub mod disc;
+pub mod deint;
 pub mod demux;
+mod droptarget;
 pub mod dxva;
+pub mod ffmpeg;
 pub mod flv;
 pub mod h264;
 pub mod hevc;
+#[cfg(any(not(windows), test))]
+mod hash;
+pub mod hls;
+mod light;
+pub mod lists;
 pub mod look;
 pub mod media;
 pub mod mkv;
 pub mod mp4;
 #[cfg(test)]
 mod mutate;
+#[cfg(test)]
+mod conceal_tests;
+pub mod near;
+pub mod net;
 pub mod player;
+pub mod radio;
+pub mod rtsp;
+pub mod capture;
 mod render;
 pub mod session;
+pub mod shape;
 pub mod soft;
+pub mod subs;
+pub mod tslive;
 pub mod sound;
 mod sys;
 mod trace;
+#[cfg(any(not(windows), test))]
+#[allow(non_snake_case)]
+mod waits;
 pub mod visual;
 pub mod vp9;
+pub mod xml;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use sys::*;
@@ -66,16 +98,21 @@ pub mod flags {
     pub const LEVEL_11_0: u32 = 32;
     /// Pick the adapter through a DXGI factory first instead of passing none.
     pub const EXPLICIT_ADAPTER: u32 = 64;
-    /// The WARP software rasteriser (no hardware decoding there, so playback fails: M1 experiment only).
-    pub const WARP: u32 = 128;
+    /// rp_stage_open: the stage holds an HDR picture (HLG's numbers in BT.2020's colours). The bit is HIDDEN's, which
+    /// means nothing to a stage.
+    pub const STAGE_HDR: u32 = 4096;
+    /// Draw on the processor instead of the graphics card (cpu3d.rs), as on Mac and Linux always. No window and no
+    /// hardware decoding: for HOST_FRAMES and stages that are read back.
+    pub const ON_PROCESSOR: u32 = 128;
     /// WS_EX_NOREDIRECTIONBITMAP: no GDI surface for the window, only the swap chain.
     pub const NO_REDIRECTION: u32 = 256;
     /// Create the window only once the device is ready (device first, no overlap).
     pub const WINDOW_AFTER_DEVICE: u32 = 512;
     /// Decode and draw on the Intel graphics adapter (the first adapter with vendor id 0x8086).
     pub const INTEGRATED_GPU: u32 = 1024;
-    /// Decode on the processor with reelport's own H.264 decoder even when the graphics card could (it is
-    /// used without this flag when the graphics card cannot decode the stream).
+    /// Decode on the processor with reelport's own H.264, VP9, AV1 or HEVC decoder even when the graphics card could
+    /// (it is used without this flag when the graphics card cannot decode the stream; for VP9, AV1 and HEVC as the
+    /// wiring in player::stream_for orders it).
     pub const SOFTWARE: u32 = 2048;
     /// No window on screen (tests): the window is made but never shown.
     pub const HIDDEN: u32 = 4096;
@@ -125,6 +162,18 @@ pub mod flags {
     /// keyframe), and each one the render loop decodes ahead while paused, takes 20 ms longer, so a newer seek
     /// reliably comes while one is on its way (and decoding ahead to a seek given up shows in the time).
     pub const TEST_SLOW_SEEK: u32 = 1 << 20;
+    /// Test switch for the display shape check's control: every picture drawn at its stored shape (square pixels),
+    /// whatever sample aspect ratio the file gives.
+    pub const TEST_SQUARE_PIXELS: u32 = 1 << 19;
+    /// Test switch for the MPEG-2 fallback check: the graphics card's MPEG-2 decoder is taken as missing, so FFmpeg
+    /// decodes MPEG-2 (as on a card without one).
+    pub const TEST_NO_MPEG2_DECODER: u32 = 1 << 18;
+    /// Test switch for rp_decode_frames: interlaced MPEG-2 comes as shown (one deinterlaced picture a field, from the
+    /// video processor) instead of as decoded (one woven frame).
+    pub const TEST_DEINTERLACED_FRAMES: u32 = 1 << 31;
+    /// Test switch for the pause-at check: while playing, each picture takes 20 ms longer to decode, so playback falls
+    /// behind the clock on any machine. The bit is TEST_DEINTERLACED_FRAMES's, which means nothing to a session.
+    pub const TEST_SLOW_PLAY: u32 = 1 << 31;
 }
 
 pub enum Command {
@@ -141,6 +190,8 @@ pub enum Command {
     Stop,
     /// The picture on screen, as BGRA.
     Snapshot(std::sync::mpsc::Sender<Result<Snapshot, String>>),
+    /// The picture on show drawn again (its subtitles moved).
+    Redraw,
     /// Pause on the first frame at or after this time while playing (None: no such pause). A seek, a step, a
     /// stop or a pause clears it; so does reaching it.
     PauseAt(Option<f64>),
@@ -180,6 +231,8 @@ pub struct Stats {
     pub held: u64,
     pub decoded: u64,
     pub skipped: u64,
+    /// Pictures of a lossy live stream decoded with parts lost on the way, concealed (filled from the nearest picture).
+    pub concealed: u64,
     pub order_errors: u64,
     pub position: f64,
     pub shown_pts: f64,
@@ -198,15 +251,24 @@ pub struct Stats {
     pub decoder: String,
     pub clock: &'static str,
     pub size: (u32, u32),
+    /// The size the picture shows at: `size` with the sample aspect ratio applied (width scaled, height kept).
+    pub display: (u32, u32),
     /// The sound track and how it is played ("none (why)" when there is none reelport decodes).
     pub sound: String,
     /// The sound output's endpoint ID ("" for the default) and the sound track played (0: the first).
     pub device: String,
     pub sound_track: u64,
     pub speed: f64,
+    /// Subtitle overlays drawn, and how often (and how long in all, ms) a picture waited for its overlay.
+    pub subs: (u64, u64, f64),
+    /// A live stream: how often its sound ran out (the network stalled) and the seconds of silence played for it.
+    pub underruns: u64,
+    pub starved_seconds: f64,
+    /// When the first sound (not silence) was played, ms after the file was asked for (0: not yet).
+    pub first_sound_ms: f64,
 }
 
-fn json_str(s: &str) -> String {
+pub(crate) fn json_str(s: &str) -> String {
     let mut out = String::from("\"");
     for c in s.chars() {
         match c {
@@ -223,15 +285,16 @@ fn json_str(s: &str) -> String {
 impl Stats {
     pub fn json(&self) -> String {
         format!(
-            "{{\"shown\":{},\"late\":{},\"dropped\":{},\"held\":{},\"decoded\":{},\"skipped\":{},\"order_errors\":{},\"position\":{:.4},\"shown_pts\":{:.4},\
+            "{{\"shown\":{},\"late\":{},\"dropped\":{},\"held\":{},\"decoded\":{},\"skipped\":{},\"concealed\":{},\"order_errors\":{},\"position\":{:.4},\"shown_pts\":{:.4},\
              \"duration\":{:.4},\"paused\":{},\"ended\":{},\"stopped\":{},\"seeks\":{},\"superseded\":{},\"seek_first_ms\":{:.2},\"seek_exact_ms\":{:.2},\
-             \"seek_landed\":{:.4},\"width\":{},\"height\":{},\"speed\":{},\"sound_track\":{},\"device\":{},\"decoder\":{},\"clock\":{},\"sound\":{}}}",
+             \"seek_landed\":{:.4},\"subs_drawn\":{},\"subs_waits\":{},\"subs_wait_ms\":{:.1},\"underruns\":{},\"starved_seconds\":{:.3},\"first_sound_ms\":{:.1},\"width\":{},\"height\":{},\"display_width\":{},\"display_height\":{},\"speed\":{},\"sound_track\":{},\"device\":{},\"decoder\":{},\"clock\":{},\"sound\":{}}}",
             self.shown,
             self.late,
             self.dropped,
             self.held,
             self.decoded,
             self.skipped,
+            self.concealed,
             self.order_errors,
             self.position,
             self.shown_pts,
@@ -244,8 +307,16 @@ impl Stats {
             self.seek_first_ms,
             self.seek_exact_ms,
             self.seek_landed,
+            self.subs.0,
+            self.subs.1,
+            self.subs.2,
+            self.underruns,
+            self.starved_seconds,
+            self.first_sound_ms,
             self.size.0,
             self.size.1,
+            self.display.0,
+            self.display.1,
             if self.speed > 0.0 { self.speed } else { 1.0 },
             self.sound_track,
             json_str(&self.device),
@@ -262,7 +333,9 @@ pub struct Shared {
     pub trace: trace::Trace,
     pub flags: u32,
     /// A sound file (WAV, FLAC, Ogg): no render thread, the sound thread plays it and answers the commands.
-    pub sound_only: bool,
+    sound_only: OnceLock<bool>,
+    /// Held while the file is probed for rp_media_json and the like: once is enough.
+    pub probing: Mutex<()>,
     pub path: PathBuf,
     /// Where playback starts (seconds), and the video and sound tracks asked for (None: the first).
     pub start: f64,
@@ -301,6 +374,16 @@ pub struct Shared {
     pub asked: AtomicU64,
     /// The sound output being played to (its tap is what the visualizer draws from).
     tap: Mutex<Option<Arc<clock::Sound>>>,
+    /// The subtitles shown (none until the host picks some); their thread draws them ahead of the pictures.
+    pub subs: Arc<subs::live::Live>,
+    /// Set on closing: readers of a web address opened by this playback's threads stop waiting on the network.
+    pub net_cancel: Arc<AtomicBool>,
+    /// An RTSP camera's credentials for this playback's threads (never kept past it).
+    pub credentials: Option<Arc<rtsp::Credentials>>,
+    /// When the file was asked for (before its first octets were read).
+    pub created: Instant,
+    /// A part of a DVD its navigation plays (its end is the navigation's to report, not the file's).
+    pub nav: bool,
 }
 
 #[derive(Default)]
@@ -331,11 +414,25 @@ pub struct Start {
     pub controls: sound::Controls,
     /// The sound output (an endpoint ID; None: the default).
     pub device: Option<String>,
+    /// An RTSP camera's user name and password for this playback (rp_set_credentials).
+    pub credentials: Option<Arc<rtsp::Credentials>>,
+    /// A part of a DVD its navigation plays.
+    pub nav: bool,
 }
 
 impl Shared {
     pub fn new(win: Arc<session::Win>, events: Arc<session::Events>, start: Start) -> Shared {
-        let sound_only = sound::is_sound_file(&start.path);
+        let created = Instant::now();
+        // a file only FFmpeg reads is a sound file when it holds sound and no video (a camera's password, if any, for
+        // what this thread opens)
+        // what this thread opens). An address or a stream is asked on a thread of its playback (`spawn_playback`): the window doesn't
+        // wait for a server's answer
+        let sound = OnceLock::new();
+        if !net::is_url(&start.path) && !hls::is_stream(&start.path) {
+            rtsp::set_credentials(start.credentials.clone());
+            let _ = sound.set(sound_only(&start.path));
+            rtsp::set_credentials(None);
+        }
         let c = start.controls;
         if let Some(out) = &win.frames {
             // a file of its own: its seeks count from 1 (the last file's threads are gone)
@@ -344,7 +441,8 @@ impl Shared {
         Shared {
             trace: trace::Trace::new(trace::process_created()),
             flags: start.flags,
-            sound_only,
+            sound_only: sound,
+            probing: Mutex::new(()),
             path: start.path,
             start: start.at,
             video_choice: start.video,
@@ -370,6 +468,11 @@ impl Shared {
             taken: AtomicU64::new(0),
             asked: AtomicU64::new(0),
             tap: Mutex::new(None),
+            subs: Arc::new(subs::live::Live::default()),
+            net_cancel: Arc::new(AtomicBool::new(false)),
+            credentials: start.credentials,
+            created,
+            nav: start.nav,
         }
     }
 
@@ -447,11 +550,13 @@ impl Shared {
 
     /// Ends this file's playback threads (the window stays).
     pub fn close(&self) {
+        self.net_cancel.store(true, Ordering::Release);
         self.update(|s| {
             s.closing = true;
             // a seek on its way gives up
             self.asked.fetch_add(1, Ordering::AcqRel);
         });
+        self.subs.close();
         self.wake_sound();
     }
 
@@ -537,6 +642,34 @@ impl Shared {
         self.controls.lock().map(|c| *c).unwrap_or_default()
     }
 
+    /// Makes the calling thread one of this playback's: the addresses it opens stop waiting once the playback closes, and
+    /// a camera gets its password.
+    fn enter(&self) {
+        net::set_cancel(Some(self.net_cancel.clone()));
+        hls::set_cancel(Some(self.net_cancel.clone()));
+        rtsp::set_credentials(self.credentials.clone());
+    }
+
+    /// Runs `f` on the host's thread as if on one of this playback's.
+    pub fn on_its_behalf<T>(&self, f: impl FnOnce() -> T) -> T {
+        struct Leave;
+        impl Drop for Leave {
+            fn drop(&mut self) {
+                net::set_cancel(None);
+                hls::set_cancel(None);
+                rtsp::set_credentials(None);
+            }
+        }
+        let _leave = Leave;
+        self.enter();
+        f()
+    }
+
+    /// Whether the file plays as sound alone; false until an address's server has said so.
+    pub fn sound_only(&self) -> bool {
+        self.sound_only.get().copied().unwrap_or(false)
+    }
+
     /// The commands waiting (the render thread takes them, or the sound thread for a sound file).
     fn take_commands(&self) -> Vec<Command> {
         let v = self.state.lock().map(|mut s| std::mem::take(&mut s.commands)).unwrap_or_default();
@@ -579,33 +712,113 @@ fn render_thread(shared: Arc<Shared>) {
 }
 
 fn loader_thread(shared: Arc<Shared>) {
-    let got = player::open(&shared.path, shared.video_choice, &|m| shared.mark(m));
+    // a file reelport can't read goes to FFmpeg here, while the render thread makes the graphics device
+    let got = player::open_or_ffmpeg(&shared.path, shared.video_choice, shared.start, &|m| shared.mark(m));
     if let Err(e) = &got {
         shared.mark(&format!("open failed: {e}"));
     }
     shared.update(|s| s.source = Some(got));
 }
 
+/// Whether a file plays as sound alone (no graphics device, no window's picture): an HLS stream by its playlists,
+/// else by reelport's own reading, then FFmpeg's probe for a file only FFmpeg reads.
+fn sound_only(path: &Path) -> bool {
+    sound_only_with(path, ffmpeg::sound_only)
+}
+
+/// sound_only with FFmpeg's probe given (the tests count its calls). A disc's title or playlist is never asked
+/// about: FFmpeg doesn't play one (player::open_or_ffmpeg), and the probe is a whole media probe of the title on the
+/// way to its first picture (14g: 9 ms on dvd-ntsc, 26.5 ms on bd-h264).
+fn sound_only_with(path: &Path, ffmpeg_probe: impl Fn(&Path) -> bool) -> bool {
+    if hls::is_stream(path) {
+        return hls::sound_only(path);
+    }
+    sound::is_sound_file(path) || !disc::is_title_or_playlist(path) && ffmpeg_probe(path)
+}
+
 /// Starts a file's playback threads: the sound thread alone for a sound file (no graphics device), else the
 /// render thread first (the device is the long pole: the driver loads on its first device in a process), the
-/// loader and the sound thread.
+/// loader and the sound thread. For an address or a stream a thread asks the server which it is, then starts them.
 pub fn spawn_playback(shared: &Arc<Shared>) -> Vec<JoinHandle<()>> {
-    let mut threads = Vec::new();
-    let spawn = session::spawn;
-    if !shared.sound_only {
-        let s = shared.clone();
-        threads.extend(spawn("reelport-render", Box::new(move || render_thread(s))));
-        let s = shared.clone();
-        threads.extend(spawn("reelport-load", Box::new(move || loader_thread(s))));
+    if shared.sound_only.get().is_some() {
+        return spawn_threads(shared);
     }
     let s = shared.clone();
-    threads.extend(spawn("reelport-sound", Box::new(move || player::sound_thread(s))));
+    session::spawn("reelport-ask", Box::new(move || {
+        s.enter();
+        // a panic here must not leave the playback without threads: they read the answer again and say what is wrong
+        let sound = std::panic::catch_unwind(|| sound_only(&s.path)).unwrap_or(false);
+        let _ = s.sound_only.set(sound);
+        if s.closing() {
+            return;
+        }
+        if sound {
+            s.win.repaint(); // its window is grey, not black
+        }
+        // whoever waits for this thread waits for those
+        for t in spawn_threads(&s) {
+            let _ = t.join();
+        }
+    })).into_iter().collect()
+}
+
+fn spawn_threads(shared: &Arc<Shared>) -> Vec<JoinHandle<()>> {
+    let mut threads = Vec::new();
+    let spawn = session::spawn;
+    let enter = || {
+        let s = shared.clone();
+        move || s.enter()
+    };
+    if !shared.sound_only() {
+        let (s, c) = (shared.clone(), enter());
+        threads.extend(spawn("reelport-render", Box::new(move || {
+            c();
+            render_thread(s)
+        })));
+        let (s, c) = (shared.clone(), enter());
+        threads.extend(spawn("reelport-load", Box::new(move || {
+            c();
+            loader_thread(s)
+        })));
+        let (subs, s) = (shared.subs.clone(), shared.clone());
+        threads.extend(spawn("reelport-subs", Box::new(move || subs.run(|| s.command(crate::Command::Redraw)))));
+    }
+    let (s, c) = (shared.clone(), enter());
+    threads.extend(spawn("reelport-sound", Box::new(move || {
+        c();
+        player::sound_thread(s)
+    })));
     threads
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ffmpeg_is_never_asked_whether_a_discs_title_or_playlist_is_sound() {
+        let asked = std::cell::Cell::new(0);
+        let probe = |_: &Path| {
+            asked.set(asked.get() + 1);
+            false
+        };
+        let dir = std::env::temp_dir().join(format!("rp-14g-sound-{}", std::process::id()));
+        for disc in [
+            dir.join("dvd").join("VIDEO_TS").to_string_lossy().into_owned() + "|title=1",
+            dir.join("dvd.iso").to_string_lossy().into_owned() + "|title=2",
+            disc::dvd::part_path(&dir.join("dvd"), &disc::dvd::PartSpec { dom: disc::nav::Domain::Vmgm, pgcn: 1, first: 1, last: 1 }).to_string_lossy().into_owned(),
+            dir.join("bd").join("BDMV").to_string_lossy().into_owned() + "|playlist=0",
+        ] {
+            assert!(disc::is_title_or_playlist(Path::new(&disc)), "{disc}");
+            assert!(!sound_only_with(Path::new(&disc), probe), "{disc}");
+            assert_eq!(asked.get(), 0, "FFmpeg asked about {disc}");
+        }
+        // the control: a file reelport can't read is still asked about, once
+        let file = dir.join("film.wmv");
+        assert!(!disc::is_title_or_playlist(&file));
+        assert!(!sound_only_with(&file, probe));
+        assert_eq!(asked.get(), 1);
+    }
 
     #[test]
     fn stats_are_json() {

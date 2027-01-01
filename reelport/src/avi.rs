@@ -53,6 +53,8 @@ pub struct Chunk {
 pub enum Kind {
     Video,
     Audio,
+    /// DivX XSUB pictures: a `vids` stream whose handler is DXSB (or DXSA, with alpha).
+    Subtitle,
     Other,
 }
 
@@ -338,6 +340,8 @@ fn parse_strl(d: &[u8], at: u64, number: u32) -> Option<Stream> {
                 s.length = le32(b, 32);
                 s.sample_size = le32(b, 44);
                 s.kind = match &s.fcc_type {
+                    b"vids" if matches!(&s.handler, b"DXSB" | b"DXSA" | b"dxsb" | b"dxsa") => Kind::Subtitle,
+                    b"txts" => Kind::Subtitle,
                     b"vids" => Kind::Video,
                     b"auds" => Kind::Audio,
                     _ => Kind::Other,
@@ -871,6 +875,12 @@ pub fn key_by_content(s: &Stream, d: &[u8]) -> bool {
 /// H.264 by its compression code (as AVI writers name it).
 pub fn is_h264(c: &[u8; 4]) -> bool {
     matches!(&upper(c), b"H264" | b"X264" | b"AVC1" | b"DAVC" | b"VSSH" | b"AVC ")
+}
+
+/// Motion JPEG by its compression code: Microsoft's, and those of the capture cards that wrote the same pictures
+/// (Avid, Matrox, Paradigm and others).
+pub fn is_mjpeg(c: &[u8; 4]) -> bool {
+    matches!(&upper(c), b"MJPG" | b"JPEG" | b"AVRN" | b"AVDJ" | b"DMB1" | b"MJPA" | b"ACDV" | b"QIVG" | b"SLMJ" | b"CJPG" | b"IJPG" | b"MVJP")
 }
 
 fn upper(c: &[u8; 4]) -> [u8; 4] {

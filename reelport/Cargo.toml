@@ -1,6 +1,7 @@
 [package]
 name = "reelport"
-description = "Plays sound and video without FFmpeg (H.264, HEVC, AV1 and VP9 on the graphics card; nine sound codecs; MP4, Matroska, WebM and Ogg; speed with the pitch kept, an equalizer; C and Python interfaces)"
+description = "A media library with its own readers and decoders: H.264, HEVC, AV1, VP9, VP8, MPEG-2, Motion JPEG and ProRes video, the common sound codecs, files, discs and network streams; C and Python interfaces"
+repository = "https://github.com/crisptech/reelport"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,3 +11,21 @@ publish.workspace = true
 [lib]
 # rlib: the example tools (decoding, comparing and measuring) link the library directly
 crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# fonts and text for drawing subtitles: our own std-only crate, without its C interface
+typeport = { path = "../../typeport", default-features = false }
+
+# Windows' sound decoders and encoder in the library, for examples/mpaenc.rs (the tests always have them)
+[features]
+windows-sound = []
+
+[[example]]
+name = "mpaenc"
+required-features = ["windows-sound"]
+
+# the test camera (M15 15f): a Media Foundation media source DLL that Windows' camera service loads for a virtual
+# camera; examples/camtool.rs registers it for the current user and removes it again
+[[example]]
+name = "testcam"
+crate-type = ["cdylib"]

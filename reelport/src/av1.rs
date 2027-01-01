@@ -244,6 +244,8 @@ pub struct SequenceHeader {
     pub transfer_characteristics: u8,
     pub matrix_coefficients: u8,
     pub color_range: bool,
+    /// chroma_sample_position is CSP_COLOCATED: colour samples lie on the upper left pixel, not between two rows.
+    pub colocated: bool,
     pub separate_uv_delta_q: bool,
     pub film_grain_params_present: bool,
 }
@@ -396,7 +398,7 @@ pub fn parse_sequence_header(d: &[u8]) -> Result<SequenceHeader> {
             }
         }
         if s.subsampling_x && s.subsampling_y {
-            r.f(2)?; // chroma_sample_position
+            s.colocated = r.f(2)? == 2;
         }
     }
     if !s.mono_chrome {
@@ -409,11 +411,17 @@ pub fn parse_sequence_header(d: &[u8]) -> Result<SequenceHeader> {
 /// Refuses what the accelerator is not asked for: profile 0 (main: 4:2:0 or monochrome at 8 or 10 bits) only,
 /// and no spatial layers (temporal layers are all decoded: operating point 0).
 pub fn check_supported(s: &SequenceHeader) -> Result<()> {
-    if s.profile != 0 {
-        return Err(format!("AV1 profile {} is not supported (main profile 0: 4:2:0 at 8 or 10 bits)", s.profile));
-    }
+    check_main(s)?;
     if s.mono_chrome {
         return Err("monochrome AV1 is not supported".into());
+    }
+    Ok(())
+}
+
+/// Profile 0 without spatial layers (what reelport's own decoder takes, monochrome included).
+pub fn check_main(s: &SequenceHeader) -> Result<()> {
+    if s.profile != 0 {
+        return Err(format!("AV1 profile {} is not supported (main profile 0: 4:2:0 at 8 or 10 bits)", s.profile));
     }
     if (s.operating_point_idc >> 8) & !1 != 0 {
         return Err("AV1 with spatial layers is not supported".into());
@@ -628,6 +636,8 @@ pub struct Av1 {
     pub slots: [Slot; NUM_REF_FRAMES],
     /// A key frame has been seen since the last reset (decoding starts there; frames before it are skipped).
     pub started: bool,
+    /// For reelport's own decoder: monochrome sequences are taken too.
+    pub software: bool,
 }
 
 /// A tile's data: offset and size in the sample, and its place in the frame.
@@ -740,7 +750,7 @@ pub fn play<T: Target>(jobs: Vec<Job>, slots: &mut [Option<u32>; NUM_REF_FRAMES]
     (p, Ok(()))
 }
 
-fn get_relative_dist(seq: &SequenceHeader, a: u32, b: u32) -> i32 {
+pub fn get_relative_dist(seq: &SequenceHeader, a: u32, b: u32) -> i32 {
     if !seq.enable_order_hint {
         return 0;
     }
@@ -899,7 +909,11 @@ impl Av1 {
             match o.kind {
                 OBU_SEQUENCE_HEADER => {
                     let s = parse_sequence_header(o.payload)?;
-                    check_supported(&s)?;
+                    if self.software {
+                        check_main(&s)?;
+                    } else {
+                        check_supported(&s)?;
+                    }
                     if let Some(old) = &self.seq {
                         if (old.max_width, old.max_height, old.bit_depth) != (s.max_width, s.max_height, s.bit_depth) {
                             return Err(format!("the AV1 sequence changes to {}x{} at {} bits inside the stream (not supported yet)", s.max_width, s.max_height, s.bit_depth));

@@ -9,6 +9,7 @@ import threading
 import time
 from ctypes import wintypes
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -23,7 +24,10 @@ B64 = FX / "b64.mp4"
 WAIT = 10.0
 _KEEP: list = []
 
-user32 = ctypes.windll.user32
+# Windows' own windows, which the tests marked `windows` look at; elsewhere the rest of the file still runs
+WINDLL = ctypes.windll if sys.platform == "win32" else MagicMock()
+windows = pytest.mark.skipif(sys.platform != "win32", reason="looks at a window of Windows")
+user32 = WINDLL.user32
 user32.GetParent.restype = wintypes.HWND
 user32.GetParent.argtypes = [wintypes.HWND]
 user32.GetWindow.restype = wintypes.HWND
@@ -77,7 +81,7 @@ def test_every_function_in_the_header_is_exported_and_the_structs_match():
     assert not missing and len(names) >= 50, missing
     assert ctypes.sizeof(rp._Options) == 72 and ctypes.sizeof(rp._Event) == 24 + rp.EVENT_TEXT
     assert ctypes.sizeof(rp._VisualColours) == 28
-    assert rp.api_version() == 5
+    assert rp.api_version() == 19
     assert ctypes.sizeof(rp._Frame) == 48
     # the control: a name that is not there is reported missing
     assert not hasattr(rp.lib(), "rp_not_a_function")
@@ -202,7 +206,7 @@ def test_speed_moves_the_clock_at_that_speed():
         p.speed = 2.0
         assert until(lambda: p.position == 0.0)
         p.play()
-        time.sleep(0.15)
+        assert until(lambda: p.position > 0.2)  # on Linux the sound took up to 0.3 s to start
         a, ta = p.position, time.perf_counter()
         time.sleep(0.4)
         b, tb = p.position, time.perf_counter()
@@ -238,7 +242,7 @@ def test_video_track_selection_restarts_at_the_position():
 
 def nv12_to_bgra(y: bytes, uv: bytes, w: int, h: int) -> bytes:
     """BT.601, limited range: the reference the snapshot is checked against (written separately from the DLL's)."""
-    import numpy as np
+    np = pytest.importorskip("numpy")
 
     Y = (np.frombuffer(y, np.uint8).reshape(h, w).astype(np.float64) - 16) / 219
     C = np.frombuffer(uv, np.uint8).reshape(h // 2, w // 2, 2).astype(np.float64)
@@ -252,7 +256,7 @@ def nv12_to_bgra(y: bytes, uv: bytes, w: int, h: int) -> bytes:
 
 
 def test_snapshot_matches_the_decoded_frame():
-    import numpy as np
+    np = pytest.importorskip("numpy")
 
     frames = []
     CB = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_double, ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t, ctypes.c_uint32, ctypes.c_uint32)
@@ -262,23 +266,26 @@ def test_snapshot_matches_the_decoded_frame():
         return 0
 
     f = rp.lib().rp_decode_frames
-    f.argtypes = [ctypes.c_wchar_p, ctypes.c_double, ctypes.c_uint32, ctypes.c_uint32, CB, ctypes.c_void_p]
+    f.argtypes = [rp._wide, ctypes.c_double, ctypes.c_uint32, ctypes.c_uint32, CB, ctypes.c_void_p]
     f.restype = ctypes.c_int32
     assert f(str(T64), 1.0, 1, 0, CB(got), None) == 1
     w, h, nv12 = frames[0]
-    ref = np.frombuffer(nv12_to_bgra(nv12[: w * h], nv12[w * h:], w, h), np.uint8).astype(int)
+    ref = nv12_to_bgra_bilinear(nv12[: w * h], nv12[w * h:], w, h).reshape(-1)
+    blocky = np.frombuffer(nv12_to_bgra(nv12[: w * h], nv12[w * h:], w, h), np.uint8).astype(int)
     with player(paused=True, start=1.0) as p:
         assert p.wait_state(rp.State.PAUSED) == rp.State.PAUSED
         assert until(lambda: abs(p.stats()["shown_pts"] - 1.0) < 1e-3)
         sw, sh, px = p.snapshot()
     assert (sw, sh, len(px)) == (64, 48, 64 * 48 * 4)
     got_px = np.frombuffer(px, np.uint8).astype(int)
-    assert np.abs(got_px - ref).mean() <= 1.0, np.abs(got_px - ref).mean()
-    # the control: red and blue swapped must fail the same comparison
+    assert np.abs(got_px - ref).mean() <= 0.25, np.abs(got_px - ref).mean()
+    # the controls: colours repeated over their blocks, and red and blue swapped, must fail the same comparison
+    assert np.abs(got_px - blocky).mean() > 1.0
     swapped = got_px.reshape(-1, 4)[:, [2, 1, 0, 3]].reshape(-1)
     assert np.abs(swapped - ref).mean() > 10
 
 
+@windows
 def test_load_keeps_the_window():
     with player(B64) as p:
         hwnd = p.window
@@ -304,6 +311,7 @@ def test_an_empty_session_then_a_file():
         assert p.wait_state(rp.State.PAUSED) == rp.State.PAUSED
 
 
+@windows
 def test_a_child_window_follows_its_rectangle():
     with player(B64, paused=True) as host:
         parent = host.window
@@ -319,6 +327,7 @@ def test_a_child_window_follows_its_rectangle():
             assert p.wait_state(rp.State.PAUSED) == rp.State.PAUSED
 
 
+@windows
 def test_full_screen_and_back():
     with player(paused=True) as p:
         hwnd = p.window
@@ -334,6 +343,7 @@ def test_full_screen_and_back():
         assert not user32.IsWindowVisible(hwnd)
 
 
+@windows
 def test_overlay_window_over_the_video():
     with player(paused=True) as p:
         hwnd = p.window
@@ -347,6 +357,7 @@ def test_overlay_window_over_the_video():
         assert not user32.IsWindowVisible(ov)  # hidden test windows stay hidden
 
 
+@windows
 def test_handover_reaches_a_session_that_takes_them():
     assert not rp.handover(T64, 500)
     with player(None, accept_handover=True) as p:
@@ -359,7 +370,7 @@ def test_handover_reaches_a_session_that_takes_them():
 WM_KEYDOWN, WM_MOUSEMOVE, WM_LBUTTONDBLCLK, WM_MOUSEWHEEL, WM_CONTEXTMENU, WM_DROPFILES = 0x100, 0x200, 0x203, 0x20A, 0x7B, 0x233
 user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
 user32.IsWindow.argtypes = [wintypes.HWND]
-kernel32 = ctypes.windll.kernel32
+kernel32 = WINDLL.kernel32
 kernel32.GlobalAlloc.restype = ctypes.c_void_p
 kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
 kernel32.GlobalLock.restype = ctypes.c_void_p
@@ -393,7 +404,10 @@ def inputs(p: rp.Player, timeout: float = 0.6) -> list[tuple]:
     return [(rp.Input(e.code).name, e.a, e.b, e.text) for e in p.events(timeout=timeout) if e.kind == rp.EventKind.INPUT]
 
 
+@windows
 def test_host_input_comes_as_events_and_esc_leaves_full_screen_only():
+    if any(user32.GetAsyncKeyState(k) & 0x8000 for k in (0x10, 0x11, 0x12)):  # the window reads these from the real keyboard
+        pytest.skip("Shift, Ctrl or Alt is held down on this PC, so the keys would mean something else")
     files = [str(T64), str(SOUND)]
     with player(paused=True, host_input=True) as p:
         hwnd = p.window
@@ -419,6 +433,7 @@ def test_host_input_comes_as_events_and_esc_leaves_full_screen_only():
         assert not [i for i in inputs(p) if i[0] == "KEY"]
 
 
+@windows
 def test_without_host_input_no_input_events_and_esc_closes():
     # the control for the test above: the same input on a window without the flag gives no INPUT event
     with player(paused=True) as p:
@@ -596,7 +611,7 @@ class HostWindow:
         assert self._ready.wait(5) and self.hwnd
 
     def _run(self, width: int, height: int) -> None:
-        self._tid = ctypes.windll.kernel32.GetCurrentThreadId()
+        self._tid = WINDLL.kernel32.GetCurrentThreadId()
         ex = 0x00000080 | 0x08000000  # WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
         self.hwnd = user32.CreateWindowExW(ex, "Static", "reelport visualizer test", 0x80000000 | 0x10000000,  # popup, visible
                                            -4000, -4000, width, height, None, None, None, None) or 0
@@ -657,6 +672,7 @@ def drawn_bar_heights(st: dict, w: int, h: int, px: bytes) -> list[int]:
     return heights
 
 
+@windows
 def test_the_visualizer_needs_attaching_and_checks_its_arguments():
     win = HostWindow()
     try:
@@ -684,6 +700,7 @@ def test_the_visualizer_needs_attaching_and_checks_its_arguments():
         win.close()
 
 
+@windows
 def test_the_visualizer_shows_a_sine_in_its_band_and_draws_only_while_playing_and_visible(tmp_path):
     wav = sine_wav(tmp_path / "sine1k.wav", 1000.0)
     win = HostWindow()
@@ -731,7 +748,7 @@ def test_the_visualizer_shows_a_sine_in_its_band_and_draws_only_while_playing_an
 
 
 # ---- frames for the host, pause at a time, probe and strip (interface version 5) -------------------------------------
-kernel32 = ctypes.windll.kernel32
+kernel32 = WINDLL.kernel32
 kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
 kernel32.WaitForSingleObject.restype = wintypes.DWORD
 
@@ -753,6 +770,7 @@ def near(a: float, b: float, frames: float = 0.25) -> bool:
     return abs(a - b) < frames / 30
 
 
+@windows
 def test_frames_for_the_host_come_scaled_with_their_time_and_number():
     with player(B64, host_frames=True, paused=True, frames_box=(32, 32)) as p:
         assert p.window == 0
@@ -789,7 +807,7 @@ def test_frames_for_the_host_come_scaled_with_their_time_and_number():
 
 
 def test_host_frames_have_the_decoded_frames_colours():
-    import numpy as np
+    np = pytest.importorskip("numpy")
 
     frames = []
     CB = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_double, ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t, ctypes.c_uint32, ctypes.c_uint32)
@@ -799,12 +817,12 @@ def test_host_frames_have_the_decoded_frames_colours():
         return 0
 
     f = rp.lib().rp_decode_frames
-    f.argtypes = [ctypes.c_wchar_p, ctypes.c_double, ctypes.c_uint32, ctypes.c_uint32, CB, ctypes.c_void_p]
+    f.argtypes = [rp._wide, ctypes.c_double, ctypes.c_uint32, ctypes.c_uint32, CB, ctypes.c_void_p]
     f.restype = ctypes.c_int32
     assert f(str(T64), 1.0, 1, 0, CB(got), None) == 1
     w, h, nv12 = frames[0]
-    # the GPU samples chroma between its samples (bilinear, centred), so the reference does the same; the
-    # snapshot's reference (each chroma sample repeated over its 2 x 2 block) is the control below
+    # the GPU looks colours up between their samples (bilinear, in line with the left pixel), so the reference does
+    # the same; each sample repeated over its 2 x 2 block is the control below
     ref = nv12_to_bgra_bilinear(nv12[: w * h], nv12[w * h:], w, h).reshape(-1)
     blocky = np.frombuffer(nv12_to_bgra(nv12[: w * h], nv12[w * h:], w, h), np.uint8).astype(int)
     with player(T64, host_frames=True, paused=True, start=1.0) as p:
@@ -826,19 +844,20 @@ def test_host_frames_have_the_decoded_frames_colours():
 
 
 def nv12_to_bgra_bilinear(y: bytes, uv: bytes, w: int, h: int):
-    """BT.601 limited range with chroma interpolated between its samples (centred, clamped at the edges)."""
-    import numpy as np
+    """BT.601 limited range with chroma interpolated between its samples, which lie in line with the left one of their two
+    pixels and between two rows (clamped at the edges)."""
+    np = pytest.importorskip("numpy")
 
     Y = (np.frombuffer(y, np.uint8).reshape(h, w).astype(np.float64) - 16) / 219
     C = np.frombuffer(uv, np.uint8).reshape(h // 2, w // 2, 2).astype(np.float64)
 
-    def axis(n, m):
-        t = np.clip((np.arange(n) + 0.5) / 2 - 0.5, 0, m - 1)
+    def axis(n, m, aside=0.0):
+        t = np.clip((np.arange(n) + 0.5 + aside) / 2 - 0.5, 0, m - 1)
         i0 = np.floor(t).astype(int)
         return i0, np.minimum(i0 + 1, m - 1), t - i0
 
     y0, y1, fy = axis(h, h // 2)
-    x0, x1, fx = axis(w, w // 2)
+    x0, x1, fx = axis(w, w // 2, 0.5)
     rows = C[y0] * (1 - fy)[:, None, None] + C[y1] * fy[:, None, None]
     C = (rows[:, x0] * (1 - fx)[None, :, None] + rows[:, x1] * fx[None, :, None] - 128) / 224
     cb, cr = C[..., 0], C[..., 1]
@@ -1075,6 +1094,23 @@ def test_pause_at_stops_on_its_frame_and_a_seek_clears_it():
         assert e.value.code == rp.Code.UNSUPPORTED
 
 
+def test_pause_at_stops_on_its_frame_when_decoding_cant_keep_up():
+    """Far behind the clock pictures are left out to catch up, but never the one to pause at."""
+    slow_play = 1 << 31  # test switch: each picture takes 20 ms more to decode while playing
+    wrong = []
+    for frame in range(8, 27, 3):
+        with player(T64, host_frames=True, paused=True, speed=4.0, flags=slow_play) as p:
+            assert p.wait_state(rp.State.PAUSED) == rp.State.PAUSED
+            p.pause_at(frame / 30)
+            p.play()
+            assert until(lambda at=frame / 30: p.stats()["shown_pts"] >= at - 1e-3 or p.state == rp.State.ENDED)
+            assert until(lambda: p.state in (rp.State.PAUSED, rp.State.ENDED))
+            got = round(p.stats()["shown_pts"] * 30)
+            if got != frame or p.state != rp.State.PAUSED:
+                wrong.append((frame, got))
+    assert not wrong, wrong
+
+
 def test_probe_without_a_session():
     m = rp.probe(B64)
     v = [t for t in m["tracks"] if t["kind"] == "video"]
@@ -1083,13 +1119,14 @@ def test_probe_without_a_session():
     for name, turn in (("b64-r90.mp4", 90), ("b64-r180.mp4", 180), ("b64-r270.mkv", -90)):
         assert [t["rotation"] for t in rp.probe(FX / name)["tracks"] if t["kind"] == "video"] == [turn], name
     # the pixel format and matrix as ffprobe names them (ffprobe: k64-col6-vui709.mkv yuv420p smpte170m, the
-    # container's Colour over the codec's BT.709; k64-rgb.mkv gbrp gbr); a codec whose headers reelport doesn't read
-    # leaves them empty (k64-prores.mov), with its stored size
+    # container's Colour over the codec's BT.709; k64-rgb.mkv gbrp gbr, H.264 4:4:4 that FFmpeg decodes); a codec whose
+    # headers reelport doesn't read leaves them empty (k64-cfhd.mov), with its stored size; ProRes
     looks = {n: [(t["pix_fmt"], t["color_space"], t["width"], t["playable"]) for t in rp.probe(FX / n)["tracks"]
-                 if t["kind"] == "video"] for n in ("k64-col6-vui709.mkv", "k64-rgb.mkv", "k64-prores.mov", "k64.ogv")}
-    assert looks == {"k64-col6-vui709.mkv": [("yuv420p", "smpte170m", 64, True)], "k64-rgb.mkv": [("gbrp", "gbr", 64, True)],
-                     "k64-prores.mov": [("", "", 64, False)], "k64.ogv": [("yuv420p", "unknown", 64, False)]}
-    assert [(t["kind"], t["rate"], t["playable"]) for t in rp.probe(FX / "k64-aac96.m4a")["tracks"]] == [("sound", 96000, False)]
+                 if t["kind"] == "video"] for n in ("k64-col6-vui709.mkv", "k64-rgb.mkv", "k64-cfhd.mov", "k64-prores.mov", "k64.ogv")}
+    assert looks == {"k64-col6-vui709.mkv": [("yuv420p", "smpte170m", 64, True)], "k64-rgb.mkv": [("gbrp", "gbr", 64, False)],
+                     "k64-cfhd.mov": [("", "", 64, False)],
+                     "k64-prores.mov": [("yuv422p10le", "unknown", 64, True)], "k64.ogv": [("yuv420p", "unknown", 64, False)]}
+    assert [(t["kind"], t["rate"], t["playable"]) for t in rp.probe(FX / "k64-aac96.m4a")["tracks"]] == [("sound", 96000, True)]
     s = rp.probe(SOUND)
     # ffprobe: flac, 8000 Hz, 2 channels
     assert [(t["kind"], t["codec"], t["rate"], t["channels"]) for t in s["tracks"]] == [("sound", "FLAC", 8000, 2)]

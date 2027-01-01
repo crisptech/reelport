@@ -119,21 +119,40 @@ pub fn sync(d: &[u8]) -> Option<Sync> {
     }
 }
 
-/// CRC-16 with x^16 + x^15 + x^2 + 1 (clause 6.10.1), most significant bit first, from 0.
+/// CRC-16 with x^16 + x^15 + x^2 + 1 (clause 6.10.1), most significant bit first, from 0; eight octets at a
+/// time.
 pub fn crc16(d: &[u8]) -> u16 {
-    static TABLE: std::sync::OnceLock<[u16; 256]> = std::sync::OnceLock::new();
-    let t = TABLE.get_or_init(|| {
-        let mut t = [0u16; 256];
-        for (i, v) in t.iter_mut().enumerate() {
+    // t[k][v]: the CRC of the octet v followed by k zero octets
+    static TABLES: std::sync::OnceLock<[[u16; 256]; 8]> = std::sync::OnceLock::new();
+    let t = TABLES.get_or_init(|| {
+        let mut t = [[0u16; 256]; 8];
+        for (i, v) in t[0].iter_mut().enumerate() {
             let mut c = (i as u16) << 8;
             for _ in 0..8 {
                 c = if c & 0x8000 != 0 { (c << 1) ^ 0x8005 } else { c << 1 };
             }
             *v = c;
         }
+        for k in 1..8 {
+            for i in 0..256 {
+                let c = t[k - 1][i];
+                t[k][i] = (c << 8) ^ t[0][(c >> 8) as usize];
+            }
+        }
         t
     });
-    d.iter().fold(0u16, |c, &b| (c << 8) ^ t[((c >> 8) as u8 ^ b) as usize])
+    let (eights, rest) = d.as_chunks::<8>();
+    let c = eights.iter().fold(0u16, |c, p| {
+        t[7][(p[0] ^ (c >> 8) as u8) as usize]
+            ^ t[6][(p[1] ^ c as u8) as usize]
+            ^ t[5][p[2] as usize]
+            ^ t[4][p[3] as usize]
+            ^ t[3][p[4] as usize]
+            ^ t[2][p[5] as usize]
+            ^ t[1][p[6] as usize]
+            ^ t[0][p[7] as usize]
+    });
+    rest.iter().fold(c, |c, &b| (c << 8) ^ t[0][((c >> 8) as u8 ^ b) as usize])
 }
 
 /// Whether a syncframe's CRC words check (AC-3: crc1 over the first 5/8 and crc2 over the whole frame; E-AC-3:
@@ -470,14 +489,15 @@ impl Decoder {
             self.main.conceal(&mut self.pcm);
         }
         let n = s.blocks * 256;
-        // native channels, then the output
+        // where each native channel's samples are (None: nothing sends it, silence)
         let nat = &self.native;
-        let mut native = vec![vec![0f32; n]; nat.len()];
+        static SILENCE: [f32; 6 * 256] = [0.0; 6 * 256];
+        let mut from: Vec<&[f32]> = vec![&SILENCE[..n]; nat.len()];
         let main_spk: Vec<u32> = if s.acmod == 0 { [FL, FR].iter().copied().chain(s.lfeon.then_some(LFE)).collect() } else { speakers(s.acmod, s.lfeon, None).unwrap_or_default() };
         for (c, spk) in main_spk.iter().enumerate() {
             if let (Some(o), Some(p)) = (nat.iter().position(|x| x == spk), self.pcm.get(c)) {
                 if p.len() >= n {
-                    native[o].copy_from_slice(&p[..n]);
+                    from[o] = &p[..n];
                 }
             }
         }
@@ -486,7 +506,7 @@ impl Decoder {
                 for (c, spk) in spks.iter().enumerate() {
                     if let (Some(o), Some(p)) = (nat.iter().position(|x| x == spk), self.dep_pcm[k].get(c)) {
                         if p.len() >= n {
-                            native[o].copy_from_slice(&p[..n]);
+                            from[o] = &p[..n];
                         }
                     }
                 }
@@ -508,17 +528,22 @@ impl Decoder {
                         continue;
                     }
                     let g = c * gain;
-                    for t in 0..n {
-                        out[base + t * oc + i] += native[j][t] * g;
-                    }
+                    // silence too is added: it can turn a -0 into +0
+                    out[base..].chunks_exact_mut(oc).zip(from[j]).for_each(|(o, &v)| o[i] += v * g);
                 }
             }
         } else {
-            let oc = native.len();
-            out.reserve(n * oc);
-            for t in 0..n {
-                for ch in native.iter() {
-                    out.push(ch[t] * gain);
+            match from.len() {
+                1 => interleave::<1>(&from, gain, out),
+                2 => interleave::<2>(&from, gain, out),
+                6 => interleave::<6>(&from, gain, out),
+                8 => interleave::<8>(&from, gain, out),
+                oc => {
+                    let base = out.len();
+                    out.resize(base + n * oc, 0.0);
+                    for (j, p) in from.iter().enumerate() {
+                        out[base..].chunks_exact_mut(oc).zip(*p).for_each(|(o, &v)| o[j] = v * gain);
+                    }
                 }
             }
         }
@@ -569,6 +594,17 @@ impl Decoder {
     }
 }
 
+/// Appends the channels' samples (all of one length), each times `gain`, one of each in turn.
+fn interleave<const N: usize>(from: &[&[f32]], gain: f32, out: &mut Vec<f32>) {
+    let n = from[0].len();
+    let from: [&[f32]; N] = std::array::from_fn(|j| &from[j][..n]);
+    let base = out.len();
+    out.resize(base + n * N, 0.0);
+    for (t, o) in out[base..].as_chunks_mut::<N>().0.iter_mut().enumerate() {
+        *o = std::array::from_fn(|j| from[j][t] * gain);
+    }
+}
+
 /// A byte-swapped (little-endian, 0x770B) stream put back in order.
 fn swap16(d: &[u8]) -> Vec<u8> {
     let mut v = d.to_vec();
@@ -576,4 +612,59 @@ fn swap16(d: &[u8]) -> Vec<u8> {
         p.swap(0, 1);
     }
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// FNV-1a over the samples' octets.
+    fn digest(x: &[f32]) -> u64 {
+        x.iter().flat_map(|v| v.to_le_bytes()).fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
+    }
+
+    /// The decoder's output on the fixtures is pinned to the bit (on each output layout), so that work on its
+    /// speed can't change what is heard unnoticed.
+    #[test]
+    fn the_fixtures_decode_to_the_same_bits() {
+        let ac3: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/s64.ac3"));
+        let eac3: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/s64.eac3"));
+        let dep: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/s64-dep.eac3"));
+        let stereo = Some((FL | FR, 2));
+        let mono = Some((FC, 1));
+        for (name, data, output, len, want) in [
+            ("s64.ac3", ac3, None, 24576, 0xbc0160bb7d32aa75),
+            ("s64.ac3 mono", ac3, mono, 12288, 0x7a17f35ceffb0943),
+            ("s64.eac3", eac3, None, 73728, 0x91880223b03b515f),
+            ("s64.eac3 stereo", eac3, stereo, 24576, 0x5e2ce6f4f647c550),
+            ("s64.eac3 mono", eac3, mono, 12288, 0x2f40e6ebbf143251),
+            ("s64-dep.eac3", dep, None, 98304, 0x218788fb15889d48u64),
+        ] {
+            let mut d = Decoder::new(data).unwrap();
+            if let Some((mask, channels)) = output {
+                d.set_output(mask, channels);
+            }
+            let mut out = Vec::new();
+            d.decode(data, &mut out).unwrap();
+            assert_eq!((out.len(), digest(&out), d.bad_frames), (len, want, 0), "{name}");
+        }
+    }
+
+    /// The CRC taken eight octets at a time is the CRC taken bit by bit, at every length and start.
+    #[test]
+    fn the_crc_is_the_bit_by_bit_one() {
+        let data: Vec<u8> = (0..600u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+        for from in 0..9 {
+            for to in from..data.len() {
+                let mut c = 0u16;
+                for &b in &data[from..to] {
+                    c ^= (b as u16) << 8;
+                    for _ in 0..8 {
+                        c = if c & 0x8000 != 0 { (c << 1) ^ 0x8005 } else { c << 1 };
+                    }
+                }
+                assert_eq!(crc16(&data[from..to]), c, "{from}..{to}");
+            }
+        }
+    }
 }

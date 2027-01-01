@@ -298,7 +298,20 @@ pub struct Sps {
     /// all (video_signal_type_present_flag).
     pub matrix: u8,
     pub full_range: bool,
+    /// transfer_characteristics (2 = unspecified).
+    pub transfer: u8,
     pub range_given: bool,
+    /// chroma_sample_loc_type_top_field: where a colour sample lies (0, in line with the left pixel, when absent).
+    pub siting: u8,
+    /// From the VUI: the sample aspect ratio (aspect_ratio_idc, Table E.1; None when unspecified).
+    pub sar: Option<crate::shape::Sar>,
+    /// Read for reelport's own decoder (the card is not asked about them): the VUI's field_seq_flag (each picture a
+    /// field), range extension tools in use, screen content coding tools in use, and why the VUI or the extension
+    /// flags could not be read (None: they could).
+    pub field_seq: bool,
+    pub range_tools: bool,
+    pub scc: bool,
+    pub tail_error: Option<String>,
 }
 
 impl Sps {
@@ -367,7 +380,7 @@ fn profile_tier_level(b: &mut Bits, max_sub_layers_minus1: u8) -> Result<(u8, u8
 pub fn parse_sps(nal: &[u8]) -> Result<Sps> {
     let rbsp = unescape(nal.get(2..).ok_or("damaged stream: an empty SPS")?);
     let mut b = Bits::new(&rbsp);
-    let mut s = Sps { matrix: 2, ..Default::default() };
+    let mut s = Sps { matrix: 2, transfer: 2, ..Default::default() };
     b.u(4)?; // sps_video_parameter_set_id
     s.max_sub_layers_minus1 = b.u(3)? as u8;
     if s.max_sub_layers_minus1 > 6 {
@@ -449,11 +462,13 @@ pub fn parse_sps(nal: &[u8]) -> Result<Sps> {
     }
     s.temporal_mvp = b.flag()?;
     s.strong_intra_smoothing = b.flag()?;
-    if b.flag()? {
+    let vui = b.flag()?;
+    if vui {
         // vui_parameters( ), as far as the colour description (E.2.1)
-        if b.flag()? && b.u(8)? == 255 {
-            b.u(16)?;
-            b.u(16)?;
+        if b.flag()? {
+            let idc = b.u(8)? as u8;
+            let ext = if idc == 255 { (b.u(16)?, b.u(16)?) } else { (0, 0) };
+            s.sar = crate::shape::sar_of_idc(idc, ext);
         }
         if b.flag()? {
             b.flag()?;
@@ -464,12 +479,116 @@ pub fn parse_sps(nal: &[u8]) -> Result<Sps> {
             s.full_range = b.flag()?;
             if b.flag()? {
                 b.u(8)?;
-                b.u(8)?;
+                s.transfer = b.u(8)? as u8;
                 s.matrix = b.u(8)? as u8;
             }
         }
     }
+    // the rest is read for reelport's own decoder only (what it refuses); a damaged tail never stops the card
+    if let Err(e) = sps_tail(&mut b, &mut s, vui) {
+        s.tail_error = Some(e);
+    }
     Ok(s)
+}
+
+/// The rest of vui_parameters( ) after the colour description (E.2.1) and the SPS extension flags (7.3.2.2.1): the
+/// field indication and the range extension and screen content tools in use. Main, Main 10 and Main Still Picture
+/// streams made to the first edition may carry any bits after the VUI (sps_extension_data_flag, which decoders
+/// ignore); other profiles are read as today's edition lays the extensions out.
+fn sps_tail(b: &mut Bits, s: &mut Sps, vui: bool) -> Result<()> {
+    if vui {
+        if b.flag()? {
+            s.siting = b.ue()?.min(5) as u8;
+            b.ue()?;
+        }
+        b.flag()?; // neutral_chroma_indication_flag
+        s.field_seq = b.flag()?;
+        b.flag()?; // frame_field_info_present_flag
+        if b.flag()? {
+            for _ in 0..4 {
+                b.ue()?; // default display window offsets
+            }
+        }
+        if b.flag()? {
+            b.u(32)?; // vui_num_units_in_tick
+            b.u(32)?; // vui_time_scale
+            if b.flag()? {
+                b.ue()?; // vui_num_ticks_poc_diff_one_minus1
+            }
+            if b.flag()? {
+                hrd_parameters(b, true, s.max_sub_layers_minus1 as u32)?;
+            }
+        }
+        if b.flag()? {
+            b.u(3)?; // tiles_fixed_structure, motion_vectors_over_pic_boundaries, restricted_ref_pic_lists
+            for _ in 0..5 {
+                b.ue()?;
+            }
+        }
+    }
+    if b.flag()? && !(1..=3).contains(&s.profile_idc) {
+        let range = b.flag()?;
+        b.flag()?; // sps_multilayer_extension_flag: only other layers than the base one
+        b.flag()?; // sps_3d_extension_flag: likewise
+        s.scc = b.flag()?;
+        b.u(4)?;
+        if range {
+            // sps_range_extension( ): nine flags, all off for the tools of Main and Main 10
+            s.range_tools = b.u(9)? != 0;
+        }
+    }
+    Ok(())
+}
+
+fn sub_layer_hrd(b: &mut Bits, cpb_cnt: u32, sub_pic: bool) -> Result<()> {
+    for _ in 0..cpb_cnt {
+        b.ue()?;
+        b.ue()?;
+        if sub_pic {
+            b.ue()?;
+            b.ue()?;
+        }
+        b.flag()?;
+    }
+    Ok(())
+}
+
+/// hrd_parameters( ) (E.2.2), read past.
+fn hrd_parameters(b: &mut Bits, common: bool, max_sub_layers_minus1: u32) -> Result<()> {
+    let (mut nal, mut vcl, mut sub_pic) = (false, false, false);
+    if common {
+        nal = b.flag()?;
+        vcl = b.flag()?;
+        if nal || vcl {
+            sub_pic = b.flag()?;
+            if sub_pic {
+                b.u(8 + 5 + 1 + 5)?;
+            }
+            b.u(4 + 4)?;
+            if sub_pic {
+                b.u(4)?;
+            }
+            b.u(5 + 5 + 5)?;
+        }
+    }
+    for _ in 0..=max_sub_layers_minus1 {
+        let fixed_general = b.flag()?;
+        let fixed_cvs = if !fixed_general { b.flag()? } else { true };
+        let mut low_delay = false;
+        if fixed_cvs {
+            b.ue()?;
+        } else {
+            low_delay = b.flag()?;
+        }
+        let cpb_cnt = if !low_delay { b.ue_max(31, "cpb_cnt_minus1")? + 1 } else { 1 };
+        if nal {
+            sub_layer_hrd(b, cpb_cnt, sub_pic)?;
+        }
+        if vcl {
+            sub_layer_hrd(b, cpb_cnt, sub_pic)?;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -511,6 +630,11 @@ pub struct Pps {
     pub lists_modification_present: bool,
     pub log2_parallel_merge_level_minus2: u32,
     pub slice_header_extension_present: bool,
+    /// Read for reelport's own decoder: range extension or screen content tools in use, and why the extension flags
+    /// could not be read (None: they could).
+    pub range_tools: bool,
+    pub scc: bool,
+    pub tail_error: Option<String>,
 }
 
 pub fn parse_pps(nal: &[u8], sps_of: impl Fn(u32) -> Option<Sps>) -> Result<Pps> {
@@ -580,6 +704,27 @@ pub fn parse_pps(nal: &[u8], sps_of: impl Fn(u32) -> Option<Sps>) -> Result<Pps>
     p.lists_modification_present = b.flag()?;
     p.log2_parallel_merge_level_minus2 = b.ue_max(sps.ctb_log2().saturating_sub(2), "log2_parallel_merge_level_minus2")?;
     p.slice_header_extension_present = b.flag()?;
+    // the extension flags, for reelport's own decoder only (a damaged tail never stops the card)
+    let mut tail = || -> Result<()> {
+        if b.flag()? {
+            let range = b.flag()?;
+            b.flag()?; // pps_multilayer_extension_flag and pps_3d_extension_flag: only other layers
+            b.flag()?;
+            p.scc = b.flag()?;
+            b.u(4)?;
+            if range {
+                // pps_range_extension( ): in use unless every tool is at its default
+                let ts = if p.transform_skip { b.ue()? } else { 0 };
+                let ccp = b.flag()?;
+                let list = b.flag()?;
+                p.range_tools = ts != 0 || ccp || list || b.ue()? != 0 || b.ue()? != 0;
+            }
+        }
+        Ok(())
+    };
+    if let Err(e) = tail() {
+        p.tail_error = Some(e);
+    }
     Ok(p)
 }
 
@@ -633,7 +778,13 @@ pub fn parse_slice_header(nal: &[u8], h: NalHeader, params: &Params) -> Result<S
 }
 
 fn slice_header_rbsp(rbsp: &[u8], h: NalHeader, params: &Params) -> Result<SliceHeader> {
-    let mut b = Bits::new(rbsp);
+    slice_header_bits(&mut Bits::new(rbsp), h, params)
+}
+
+/// Reads a slice segment header from the start of its RBSP (`b` past the NAL unit header) up to
+/// slice_temporal_mvp_enabled_flag, or for a dependent slice segment up to slice_segment_address; `b` is left there
+/// (reelport's own decoder reads on from it).
+pub fn slice_header_bits(b: &mut Bits, h: NalHeader, params: &Params) -> Result<SliceHeader> {
     let mut s = SliceHeader { first_in_pic: b.flag()?, pic_output: true, ..Default::default() };
     if h.is_irap() {
         s.no_output_of_prior_pics = b.flag()?;
@@ -666,7 +817,7 @@ fn slice_header_rbsp(rbsp: &[u8], h: NalHeader, params: &Params) -> Result<Slice
         let n = sps.st_rps.len();
         if !from_sps {
             let at = b.pos();
-            let (set, ref_pocs) = st_ref_pic_set(&mut b, n, &sps.st_rps, n, sps.max_dec_pic_buffering_minus1 as usize)?;
+            let (set, ref_pocs) = st_ref_pic_set(b, n, &sps.st_rps, n, sps.max_dec_pic_buffering_minus1 as usize)?;
             s.st_rps_bits = (b.pos() - at) as u32;
             s.st_rps_ref_delta_pocs = ref_pocs as u32;
             s.st_rps = set;
@@ -807,10 +958,22 @@ pub fn check_supported(sps: &Sps) -> Result<()> {
 
 /// Reads the NAL units of one access unit (a sample): updates the parameter sets and returns the picture.
 pub fn access_unit<'a>(params: &mut Params, nals: &[&'a [u8]]) -> Result<Option<Picture<'a>>> {
+    access_unit_with(params, nals, false)
+}
+
+/// `access_unit` for a stream that loses data (`lossy`): a picture whose first slice segment was lost starts at its
+/// first independent slice segment that came (every independent one carries the picture's header), dependent
+/// segments before it and slice segments whose header can't be read are left out, and so is everything from a slice
+/// segment of another picture on (a lost stretch of a transport stream can run two pictures together).
+pub fn access_unit_with<'a>(params: &mut Params, nals: &[&'a [u8]], lossy: bool) -> Result<Option<Picture<'a>>> {
     let mut pic: Option<Picture> = None;
     let mut eos = false;
     for &nal in nals {
-        let h = nal_header(nal)?;
+        let h = match nal_header(nal) {
+            Ok(h) => h,
+            Err(_) if lossy => continue,
+            Err(e) => return Err(e),
+        };
         if h.layer != 0 {
             continue; // layered extensions: the base layer only
         }
@@ -818,10 +981,17 @@ pub fn access_unit<'a>(params: &mut Params, nals: &[&'a [u8]]) -> Result<Option<
             SPS_NUT | PPS_NUT => params.add(nal)?,
             EOS_NUT => eos = true,
             _ if h.is_slice() => {
-                let header = parse_slice_header(nal, h, params)?;
+                let header = match parse_slice_header(nal, h, params) {
+                    Ok(x) => x,
+                    Err(_) if lossy => continue,
+                    Err(e) => return Err(e),
+                };
                 match &mut pic {
                     None => {
-                        if !header.first_in_pic {
+                        if lossy && header.dependent {
+                            continue;
+                        }
+                        if !header.first_in_pic && !lossy {
                             return Err("damaged stream: a picture starts without its first slice segment".into());
                         }
                         let pps = params.pps(header.pps_id).ok_or("damaged stream: missing PPS")?;
@@ -831,6 +1001,9 @@ pub fn access_unit<'a>(params: &mut Params, nals: &[&'a [u8]]) -> Result<Option<
                         pic = Some(Picture { nal: h, header, sps, pps, slices: vec![nal], intra, after_eos: eos });
                     }
                     Some(p) => {
+                        if lossy && (header.first_in_pic || h.kind != p.nal.kind || (!header.dependent && header.poc_lsb != p.header.poc_lsb)) {
+                            break;
+                        }
                         if header.first_in_pic {
                             return Err("a sample holds more than one picture (not supported)".into());
                         }

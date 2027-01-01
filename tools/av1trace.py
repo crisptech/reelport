@@ -30,7 +30,7 @@ def trace(path: Path, frames: int | None) -> tuple[list[dict], dict]:
     cmd = ["ffmpeg", "-hide_banner", "-i", str(path), "-map", "0:v:0", "-c", "copy", "-bsf:v", "trace_headers"]
     if frames:
         cmd += ["-frames:v", str(frames)]
-    p = subprocess.run(cmd + ["-f", "null", "-"], capture_output=True, text=True, errors="replace")
+    p = subprocess.run(cmd + ["-f", "null", "-"], capture_output=True, text=True, errors="replace", check=False)
     headers, seq, cur, obu, tu = [], {}, None, None, -1
     for line in p.stderr.splitlines():
         if "] Packet: " in line:
@@ -56,7 +56,7 @@ def trace(path: Path, frames: int | None) -> tuple[list[dict], dict]:
 
 def ours(path: Path, frames: int | None) -> list[dict]:
     cmd = [str(EXE), str(path)] + (["--frames", str(frames)] if frames else [])
-    p = subprocess.run(cmd, capture_output=True, text=True)
+    p = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if p.returncode != 0:
         raise RuntimeError(p.stderr.strip())
     out = []

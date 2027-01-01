@@ -10,8 +10,8 @@ use super::tables::*;
 
 #[inline]
 fn smulwb(a: i32, b: i32) -> i32 {
-    let b = b as i16 as i32;
-    ((a >> 16).wrapping_mul(b)).wrapping_add(((a & 0xFFFF).wrapping_mul(b)) >> 16)
+    // the floor of a b / 2^16 in one product, which gives the bits of the reference's two halves added
+    ((a as i64 * b as i16 as i64) >> 16) as i32
 }
 #[inline]
 fn smlawb(a: i32, b: i32, c: i32) -> i32 {
@@ -348,24 +348,15 @@ impl Resampler {
         loop {
             n = input.len().min(batch);
             Self::up2_hq(&mut self.iir, &mut buf[ORDER..ORDER + 2 * n], &input[..n]);
-            let max_index = (n as i32) << 17;
-            let mut index = 0i32;
-            while index < max_index {
+            // the output positions, in steps of `inc`, that fall inside the 2 n values
+            let count = (((n as i32) << 17) + inc - 1) / inc;
+            out.extend((0..count).map(|k| {
+                let index = k * inc;
                 let t = smulwb(index & 0xFFFF, 12) as usize;
                 let p = (index >> 16) as usize;
-                let b = &buf[p..p + 8];
-                let f = &RESAMPLER_FRAC_FIR_12;
-                let mut r = smulbb(b[0] as i32, f[t][0]);
-                r = smlabb(r, b[1] as i32, f[t][1]);
-                r = smlabb(r, b[2] as i32, f[t][2]);
-                r = smlabb(r, b[3] as i32, f[t][3]);
-                r = smlabb(r, b[4] as i32, f[11 - t][3]);
-                r = smlabb(r, b[5] as i32, f[11 - t][2]);
-                r = smlabb(r, b[6] as i32, f[11 - t][1]);
-                r = smlabb(r, b[7] as i32, f[11 - t][0]);
-                out.push(sat16(rshift_round(r, 15)) as i16);
-                index += inc;
-            }
+                let b: &[i16; 8] = (&buf[p..p + 8]).try_into().unwrap();
+                sat16(rshift_round(fir8(b, &FIR[t]), 15)) as i16
+            }));
             input = &input[n..];
             if !input.is_empty() {
                 buf.copy_within(2 * n..2 * n + ORDER, 0);
@@ -389,6 +380,47 @@ impl Resampler {
         self.iir_fir(out, &input[n..input.len() - d]);
         self.delay[..d].copy_from_slice(&input[input.len() - d..]);
         let _ = self.fs_out_khz;
+    }
+}
+
+/// The twelve phases' eight taps: phase t's four and, backwards, the four of phase 11 - t.
+const FIR: [[i16; 8]; 12] = {
+    let mut out = [[0i16; 8]; 12];
+    let mut t = 0;
+    while t < 12 {
+        let mut k = 0;
+        while k < 4 {
+            out[t][k] = RESAMPLER_FRAC_FIR_12[t][k] as i16;
+            out[t][7 - k] = RESAMPLER_FRAC_FIR_12[11 - t][k] as i16;
+            k += 1;
+        }
+        t += 1;
+    }
+    out
+};
+
+/// The sum of eight products, wrapping.
+#[inline]
+#[cfg_attr(target_arch = "x86_64", allow(dead_code))]
+fn fir8_plain(b: &[i16; 8], c: &[i16; 8]) -> i32 {
+    b.iter().zip(c).fold(0i32, |r, (&b, &c)| r.wrapping_add(b as i32 * c as i32))
+}
+
+#[inline]
+fn fir8(b: &[i16; 8], c: &[i16; 8]) -> i32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        // SAFETY: SSE2 is part of x86-64; each load is the 16 octets of an array of eight i16
+        unsafe {
+            let m = _mm_madd_epi16(_mm_loadu_si128(b.as_ptr() as *const __m128i), _mm_loadu_si128(c.as_ptr() as *const __m128i));
+            let m = _mm_add_epi32(m, _mm_shuffle_epi32(m, 0b01_00_11_10));
+            _mm_cvtsi128_si32(_mm_add_epi32(m, _mm_shuffle_epi32(m, 0b10_11_00_01)))
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        fir8_plain(b, c)
     }
 }
 
@@ -789,13 +821,11 @@ impl Chan {
             } else {
                 &self.exc_q14[k * sub..(k + 1) * sub]
             };
-            for i in 0..sub {
-                let mut pred = (order >> 1) as i32;
-                for j in 0..order {
-                    pred = smlawb(pred, slpc[MAX_LPC_ORDER + i - 1 - j], a[j]);
-                }
-                slpc[MAX_LPC_ORDER + i] = pres[i].wrapping_add(pred.wrapping_shl(4));
-                xq[k * sub + i] = sat16(rshift_round(smulww(slpc[MAX_LPC_ORDER + i], gain_q10), 8)) as i16;
+            let xq = &mut xq[k * sub..(k + 1) * sub];
+            if order == 10 {
+                lpc_synthesis::<10>(&mut slpc, pres, &a, gain_q10, xq);
+            } else {
+                lpc_synthesis::<16>(&mut slpc, pres, &a, gain_q10, xq);
             }
             slpc.copy_within(sub..sub + MAX_LPC_ORDER, 0);
         }
@@ -1394,6 +1424,20 @@ fn decode_pitch(lag_index: i32, contour: i32, lags: &mut [i32; 4], fs_khz: usize
     }
 }
 
+/// The LPC synthesis of one subframe: `slpc` holds MAX_LPC_ORDER values of the past, then the new ones.
+fn lpc_synthesis<const ORDER: usize>(slpc: &mut [i32; MAX_SUBFR + MAX_LPC_ORDER], pres: &[i32], a: &[i32; MAX_LPC_ORDER], gain_q10: i32, xq: &mut [i16]) {
+    for (i, (&p, x)) in pres.iter().zip(xq).enumerate() {
+        let past: &[i32; ORDER] = (&slpc[MAX_LPC_ORDER + i - ORDER..MAX_LPC_ORDER + i]).try_into().unwrap();
+        let mut pred = (ORDER >> 1) as i32;
+        for j in 0..ORDER {
+            pred = smlawb(pred, past[ORDER - 1 - j], a[j]);
+        }
+        let v = p.wrapping_add(pred.wrapping_shl(4));
+        slpc[MAX_LPC_ORDER + i] = v;
+        *x = sat16(rshift_round(smulww(v, gain_q10), 8)) as i16;
+    }
+}
+
 fn lpc_analysis_filter(out: &mut [i16], input: &[i16], b: &[i32]) {
     let d = b.len();
     let len = out.len();
@@ -1788,6 +1832,76 @@ impl Silk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn random(seed: &mut u32) -> i32 {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 17;
+        *seed ^= *seed << 5;
+        match *seed % 8 {
+            0 => i32::MIN,
+            1 => i32::MAX,
+            2 => -32768,
+            _ => *seed as i32,
+        }
+    }
+
+    #[test]
+    fn one_product_gives_the_two_halves_added() {
+        let mut seed = 1u32;
+        for _ in 0..200_000 {
+            let (a, b) = (random(&mut seed), random(&mut seed));
+            let c = b as i16 as i32;
+            let halves = ((a >> 16).wrapping_mul(c)).wrapping_add(((a & 0xFFFF).wrapping_mul(c)) >> 16);
+            assert_eq!(smulwb(a, b), halves, "{a} {b}");
+        }
+    }
+
+    /// The eight taps in SSE2 (or plain) against the phase table read as the RFC reads it.
+    #[test]
+    fn the_resampler_taps_give_their_sum() {
+        let mut seed = 3u32;
+        for round in 0..50_000 {
+            let t = round % 12;
+            let b: [i16; 8] = std::array::from_fn(|_| if round < 12 { -32768 } else { random(&mut seed) as i16 });
+            let f = &RESAMPLER_FRAC_FIR_12;
+            let taps = [f[t][0], f[t][1], f[t][2], f[t][3], f[11 - t][3], f[11 - t][2], f[11 - t][1], f[11 - t][0]];
+            let sum = b.iter().zip(taps).fold(0i32, |r, (&b, c)| smlabb(r, b as i32, c));
+            assert_eq!(fir8(&b, &FIR[t]), sum, "phase {t}");
+            assert_eq!(fir8_plain(&b, &FIR[t]), sum, "phase {t}");
+            let c: [i16; 8] = std::array::from_fn(|_| random(&mut seed) as i16);
+            assert_eq!(fir8(&b, &c), fir8_plain(&b, &c));
+            assert_eq!(fir8(&[-32768; 8], &[-32768; 8]), fir8_plain(&[-32768; 8], &[-32768; 8]));
+        }
+    }
+
+    fn lpc_against_the_plain_sum<const ORDER: usize>() {
+        let mut seed = 5u32;
+        for _ in 0..200 {
+            let mut slpc: [i32; MAX_SUBFR + MAX_LPC_ORDER] = std::array::from_fn(|_| random(&mut seed) >> 8);
+            let mut plain = slpc;
+            let a: [i32; MAX_LPC_ORDER] = std::array::from_fn(|_| random(&mut seed) as i16 as i32);
+            let pres: [i32; MAX_SUBFR] = std::array::from_fn(|_| random(&mut seed) >> 8);
+            let gain = random(&mut seed) >> 12;
+            let (mut x, mut y) = ([0i16; MAX_SUBFR], [0i16; MAX_SUBFR]);
+            lpc_synthesis::<ORDER>(&mut slpc, &pres, &a, gain, &mut x);
+            for i in 0..MAX_SUBFR {
+                let mut pred = (ORDER >> 1) as i32;
+                for j in 0..ORDER {
+                    pred = smlawb(pred, plain[MAX_LPC_ORDER + i - 1 - j], a[j]);
+                }
+                plain[MAX_LPC_ORDER + i] = pres[i].wrapping_add(pred.wrapping_shl(4));
+                y[i] = sat16(rshift_round(smulww(plain[MAX_LPC_ORDER + i], gain), 8)) as i16;
+            }
+            assert_eq!(x, y);
+            assert_eq!(slpc, plain);
+        }
+    }
+
+    #[test]
+    fn lpc_synthesis_gives_the_plain_sum() {
+        lpc_against_the_plain_sum::<10>();
+        lpc_against_the_plain_sum::<16>();
+    }
 
     #[test]
     fn fixed_point_helpers_match_their_definitions() {

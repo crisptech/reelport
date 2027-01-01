@@ -330,13 +330,14 @@ impl Stream {
             }
             return Ok(frame_size);
         }
-        let mut pcm_transition = vec![0f32; F5 * ch];
+        let mut pcm_transition = [0f32; 2 * F5];
+        let pcm_transition = &mut pcm_transition[..F5 * ch];
         let mut transition = false;
         if let (Some(_), Some(prev)) = (data, self.prev_mode) {
             if (mode == Mode::Celt && prev != Mode::Celt && !self.prev_redundancy) || (mode != Mode::Celt && prev == Mode::Celt) {
                 transition = true;
                 if mode == Mode::Celt {
-                    self.decode_frame(None, &mut pcm_transition, F5.min(audiosize))?;
+                    self.decode_frame(None, pcm_transition, F5.min(audiosize))?;
                 }
             }
         }
@@ -417,9 +418,10 @@ impl Stream {
             transition = false;
         }
         if transition && mode != Mode::Celt {
-            self.decode_frame(None, &mut pcm_transition, F5.min(audiosize))?;
+            self.decode_frame(None, pcm_transition, F5.min(audiosize))?;
         }
-        let mut redundant_audio = vec![0f32; F5 * ch];
+        let mut redundant_audio = [0f32; 2 * F5];
+        let redundant_audio = &mut redundant_audio[..F5 * ch];
         let mut redundant_rng = 0u32;
         let red_data: &[u8] = match data {
             Some(d) if redundancy => &d[len..len + redundancy_bytes],
@@ -428,7 +430,7 @@ impl Stream {
         if redundancy && celt_to_silk {
             self.celt.start = 0;
             let mut rec = Ec::new(red_data);
-            let _ = self.celt.decode(Some(&mut rec), redundancy_bytes, &mut redundant_audio, F5);
+            let _ = self.celt.decode(Some(&mut rec), redundancy_bytes, redundant_audio, F5);
             redundant_rng = self.celt.final_range();
         }
         self.celt.start = start_band;
@@ -458,7 +460,7 @@ impl Stream {
             self.celt.reset();
             self.celt.start = 0;
             let mut rec = Ec::new(red_data);
-            let _ = self.celt.decode(Some(&mut rec), redundancy_bytes, &mut redundant_audio, F5);
+            let _ = self.celt.decode(Some(&mut rec), redundancy_bytes, redundant_audio, F5);
             redundant_rng = self.celt.final_range();
             let at = ch * (frame_size - F2_5);
             let tail: Vec<f32> = pcm[at..at + ch * F2_5].to_vec();
@@ -476,7 +478,7 @@ impl Stream {
                 smooth_fade(&pcm_transition[ch * F2_5..], &cur, &mut pcm[ch * F2_5..], F2_5, ch);
             } else {
                 let cur: Vec<f32> = pcm[..ch * F2_5].to_vec();
-                smooth_fade(&pcm_transition, &cur, pcm, F2_5, ch);
+                smooth_fade(pcm_transition, &cur, pcm, F2_5, ch);
             }
         }
         self.final_range = if len <= 1 { 0 } else { ec.rng ^ redundant_rng };
@@ -726,6 +728,13 @@ impl Decoder {
         let n = frames.unwrap_or(0);
         let ch = self.head.channels;
         let base = out.len();
+        // one stream whose channels are the output's, in order (mono and stereo): only the gain
+        let as_is = n_streams == 1 && !self.swap_channels && ch == self.streams[0].channels && (0..ch).all(|k| self.wave[k] == k && self.head.mapping[k] as usize == k);
+        if as_is && self.bufs[0].len() >= n * ch {
+            let gain = self.gain;
+            out.extend(self.bufs[0][..n * ch].iter().map(|v| v * gain));
+            return Ok(n);
+        }
         out.resize(base + n * ch, 0.0);
         for (k, &dc) in self.wave.iter().enumerate() {
             let k = if self.swap_channels && ch >= 2 && k < 2 { 1 - k } else { k };
@@ -746,6 +755,121 @@ impl Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fixture(name: &str) -> Vec<u8> {
+        std::fs::read(format!("{}/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()
+    }
+
+    /// The packets of a small Ogg file with one stream.
+    fn ogg_packets(d: &[u8]) -> Vec<Vec<u8>> {
+        let (mut at, mut out, mut cur) = (0usize, Vec::new(), Vec::new());
+        while at + 27 <= d.len() && &d[at..at + 4] == b"OggS" {
+            let n = d[at + 26] as usize;
+            let mut p = at + 27 + n;
+            for &l in &d[at + 27..at + 27 + n] {
+                cur.extend_from_slice(&d[p..p + l as usize]);
+                p += l as usize;
+                if l < 255 {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            at = p;
+        }
+        out
+    }
+
+    /// An Ogg fixture straight through the decoder with packets lost and cut short in a fixed pattern.
+    fn lossy(name: &str, plain: bool) -> Vec<f32> {
+        let p = ogg_packets(&fixture(name));
+        let mut dec = Decoder::new(&Head::parse(&p[0]).unwrap()).unwrap();
+        if plain {
+            dec.streams.iter_mut().for_each(|s| s.celt.set_plain());
+        }
+        let mut out = Vec::new();
+        for (i, packet) in p[2..].iter().enumerate() {
+            // singles, a run of seven, and a half packet
+            let _ = if i % 11 == 5 || (40..47).contains(&(i % 97)) {
+                let n = dec.last_frame_size();
+                dec.decode(None, n, &mut out)
+            } else if i % 53 == 17 {
+                dec.decode(Some(&packet[..packet.len() / 2]), 0, &mut out)
+            } else {
+                dec.decode(Some(packet), 0, &mut out)
+            };
+        }
+        out
+    }
+
+    /// A fixture as the player reads it.
+    fn played(name: &str) -> Vec<f32> {
+        let f = std::io::Cursor::new(fixture(name));
+        let mut t = crate::sound::Track::open_choice(Box::new(f), None).unwrap();
+        let (mut all, mut out) = (Vec::new(), crate::sound::Out::default());
+        while t.next(&mut out).unwrap().is_some() {
+            all.append(&mut out.float);
+            out.clear();
+        }
+        all
+    }
+
+    /// FNV-1a over the samples' octets.
+    fn digest(x: &[f32]) -> u64 {
+        x.iter().flat_map(|v| v.to_le_bytes()).fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
+    }
+
+    /// The bits the decoder gave before it had fast paths, per fixture: as played, and with packets lost.
+    #[test]
+    #[cfg(all(target_arch = "x86_64", target_os = "windows"))]
+    fn fixtures_decode_to_the_pinned_bits() {
+        for (name, samples, pin) in [
+            ("s64.opus", 24240, 0x29de_d4df_5674_b5ff_u64),
+            ("s64-6ch.opus", 73872, 0x4507_e409_a4d8_ac10),
+            ("s64-hybrid.opus", 12312, 0xc66b_0436_7b2b_f637),
+            ("s64-silk.opus", 12312, 0x049b_8064_869f_c15c),
+            ("s64-opus.mp4", 24240, 0x29de_d4df_5674_b5ff),
+            ("s64-opus.webm", 24240, 0x29de_d4df_5674_b5ff),
+        ] {
+            let x = played(name);
+            assert_eq!((x.len(), digest(&x)), (samples, pin), "{name}");
+        }
+        for (name, samples, pin) in [
+            ("s64.opus", 24960, 0x35be_6b72_94fb_2c50_u64),
+            ("s64-6ch.opus", 74880, 0x2d51_855a_7e86_c945),
+            ("s64-hybrid.opus", 12480, 0x37da_8131_8de9_10ca),
+            ("s64-silk.opus", 13440, 0x3a63_45a0_d525_cfe5),
+        ] {
+            let x = lossy(name, false);
+            assert_eq!((x.len(), digest(&x)), (samples, pin), "{name} with losses");
+        }
+    }
+
+    /// The output gain reaches every sample, for one stream as it stands (mono, stereo) and placed (surround).
+    #[test]
+    fn the_output_gain_multiplies_every_sample() {
+        for name in ["s64.opus", "s64-6ch.opus", "s64-silk.opus"] {
+            let p = ogg_packets(&fixture(name));
+            let head = Head::parse(&p[0]).unwrap();
+            let loud = Head { gain: -1542, ..head.clone() };
+            let gain = 10f64.powf(-1542.0 / (20.0 * 256.0)) as f32;
+            let (mut a, mut b) = (Decoder::new(&head).unwrap(), Decoder::new(&loud).unwrap());
+            let (mut x, mut y) = (Vec::new(), Vec::new());
+            for packet in &p[2..] {
+                a.decode(Some(packet), 0, &mut x).unwrap();
+                b.decode(Some(packet), 0, &mut y).unwrap();
+            }
+            assert_eq!(x.len(), y.len(), "{name}");
+            assert!(x.iter().zip(&y).all(|(x, y)| (x * gain).to_bits() == y.to_bits()), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_avx2_decoder_gives_the_plain_one_bit_for_bit() {
+        for name in ["s64.opus", "s64-6ch.opus", "s64-hybrid.opus", "s64-silk.opus"] {
+            let (a, b) = (lossy(name, false), lossy(name, true));
+            assert_eq!(a.len(), b.len(), "{name}");
+            assert!(a.iter().zip(&b).all(|(a, b)| a.to_bits() == b.to_bits()), "{name}");
+        }
+    }
 
     #[test]
     fn toc_fields() {

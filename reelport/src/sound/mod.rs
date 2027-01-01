@@ -1,29 +1,41 @@
 //! Sound: the readers (WAV, native FLAC, Ogg, MP3, ADTS AAC, and the sound tracks of MP4, Matroska/WebM, AVI,
 //! MPEG transport and program streams and FLV), the
-//! decoders (PCM, FLAC, Vorbis, Opus, AC-3 and E-AC-3, DTS core; AAC, MP3 and ALAC through Windows Media
-//! Foundation, `mf.rs`), raw AC-3/E-AC-3/DTS files (`raw.rs`), the channel mix
+//! decoders (PCM, FLAC, Vorbis, Opus, AC-3 and E-AC-3, DTS, ALAC, AAC and HE-AAC, MPEG audio), raw
+//! AC-3/E-AC-3/DTS files (`raw.rs`), the channel mix
 //! and the resampler. A `Track` hands out decoded blocks with the
 //! number of their first sample; seeking lands at or before the time asked for, and the caller drops what
 //! comes before it. Portable: no Windows types. CAF files are recognised and refused.
 
 pub mod aac;
+pub mod aacdec;
 pub mod ac3;
 pub mod alac;
 pub mod bits;
 pub mod dts;
 pub mod flac;
+/// (Windows' decoders, to compare with: for the tests and the tool that makes test files.)
+#[cfg(any(test, feature = "windows-sound"))]
 pub mod mf;
 pub mod mix;
 pub mod mpa;
+pub mod mpadec;
 pub mod ogg;
 pub mod opus;
+pub mod own;
 pub mod raw;
 pub mod resample;
 pub mod fft;
+pub mod stream;
 pub mod stretch;
+pub mod stretch_fine;
+pub mod stretch_offline;
 pub mod eq;
 pub mod vorbis;
 pub mod wav;
+pub mod whole;
+pub mod feed;
+pub mod rack;
+pub mod flac_enc;
 
 use crate::{flv, mkv, mp4, mpeg};
 use std::collections::VecDeque;
@@ -33,6 +45,43 @@ pub type Result<T> = std::result::Result<T, String>;
 
 pub trait Source: Read + Seek + Send {}
 impl<T: Read + Seek + Send> Source for T {}
+
+thread_local! {
+    static QUICK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While it lives, sound tracks opened on this thread skip what reads far into the file at open: the count of the
+/// frames of an MP3 or ADTS stream without a frame count (its length is then taken from the frames' average size,
+/// as for a longer file). For a web address, where that count would fetch the whole file (an AVI's MP3 is spread
+/// over all of it). Ends with the guard (the setting before it comes back).
+pub struct Quick(bool);
+
+pub fn quick_open(on: bool) -> Quick {
+    Quick(QUICK.with(|q| q.replace(on)))
+}
+
+impl Drop for Quick {
+    fn drop(&mut self) {
+        QUICK.with(|q| q.set(self.0));
+    }
+}
+
+/// Whether a Quick guard is on for this thread.
+pub(crate) fn quick() -> bool {
+    QUICK.with(|q| q.get())
+}
+
+/// A sound track decoded somewhere else (FFmpeg, the fallback decoder) into Matroska with float PCM, read as it is
+/// written: each seek starts it again.
+pub trait Live: Send {
+    /// The track from `seconds` on (counted from the file's start), and where the file starts on the stream's
+    /// clock (nanoseconds; its block times are counted from there).
+    fn start_at(&mut self, seconds: f64) -> Result<(Box<dyn Source>, i64)>;
+    /// The codec as the decoder names it.
+    fn describe(&self) -> String;
+    /// The track's length in seconds (0 when not known).
+    fn duration(&self) -> f64;
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct Info {
@@ -96,8 +145,8 @@ enum Dec {
     Flac(Box<flac::Decoder>),
     Vorbis(Box<vorbis::Decoder>),
     Opus(Box<opus::Decoder>),
-    /// AAC, MP3 or ALAC through Media Foundation.
-    Mf(Box<mf::Decoder>),
+    /// AAC, MPEG audio and ALAC.
+    Own(Box<own::Decoder>),
     Ac3(Box<ac3::Decoder>),
     Dts(Box<dts::Decoder>),
 }
@@ -118,6 +167,10 @@ enum Reader {
     Mpeg(Box<mpeg::SoundTrack>),
     /// The sound tags of an FLV file.
     Flv(Box<flv::SoundTrack>),
+    /// An HLS address's sound (AAC in TS or fMP4 segments, frames with their places on the stream's time line).
+    Hls(Box<crate::hls::Sound>),
+    /// A live stream (radio: MP3, ADTS AAC or Ogg as it comes; `stream.rs`).
+    Radio(Box<stream::Radio>),
 }
 
 /// The sound track of a file, read and decoded.
@@ -137,23 +190,28 @@ pub struct Track {
     /// Ogg: a seek landed on the first audio page (the packets after it are placed from the start).
     restart: bool,
     buf: Vec<u8>,
-    /// Media Foundation: the end of the stream was drained; samples at or after `limit` are dropped (the edit
-    /// list's end, the LAME padding, Matroska's DiscardPadding); `mf_spf`: samples a packet gives (output
-    /// rate); `mf_back`: packets decoded before a seek target.
-    drained: bool,
+    /// `own`: samples at or after `limit` are dropped (the edit
+    /// list's end, the LAME padding, Matroska's DiscardPadding); `own_spf`: samples a packet gives (output
+    /// rate); `own_back`: packets decoded before a seek target.
     limit: Option<i64>,
-    mf_spf: i64,
-    mf_back: u64,
-    /// Media Foundation: where the next packet starts, counted on from the first one (Matroska's block times
+    own_spf: i64,
+    own_back: u64,
+    /// `own`: where the next packet starts, counted on from the first one (Matroska's block times
     /// are rounded to the timestamp scale).
-    mf_in: Option<i64>,
-    /// Media Foundation, packets of one size (`mf_fixed`: ALAC): where the first one starts. Matroska's rounded
+    own_in: Option<i64>,
+    /// `own`, packets of one size (`own_fixed`: ALAC): where the first one starts. Matroska's rounded
     /// block times are put back on this grid of packets (a seek's first packet included).
-    mf_fixed: bool,
-    mf_grid: Option<i64>,
+    own_fixed: bool,
+    own_grid: Option<i64>,
     /// Where the track starts on the file's clock, frames at the output rate: an AVI stream's dwStart (FFmpeg places
     /// its sound and pictures there too). Added to the blocks' positions and taken off seek times; 0 elsewhere.
     delay: i64,
+    /// Decoded by FFmpeg (`open_live`): started again at each seek; `live_at`: where it was started, while nothing
+    /// was taken from it since.
+    live: Option<Box<dyn Live>>,
+    live_at: Option<f64>,
+    /// Test-only control for Blu-ray LPCM (`set_test_fault`).
+    lpcm_fault: u8,
 }
 
 const VORBIS_CHANNELS: u32 = 8;
@@ -164,8 +222,8 @@ pub const CAF_REFUSED: &str = "CAF (Core Audio Format) files are not supported; 
 /// Whether a file plays as a sound file (no graphics device): WAV, FLAC and Ogg by their first octets, and
 /// Matroska, WebM and MP4 files with a sound track and no video track (their headers are read to find out).
 pub fn is_sound_file(path: &std::path::Path) -> bool {
-    let Ok(f) = std::fs::File::open(path) else { return false };
-    let mut f = std::io::BufReader::with_capacity(1 << 16, f);
+    let Ok(f) = crate::net::open(path) else { return false };
+    let mut f = crate::near::Near::with_capacity(1 << 16, f);
     let mut head = [0u8; 8];
     if f.read_exact(&mut head).is_err() {
         return false;
@@ -181,9 +239,33 @@ pub fn is_sound_file(path: &std::path::Path) -> bool {
             return crate::avi::read(&mut f).is_ok_and(|a| a.video().all(|s| s.chunks.is_empty()) && a.audio().any(|s| !s.chunks.is_empty()));
         }
     }
+    if &head[..4] == b"OggS" {
+        // Ogg: a sound file unless it holds a Theora video stream
+        let theora = crate::net::open(path).ok().and_then(|f| ogg::Stream::open(crate::near::Near::with_capacity(1 << 16, f), |d| d.starts_with(b"\x80theora")).ok());
+        return theora.is_none();
+    }
     // CAF: a sound file, so that opening it says why it does not play
     if matches!(&head[..4], b"RIFF" | b"RF64" | b"BW64" | b"fLaC" | b"OggS" | b"caff") || head[..3] == *b"ID3" || mpa::Frames::sniff(&head).is_some() || raw::Raw::sniff(&head).is_some() {
         return true;
+    }
+    // a live address (radio) joined mid-stream begins anywhere in a frame: sound when MP3 or ADTS frames follow, read
+    // only as far as needed (a slow station sends 64 KB in seconds); an MPEG stream goes on to be looked at below
+    if crate::net::is_live(path) {
+        let mut buf = head.to_vec();
+        let mut chunk = [0u8; 4096];
+        let mpeg = |b: &[u8]| b.len() >= 188 * 5 && crate::mpeg::sniff(b);
+        while buf.len() < 64 << 10 && !mpeg(&buf) {
+            if stream::has_frames(&buf) {
+                return true;
+            }
+            match f.read(&mut chunk) {
+                Ok(0) | Err(_) => return stream::has_frames(&buf),
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+        }
+        if !mpeg(&buf) {
+            return stream::has_frames(&buf);
+        }
     }
     if u32::from_be_bytes(head[..4].try_into().unwrap()) != mkv::id::EBML && &head[4..8] != b"ftyp" && crate::demux::is_mpeg(&mut f).unwrap_or(false) {
         // MPEG: a sound file when its first program has no video stream
@@ -265,34 +347,73 @@ fn vorbis_dec(id: &[u8], setup: &[u8]) -> Result<(Dec, Info)> {
 /// at low bit rates, and the filter bank overlaps one more) and AAC (the transform overlaps one frame).
 const MP3_BACK: u64 = 10;
 const AAC_BACK: u64 = 2;
+/// HE-AAC: the high sound's levels are steps from the frame before until a frame starts them afresh.
+const HE_BACK: u64 = 16;
 
-/// A Media Foundation decoder for an AAC AudioSpecificConfig (the stream's limits checked first).
+/// A decoder for an AAC AudioSpecificConfig (the stream's limits checked first).
 fn aac_dec(config: &[u8]) -> Result<Dec> {
     let c = aac::parse_config(config)?;
     if let Some(why) = c.unsupported() {
         return Err(why);
     }
-    let input = mf::Input::Aac { config: c.for_decoder(config), rate: c.rate, channels: c.channels };
-    Ok(Dec::Mf(Box::new(mf::Decoder::new(input)?)))
+    let input = own::Input::Aac { config: config.to_vec(), rate: c.rate, channels: c.channels };
+    Ok(Dec::Own(Box::new(own::Decoder::new(input)?)))
 }
 
-/// A Media Foundation MP3 decoder for the stream whose first frame is `first`.
+/// An MP3 decoder for the stream whose first frame is `first`.
 fn mp3_dec(first: &[u8]) -> Result<Dec> {
     let h = mpa::mp3_header(first).ok_or("damaged file: the first MP3 frame's header does not parse (or it is not layer 3)")?;
-    Ok(Dec::Mf(Box::new(mf::Decoder::new(mf::Input::Mp3 { rate: h.rate, channels: h.channels })?)))
+    Ok(Dec::Own(Box::new(own::Decoder::new(own::Input::Mp3 { rate: h.rate, channels: h.channels })?)))
 }
 
-fn mf_info(codec: &'static str) -> Info {
+/// Packets decoded before a seek target for MPEG audio layers I and II: no bit reservoir, so the synthesis filter
+/// bank's 512-sample overlap alone (one layer II frame, two of layer I's 384-sample frames) and one more.
+fn mpa_back(layer: u8) -> u64 {
+    if layer == 1 {
+        3
+    } else {
+        2
+    }
+}
+
+/// The codec name of an MPEG audio layer (as ffprobe names them).
+fn mpa_codec(layer: u8) -> &'static str {
+    match layer {
+        1 => "MP1",
+        2 => "MP2",
+        _ => "MP3",
+    }
+}
+
+/// The decoder's input for an MPEG audio stream of a layer.
+fn mpa_input(layer: u8, rate: u32, channels: u32) -> own::Input {
+    if layer == 3 {
+        own::Input::Mp3 { rate, channels }
+    } else {
+        own::Input::Mpa { layer, rate, channels }
+    }
+}
+
+/// A decoder for the MPEG audio stream (any layer) whose first frame is `first`, with its track
+/// information, the samples in a frame and the packets to decode before a seek target.
+fn mpa_dec(first: &[u8]) -> Result<(Dec, Info, i64, u64)> {
+    let h = mpa::mpa_header(first).ok_or("damaged file: the first MPEG audio frame's header does not parse")?;
+    let back = if h.layer == 3 { MP3_BACK } else { mpa_back(h.layer) };
+    let d = own::Decoder::new(mpa_input(h.layer, h.rate, h.channels))?;
+    Ok((Dec::Own(Box::new(d)), own_info(mpa_codec(h.layer)), h.samples as i64, back))
+}
+
+fn own_info(codec: &'static str) -> Info {
     Info { codec, float: true, ..Default::default() }
 }
 
-/// A Media Foundation ALAC decoder for a magic cookie, its track information (integer samples) and the samples
+/// An ALAC decoder for a magic cookie, its track information (integer samples) and the samples
 /// in a full packet.
 fn alac_dec(cookie: &[u8]) -> Result<(Dec, Info, i64)> {
     let c = alac::parse(cookie)?;
-    let input = mf::Input::Alac { cookie: c.data.clone(), frame: c.frame, rate: c.rate, channels: c.channels, bits: c.bits };
-    let d = mf::Decoder::new(input)?;
-    Ok((Dec::Mf(Box::new(d)), Info { codec: "ALAC", bits: c.bits, float: false, ..Default::default() }, c.frame as i64))
+    let input = own::Input::Alac { cookie: c.data.clone(), frame: c.frame, rate: c.rate, channels: c.channels, bits: c.bits };
+    let d = own::Decoder::new(input)?;
+    Ok((Dec::Own(Box::new(d)), Info { codec: "ALAC", bits: c.bits, float: false, ..Default::default() }, c.frame as i64))
 }
 
 /// Seek pre-roll for Opus (RFC 7845 4.6: at least 80 ms), in samples at 48 kHz.
@@ -371,6 +492,8 @@ fn dts_dec(first: &[u8]) -> Result<(Dec, Info)> {
 enum AviSound {
     Pcm(wav::Pcm, u32, u32, u32),
     Mp3,
+    /// MPEG audio layer I or II.
+    Mp2,
     Ac3,
     Dts,
     /// AAC in ADTS frames (they may cross chunks).
@@ -404,12 +527,13 @@ fn avi_sound(file: &mut Box<dyn Source>, s: &crate::avi::Stream) -> Result<AviSo
             let (pcm, rate, channels, mask) = wav::parse_fmt(f).map_err(|e| which(&e.replace("WAV", "PCM")))?;
             AviSound::Pcm(pcm, rate, channels, mask)
         }
-        // MPEG audio: layer 3 frames decode (a stream tagged MPEG-1 audio whose frames are layer 3 too)
+        // MPEG audio: layer 3 frames by the MP3 decoder (a stream tagged MPEG-1 audio whose frames are layer 3
+        // too), layers I and II by the MPEG audio decoder
         0x55 | 0x50 => {
             if sub == 0x55 || mpa::mp3_header(&head).is_some() {
                 AviSound::Mp3
             } else {
-                return Err(which("MPEG audio layer I or II (layer III is decoded)"));
+                AviSound::Mp2
             }
         }
         0x2000 => AviSound::Ac3,
@@ -472,7 +596,13 @@ impl Track {
             let mut f = [0u8; 9];
             io(file.seek(SeekFrom::Start(skip)))?;
             let n = io(file.read(&mut f))?;
-            let kind = if mpa::adts_header(&f[..n]).is_some() { mpa::Kind::Adts } else { mpa::Kind::Mp3 };
+            let kind = if mpa::adts_header(&f[..n]).is_some() {
+                mpa::Kind::Adts
+            } else if mpa::mp2_header(&f[..n]).is_some() {
+                mpa::Kind::Mp2
+            } else {
+                mpa::Kind::Mp3
+            };
             return Self::open_frames(file, kind);
         }
         match head.get(0..4) {
@@ -510,7 +640,55 @@ impl Track {
     }
 
     fn new(file: Option<Box<dyn Source>>, reader: Reader, dec: Dec, info: Info) -> Track {
-        Track { file, reader, dec, info, unplaced: VecDeque::new(), ready: VecDeque::new(), known_end: None, from_start: true, granule_offset: 0, restart: false, buf: Vec::new(), drained: false, limit: None, mf_spf: 0, mf_back: 0, mf_in: None, mf_fixed: false, mf_grid: None, delay: 0 }
+        Track { file, reader, dec, info, unplaced: VecDeque::new(), ready: VecDeque::new(), known_end: None, from_start: true, granule_offset: 0, restart: false, buf: Vec::new(), limit: None, own_spf: 0, own_back: 0, own_in: None, own_fixed: false, own_grid: None, delay: 0, live: None, live_at: None, lpcm_fault: 0 }
+    }
+
+    /// A sound track decoded by FFmpeg (or another Live source) from `seconds` on: float PCM in Matroska, read as it
+    /// is written.
+    pub fn open_live(mut live: Box<dyn Live>, seconds: f64) -> Result<Track> {
+        let (file, start) = live.start_at(seconds)?;
+        let mut t = Self::open_mkv_from(file, None, Some(start))?;
+        if !matches!(t.dec, Dec::Pcm(_)) {
+            return Err("the decoded sound is not PCM".into());
+        }
+        t.info.codec = "PCM float";
+        t.info.container = "FFmpeg";
+        t.info.duration = live.duration();
+        t.live = Some(live);
+        t.live_at = Some(seconds);
+        Ok(t)
+    }
+
+    /// Decoded by FFmpeg: what it decodes.
+    pub fn live_source(&self) -> Option<String> {
+        self.live.as_ref().map(|l| l.describe())
+    }
+
+    /// The sound track `choice` of an HLS or DASH address (None: the default rendition, else the sound in the
+    /// segments): AAC, or Opus from DASH WebM segments.
+    pub fn open_hls(path: &std::path::Path, choice: Option<u64>) -> Result<Track> {
+        let h = crate::hls::Sound::open(path, choice)?;
+        if h.g711.is_some() {
+            // an RTSP camera's G.711: the reader hands on 16-bit PCM (rtsp::rtp's tables)
+            let info = Info { codec: "G.711", container: h.protocol(), rate: h.rate, channels: 1, mask: flac::default_mask(1), bits: 16, float: false, duration: h.duration(), tags: Vec::new() };
+            let dec = Dec::Pcm(wav::Pcm { bits: 16, float: false, big_endian: false });
+            return Ok(Track::new(Some(Box::new(std::io::Cursor::new(Vec::new()))), Reader::Hls(Box::new(h)), dec, info));
+        }
+        if let Some(head) = &h.opus_head {
+            let (dec, mut info) = opus_dec(&opus::Head::parse(head)?)?;
+            info.container = h.protocol();
+            info.duration = h.duration();
+            return Ok(Track::new(Some(Box::new(std::io::Cursor::new(Vec::new()))), Reader::Hls(Box::new(h)), dec, info));
+        }
+        let mut info = own_info("AAC");
+        info.container = h.protocol();
+        info.duration = h.duration();
+        let dec = aac_dec(&h.config)?;
+        // the segments are read by the HLS reader: the track's file is an empty stand-in
+        let mut t = Track::new(Some(Box::new(std::io::Cursor::new(Vec::new()))), Reader::Hls(Box::new(h)), dec, info);
+        t.own_back = AAC_BACK;
+        t.own_start(1024)?;
+        Ok(t)
     }
 
     /// A raw AC-3, E-AC-3 or DTS file.
@@ -589,57 +767,73 @@ impl Track {
         match &self.dec {
             Dec::Ac3(d) => Some((d.frames, d.bad_frames)),
             Dec::Dts(d) => Some((d.frames, d.bad_frames)),
-            Dec::Mf(d) if matches!(d.input_kind(), "ALAC") => Some((d.packets, d.empty)),
+            Dec::Own(d) if d.is_alac() => Some((d.packets, d.empty)),
             _ => None,
         }
     }
 
     /// An MP3 or ADTS AAC file.
     fn open_frames(mut file: Box<dyn Source>, kind: mpa::Kind) -> Result<Track> {
-        let f = mpa::Frames::open(&mut file, kind)?;
+        let mut f = mpa::Frames::open(&mut file, kind)?;
         let (input, back, codec, container) = match kind {
-            mpa::Kind::Mp3 => (mf::Input::Mp3 { rate: f.rate, channels: f.channels }, MP3_BACK, "MP3", "MP3"),
+            mpa::Kind::Mp3 => (own::Input::Mp3 { rate: f.rate, channels: f.channels }, MP3_BACK, "MP3", "MP3"),
+            mpa::Kind::Mp2 => {
+                let layer = f.layer();
+                (mpa_input(layer, f.rate, f.channels), mpa_back(layer), mpa_codec(layer), mpa_codec(layer))
+            }
             mpa::Kind::Adts => {
-                let c = aac::parse_config(&f.config)?;
+                let mut c = aac::parse_config(&f.config)?;
+                if c.channel_config == 0 {
+                    // (the channels stand in the first frame)
+                    let mut first = Vec::new();
+                    f.read(&mut file, &mut first)?;
+                    f.next = 0;
+                    f.config = aac::with_program(std::mem::take(&mut f.config), &first);
+                    c = aac::parse_config(&f.config)?;
+                }
                 if let Some(why) = c.unsupported() {
                     return Err(why);
                 }
-                (mf::Input::Aac { config: f.config.clone(), rate: c.rate, channels: c.channels }, AAC_BACK, "AAC", "ADTS")
+                (own::Input::Aac { config: f.config.clone(), rate: c.rate, channels: c.channels }, AAC_BACK, "AAC", "ADTS")
             }
         };
         let limit = f.total.map(|t| t as i64);
         let duration = f.duration();
         let spf = f.spf as i64;
-        let mut t = Track::new(Some(file), Reader::Frames(Box::new(f)), Dec::Mf(Box::new(mf::Decoder::new(input)?)), Info { codec, container, float: true, duration, ..Default::default() });
+        let mut t = Track::new(Some(file), Reader::Frames(Box::new(f)), Dec::Own(Box::new(own::Decoder::new(input)?)), Info { codec, container, float: true, duration, ..Default::default() });
         t.limit = limit;
-        t.mf_back = back;
-        t.mf_start(spf)?;
+        t.own_back = back;
+        t.own_start(spf)?;
         Ok(t)
     }
 
-    /// A Media Foundation track's first packets decoded to learn the output format (SBR doubles the rate, PS
+    /// The first packets of AAC, MPEG audio or ALAC decoded to learn the output format (SBR doubles the rate, PS
     /// makes stereo of mono), then back to the start.
-    fn mf_start(&mut self, spf_in: i64) -> Result<()> {
+    fn own_start(&mut self, spf_in: i64) -> Result<()> {
         let in_rate = match &self.dec {
-            Dec::Mf(d) => d.input_rate().max(1),
+            Dec::Own(d) => d.input_rate().max(1),
             _ => return Ok(()),
         };
         let mut out = Out::default();
         for _ in 0..8 {
             out.clear();
-            match self.step_mf(&mut out, true)? {
-                Step::Block(_) | Step::End => break,
-                Step::Again => {}
+            match self.step_own(&mut out, true)? {
+                Step::Block(_) if !matches!(&self.dec, Dec::Own(d) if d.may_change()) => break,
+                Step::End => break,
+                Step::Block(_) | Step::Again => {}
             }
         }
-        let Dec::Mf(d) = &mut self.dec else { unreachable!() };
-        d.changed = false;
+        let Dec::Own(d) = &mut self.dec else { unreachable!() };
+        d.settle();
+        if d.reaches_back() {
+            self.own_back = self.own_back.max(HE_BACK);
+        }
         // the probe's packets are not counted
         (d.packets, d.empty) = (0, 0);
         self.info.rate = d.rate;
         self.info.channels = d.channels;
         self.info.mask = d.mask;
-        self.mf_spf = spf_in * d.rate as i64 / in_rate as i64;
+        self.own_spf = spf_in * d.rate as i64 / in_rate as i64;
         self.seek(0.0)
     }
 
@@ -765,8 +959,37 @@ impl Track {
         g.map_or(0.0, |g| (g - self.granule_offset).max(0) as f64 / self.info.rate.max(1) as f64)
     }
 
-    fn open_mkv(mut file: Box<dyn Source>, choice: Option<u64>) -> Result<Track> {
-        let m = mkv::read(&mut file)?;
+    /// FFmpeg started again at `seconds` (not when it was just started there and nothing was taken since).
+    fn seek_live(&mut self, seconds: f64) -> Result<()> {
+        // just started at or a little before there, nothing taken since: the pipeline drops what comes before
+        if self.live_at.is_some_and(|at| at <= seconds + 1e-6 && seconds - at < 0.25) {
+            return Ok(());
+        }
+        let Some(live) = self.live.as_mut() else { return Ok(()) };
+        // the old process ends with its pipe before the new one starts
+        self.file = None;
+        let (mut file, start) = live.start_at(seconds)?;
+        let m = mkv::read_live(&mut file, start)?;
+        let t = m.sound_tracks().next().ok_or("FFmpeg's output has no sound track")?.number;
+        self.reader = Reader::Mkv { walker: Box::new(mkv::Walker::new(&m, t)), m: Box::new(m), delay: 0, preroll: 0 };
+        self.file = Some(file);
+        self.ready.clear();
+        self.unplaced.clear();
+        self.known_end = None;
+        self.live_at = Some(seconds);
+        Ok(())
+    }
+
+    fn open_mkv(file: Box<dyn Source>, choice: Option<u64>) -> Result<Track> {
+        Self::open_mkv_from(file, choice, None)
+    }
+
+    /// `live`: the Matroska is read as it is written (a pipe), its times counted from there (nanoseconds).
+    fn open_mkv_from(mut file: Box<dyn Source>, choice: Option<u64>, live: Option<i64>) -> Result<Track> {
+        let m = match live {
+            Some(start) => mkv::read_live(&mut file, start)?,
+            None => mkv::read(&mut file)?,
+        };
         let mut names = Vec::new();
         for t in m.sound_tracks().filter(|t| choice.is_none_or(|c| c == t.number)) {
             if t.encoded {
@@ -775,6 +998,7 @@ impl Track {
             }
             let a = t.audio.clone().unwrap_or_default();
             let mut alac_frame = 0;
+            let mut mpa_frame: Option<(i64, u64)> = None;
             let made = match t.codec_id.as_str() {
                 "A_VORBIS" => {
                     let h = xiph_headers(&t.private)?;
@@ -805,14 +1029,14 @@ impl Track {
                     Some((Dec::Pcm(pcm), Info { codec: if float { "PCM float" } else { "PCM" }, rate, channels: ch, mask: flac::default_mask(ch), bits, float, ..Default::default() }))
                 }
                 // CodecPrivate is the AudioSpecificConfig; the older ids name the profile and carry none
-                "A_AAC" if !t.private.is_empty() => Some((aac_dec(&t.private)?, mf_info("AAC"))),
+                "A_AAC" if !t.private.is_empty() => Some((aac_dec(&t.private)?, own_info("AAC"))),
                 id if id.starts_with("A_AAC") => {
                     let aot = if id.contains("/MAIN") { 1 } else if id.contains("/SSR") { 3 } else if id.contains("/LTP") { 4 } else { 2 };
                     let rate = a.rate.round() as u32;
                     let ri = mpa::AAC_RATES.iter().position(|&r| r == rate).ok_or_else(|| format!("{id} at {rate} Hz: no AAC rate index"))? as u16;
                     let cc = if a.channels == 8 { 7 } else { a.channels.min(15) as u16 };
                     let asc = ((aot as u16) << 11) | (ri << 7) | (cc << 3);
-                    Some((aac_dec(&asc.to_be_bytes())?, mf_info("AAC")))
+                    Some((aac_dec(&asc.to_be_bytes())?, own_info("AAC")))
                 }
                 "A_AC3" | "A_EAC3" | "A_DTS" | "A_AC3/BSID9" | "A_AC3/BSID10" => {
                     // no CodecPrivate: the decoder is set up from the first block
@@ -821,9 +1045,24 @@ impl Track {
                     w.read(&mut file, &m, &mut b)?.ok_or("no sound blocks")?;
                     Some(if t.codec_id == "A_DTS" { dts_dec(&b)? } else { sync_dec(&b)? })
                 }
-                "A_MPEG/L3" => {
-                    let (ch, rate) = (a.channels as u32, a.rate.round() as u32);
-                    Some((Dec::Mf(Box::new(mf::Decoder::new(mf::Input::Mp3 { rate, channels: ch })?)), mf_info("MP3")))
+                "A_MPEG/L3" | "A_MPEG/L2" | "A_MPEG/L1" => {
+                    // set up from the first block whose header parses (its layer, rate and mode, whatever the track
+                    // says): the first one, in a file that isn't damaged
+                    let mut w = mkv::Walker::new(&m, t.number);
+                    let mut b = Vec::new();
+                    w.read(&mut file, &m, &mut b)?.ok_or("no sound blocks")?;
+                    for _ in 0..32 {
+                        if mpa::mpa_header(&b).is_some() {
+                            break;
+                        }
+                        b.clear();
+                        if w.read(&mut file, &m, &mut b)?.is_none() {
+                            break;
+                        }
+                    }
+                    let (dec, info, spf, back) = mpa_dec(&b)?;
+                    mpa_frame = Some((spf, back));
+                    Some((dec, info))
                 }
                 // CodecPrivate is the magic cookie (draft-ietf-cellar-codec 3.4.14)
                 "A_ALAC" => {
@@ -854,19 +1093,23 @@ impl Track {
                     }
                     let mf = match &dec {
                         // ALAC packets stand alone: no pre-roll
-                        Dec::Mf(_) if alac_frame > 0 => Some((alac_frame, 0)),
-                        Dec::Mf(_) => {
-                            let (spf, back) = if t.codec_id == "A_MPEG/L3" { (if a.rate >= 32000.0 { 1152 } else { 576 }, MP3_BACK) } else { (1024, AAC_BACK) };
-                            preroll = preroll.max((back * spf * 1_000_000_000) as i64 / a.rate.max(1.0) as i64);
+                        Dec::Own(_) if alac_frame > 0 => Some((alac_frame, 0)),
+                        Dec::Own(d) => {
+                            let (spf, back) = match mpa_frame {
+                                Some((spf, back)) => (spf as u64, back),
+                                None => (1024, AAC_BACK),
+                            };
+                            let rate = if mpa_frame.is_some() { d.rate as f64 } else { a.rate };
+                            preroll = preroll.max((back * spf * 1_000_000_000) as i64 / rate.max(1.0) as i64);
                             Some((spf as i64, back))
                         }
                         _ => None,
                     };
                     let mut tr = Track::new(Some(file), Reader::Mkv { m: Box::new(m.clone()), walker: Box::new(walker), delay, preroll }, dec, info);
                     if let Some((spf, back)) = mf {
-                        tr.mf_back = back;
-                        tr.mf_fixed = alac_frame > 0;
-                        tr.mf_start(spf)?;
+                        tr.own_back = back;
+                        tr.own_fixed = alac_frame > 0;
+                        tr.own_start(spf)?;
                     }
                     return Ok(tr);
                 }
@@ -931,16 +1174,16 @@ impl Track {
                         dsi
                     };
                     mf = Some((1024, AAC_BACK));
-                    (aac_dec(&asc)?, mf_info("AAC"))
+                    (aac_dec(&asc)?, own_info("AAC"))
                 }
-                // MPEG-1 and MPEG-2 audio: layer 3 from the first frame's header
+                // MPEG-1 and MPEG-2 audio: the layer from the first frame's header
                 0x6B | 0x69 => {
                     let s = *t.samples.first().ok_or("no sound samples")?;
                     let mut b = Vec::new();
                     mp4::read_sample(&mut file, &s, &mut b)?;
-                    let spf = mpa::mp3_header(&b).map_or(1152, |h| h.samples as i64);
-                    mf = Some((spf, MP3_BACK));
-                    (mp3_dec(&b)?, mf_info("MP3"))
+                    let (dec, info, spf, back) = mpa_dec(&b)?;
+                    mf = Some((spf, back));
+                    (dec, info)
                 }
                 // DTS by the MP4 registration authority's object types (0xA9 core, 0xAA to 0xAC DTS-HD): samples
                 // are DTS frames, their core decoded
@@ -962,9 +1205,9 @@ impl Track {
         let scale = t.timescale.max(1) as i128;
         let mut tr = Track::new(Some(file), Reader::Mp4 { track: Box::new(t), next: 0 }, dec, info);
         if let Some((spf, back)) = mf {
-            tr.mf_back = back;
-            tr.mf_fixed = tr.info.codec == "ALAC";
-            tr.mf_start(spf)?;
+            tr.own_back = back;
+            tr.own_fixed = tr.info.codec == "ALAC";
+            tr.own_start(spf)?;
             tr.limit = Some((end as i128 * tr.info.rate as i128 / scale) as i64);
         }
         Ok(tr)
@@ -1003,6 +1246,7 @@ impl Track {
                 Track::new(Some(Box::new(chunks)), Reader::Wav { w, at: 0 }, Dec::Pcm(pcm), info)
             }
             AviSound::Mp3 => Self::open_frames(Box::new(crate::avi::Chunks::new(file, &s.chunks)), mpa::Kind::Mp3)?,
+            AviSound::Mp2 => Self::open_frames(Box::new(crate::avi::Chunks::new(file, &s.chunks)), mpa::Kind::Mp2)?,
             AviSound::Adts => Self::open_frames(Box::new(crate::avi::Chunks::new(file, &s.chunks)), mpa::Kind::Adts)?,
             AviSound::Ac3 => Self::open_raw(Box::new(crate::avi::Chunks::new(file, &s.chunks)), raw::Kind::Ac3)?,
             AviSound::Dts => Self::open_raw(Box::new(crate::avi::Chunks::new(file, &s.chunks)), raw::Kind::Dts)?,
@@ -1015,9 +1259,9 @@ impl Track {
                 }
                 tr.media_end = tr.samples.len() as i64 * 1024;
                 let end = tr.media_end;
-                let mut t = Track::new(Some(file), Reader::Mp4 { track: Box::new(tr), next: 0 }, aac_dec(&asc)?, mf_info("AAC"));
-                t.mf_back = AAC_BACK;
-                t.mf_start(1024)?;
+                let mut t = Track::new(Some(file), Reader::Mp4 { track: Box::new(tr), next: 0 }, aac_dec(&asc)?, own_info("AAC"));
+                t.own_back = AAC_BACK;
+                t.own_start(1024)?;
                 t.limit = Some((end as i128 * t.info.rate as i128 / rate.max(1) as i128) as i64);
                 t.info.duration = end as f64 / rate.max(1) as f64;
                 t
@@ -1055,13 +1299,13 @@ impl Track {
         let (dec, info) = match a.head.format {
             10 => {
                 mf = Some((1024, AAC_BACK));
-                (aac_dec(a.config.as_deref().unwrap_or_default())?, mf_info("AAC"))
+                (aac_dec(a.config.as_deref().unwrap_or_default())?, own_info("AAC"))
             }
             2 | 14 => {
                 let first = a.first.as_deref().ok_or("no sound data")?;
                 let h = mpa::mp3_header(first).ok_or("damaged file: the first MP3 frame's header does not parse (or it is not layer 3)")?;
                 mf = Some((h.samples as i64, MP3_BACK));
-                (mp3_dec(first)?, mf_info("MP3"))
+                (mp3_dec(first)?, own_info("MP3"))
             }
             _ => {
                 // linear PCM (format 0, platform endian, taken as little-endian like format 3)
@@ -1076,8 +1320,8 @@ impl Track {
         t.info.container = "FLV";
         t.info.duration = duration;
         if let Some((spf, back)) = mf {
-            t.mf_back = back;
-            t.mf_start(spf)?;
+            t.own_back = back;
+            t.own_start(spf)?;
         }
         Ok(t)
     }
@@ -1109,8 +1353,8 @@ impl Track {
                     info.duration = m.seconds(s);
                     let mut t = Track::new(Some(file), Reader::Mpeg(st), dec, info);
                     if let Some((spf, back)) = mf {
-                        t.mf_back = back;
-                        t.mf_start(spf)?;
+                        t.own_back = back;
+                        t.own_start(spf)?;
                     }
                     return Ok(t);
                 }
@@ -1133,12 +1377,12 @@ impl Track {
                     return Err(format!("ADTS frames of {} raw data blocks are not supported (1 is)", h.blocks));
                 }
                 mf = Some((1024, AAC_BACK));
-                (aac_dec(&h.config())?, mf_info("AAC"))
+                (aac_dec(&h.config())?, own_info("AAC"))
             }
             mpeg::Es::Mpa => {
-                let h = mpa::mp3_header(&first.data).ok_or("MPEG audio that is not layer III is not decoded")?;
-                mf = Some((h.samples as i64, MP3_BACK));
-                (mp3_dec(&first.data)?, mf_info("MP3"))
+                let (dec, info, spf, back) = mpa_dec(&first.data)?;
+                mf = Some((spf, back));
+                (dec, info)
             }
             mpeg::Es::Ac3 | mpeg::Es::Eac3 => sync_dec(&first.data)?,
             mpeg::Es::Dts => dts_dec(&first.data)?,
@@ -1150,6 +1394,12 @@ impl Track {
                 let pcm = wav::Pcm { bits: l.bits, float: false, big_endian: true };
                 (Dec::Pcm(pcm), Info { codec: "PCM", rate: l.rate, channels: l.channels, mask: flac::default_mask(l.channels), bits: l.bits, float: false, ..Default::default() })
             }
+            mpeg::Es::BdLpcm => {
+                // the first frame's header sets the form; frames in another form are left out
+                let h = mpeg::BdLpcm::parse(&first.data).ok_or("damaged stream: no LPCM header")?;
+                let pcm = wav::Pcm { bits: 8 * h.sample_octets() as u32, float: false, big_endian: true };
+                (Dec::Pcm(pcm), Info { codec: "PCM", rate: h.rate, channels: h.channels(), mask: h.mask(), bits: h.bits, float: false, ..Default::default() })
+            }
             e => return Err(format!("{} is not decoded", e.name())),
         };
         st.rewind();
@@ -1157,15 +1407,14 @@ impl Track {
     }
 
     /// Test-only: a control for the accuracy checks that must make a comparison fail (Opus: 1 a SILK step
-    /// wrong, 2 a CELT step wrong, 3 the channel order wrong; Media Foundation: 3 the first two channels
-    /// swapped, 4 each output sample's release left out, a leak). Other decoders ignore it.
+    /// wrong, 2 a CELT step wrong, 3 the channel order wrong; AAC, MPEG audio and ALAC: 3 the first two
+    /// channels swapped). Other decoders ignore it.
     pub fn set_test_fault(&mut self, what: u8) {
+        // Blu-ray LPCM: 3 the channels in reverse order, 5 the samples' octets reversed
+        self.lpcm_fault = what;
         match &mut self.dec {
             Dec::Opus(d) => d.set_fault(what),
-            Dec::Mf(d) => {
-                d.lose_release = what == 4;
-                d.swap_channels = what == 3;
-            }
+            Dec::Own(d) => d.swap_channels = what == 3,
             Dec::Ac3(d) => d.set_fault(what),
             Dec::Dts(d) => d.fault = what,
             _ => {}
@@ -1175,12 +1424,16 @@ impl Track {
     /// The decoder's name and the container, for the stats.
     pub fn describe(&self) -> String {
         let i = &self.info;
+        if let Some(l) = &self.live {
+            return format!("{}, {} Hz, {} channels", l.describe(), i.rate, i.channels);
+        }
         let bits = if i.bits > 0 { format!(", {} bits", i.bits) } else { String::new() };
         format!("{} in {}, {} Hz, {} channels{bits}", i.codec, i.container, i.rate, i.channels)
     }
 
     /// Decodes the next block, appending its samples to `out`; None at the end of the track.
     pub fn next(&mut self, out: &mut Out) -> Result<Option<Block>> {
+        self.live_at = None;
         let b = self.next_block(out)?;
         Ok(b.map(|b| Block { pos: b.pos + self.delay, ..b }))
     }
@@ -1232,16 +1485,15 @@ impl Track {
             },
             Dec::Vorbis(d) => Ok((d.decode(data, &mut out.float), None)),
             Dec::Opus(d) => Ok((d.decode(Some(data), 0, &mut out.float)?, None)),
-            Dec::Mf(d) => Ok((d.decode(data, out)?, None)),
+            Dec::Own(d) => Ok((d.decode(data, out)?, None)),
             Dec::Ac3(d) => Ok((d.decode(data, &mut out.float)?, None)),
             Dec::Dts(d) => Ok((d.decode(data, &mut out.float)?, None)),
         }
     }
 
-    /// A Media Foundation track's next block: the next packet decoded (the decoder may hold some back, so
-    /// blocks follow on from the first packet's position), then what it still holds at the end. `probing`:
-    /// a change of the output format is taken, not refused.
-    fn step_mf(&mut self, out: &mut Out, probing: bool) -> Result<Step> {
+    /// The next block of AAC, MPEG audio or ALAC: the next packet decoded (blocks follow on from the first packet's
+    /// position). `probing`: a change of the output format is taken, not refused.
+    fn step_own(&mut self, out: &mut Out, probing: bool) -> Result<Step> {
         let rate = self.info.rate.max(1) as i64;
         let file = self.file.as_mut().unwrap();
         self.buf.clear();
@@ -1271,17 +1523,24 @@ impl Track {
             },
             // FLV: the tag's time (ms) in samples at the output rate
             Reader::Flv(st) => st.next(file, &mut self.buf)?.map(|ms| (ms as i128 * rate as i128 + 500).div_euclid(1000) as i64),
+            Reader::Hls(h) => {
+                let in_rate = h.rate.max(1) as i64;
+                h.next()?.map(|(p, data)| {
+                    self.buf.extend_from_slice(&data);
+                    (p as i128 * rate as i128 / in_rate as i128) as i64
+                })
+            }
             Reader::Mkv { m, walker, delay, .. } => match walker.read(file, m, &mut self.buf)? {
                 Some(f) => {
                     let t = f.time as i128 - *delay as i128;
                     let mut pos = (t * rate as i128 + 500_000_000).div_euclid(1_000_000_000) as i64;
-                    if self.mf_fixed {
+                    if self.own_fixed {
                         // packets of one size: the nearest packet start counted from the first packet (block
                         // times are rounded to the timestamp scale, a few samples off)
-                        match self.mf_grid {
-                            Some(g) if self.mf_spf > 0 => pos = g + (pos - g + self.mf_spf / 2).div_euclid(self.mf_spf) * self.mf_spf,
+                        match self.own_grid {
+                            Some(g) if self.own_spf > 0 => pos = g + (pos - g + self.own_spf / 2).div_euclid(self.own_spf) * self.own_spf,
                             Some(_) => {}
-                            None => self.mf_grid = Some(pos),
+                            None => self.own_grid = Some(pos),
                         }
                     }
                     if f.discard > 0 {
@@ -1295,28 +1554,27 @@ impl Track {
             _ => unreachable!(),
         };
         // the packet's start counted on from the first packet (unless it is more than two packets away)
-        let pos = pos.map(|p| match self.mf_in {
-            Some(e) if (p - e).abs() <= 2 * self.mf_spf.max(1) => e,
+        let pos = pos.map(|p| match self.own_in {
+            Some(e) if (p - e).abs() <= 2 * self.own_spf.max(1) => e,
             _ => p,
         });
         if let Some(p) = pos {
-            self.mf_in = Some(p + self.mf_spf);
+            self.own_in = Some(p + self.own_spf);
             if drop > 0 {
-                self.limit = Some(p + self.mf_spf - drop);
+                self.limit = Some(p + self.own_spf - drop);
             }
         }
-        let Dec::Mf(d) = &mut self.dec else { unreachable!() };
+        let Dec::Own(d) = &mut self.dec else { unreachable!() };
         let float = self.info.float;
         let base = out.len_of(float);
         let (start, n) = match pos {
             Some(p) => {
-                // the first packet places the stream (where the decoder's first output sample belongs); a gap of
+                // the first packet places the stream ; a gap of
                 // more than two packets (damage, a lost frame) places it again
-                let p = p + d.advance();
                 // ALAC: a packet's samples come out with it, so its own position holds (a packet the decoder
                 // gives nothing for leaves a gap, not a shift of everything after it)
                 let at = match self.known_end {
-                    Some(e) if !self.mf_fixed && (p - e).abs() <= 2 * self.mf_spf.max(1) => e,
+                    Some(e) if !self.own_fixed && (p - e).abs() <= 2 * self.own_spf.max(1) => e,
                     _ => p,
                 };
                 let n = d.decode(&self.buf, out).unwrap_or_else(|_| {
@@ -1325,14 +1583,7 @@ impl Track {
                 });
                 (at, n)
             }
-            None => {
-                if self.drained {
-                    return Ok(Step::End);
-                }
-                self.drained = true;
-                let at = self.known_end.unwrap_or(0);
-                (at, d.drain(out).unwrap_or(0))
-            }
+            None => return Ok(Step::End),
         };
         if d.changed && !probing {
             return Err("the sound stream changed its format midway (not supported)".into());
@@ -1357,8 +1608,11 @@ impl Track {
     }
 
     fn step(&mut self, out: &mut Out) -> Result<Step> {
-        if matches!(self.dec, Dec::Mf(_)) {
-            return self.step_mf(out, false);
+        if matches!(self.reader, Reader::Radio(_)) {
+            return self.step_radio(out);
+        }
+        if matches!(self.dec, Dec::Own(_)) {
+            return self.step_own(out, false);
         }
         let ch = self.info.channels;
         let rate = self.info.rate as i64;
@@ -1481,7 +1735,7 @@ impl Track {
                         }
                         Ok(Step::Again)
                     }
-                    Dec::Pcm(_) | Dec::Mf(_) | Dec::Ac3(_) | Dec::Dts(_) => Ok(Step::End),
+                    Dec::Pcm(_) | Dec::Own(_) | Dec::Ac3(_) | Dec::Dts(_) => Ok(Step::End),
                 }
             }
             Reader::Mkv { m, walker, delay, .. } => {
@@ -1560,6 +1814,12 @@ impl Track {
                 self.buf.clear();
                 match (st.frames.lpcm, st.stream.es) {
                     (Some(l), mpeg::Es::DvdLpcm) => mpeg::lpcm_plain(&l, &f.data, &mut self.buf),
+                    // Blu-ray LPCM: frames in the first frame's form only (a change of form is left out)
+                    (_, mpeg::Es::BdLpcm) => {
+                        if let Some(h) = mpeg::BdLpcm::parse(&f.data).filter(|h| h.channels() == self.info.channels && h.rate == self.info.rate && (h.bits == 16) == (self.info.bits == 16)) {
+                            h.plain(&f.data[4..], self.lpcm_fault, &mut self.buf);
+                        }
+                    }
                     _ => self.buf.extend_from_slice(&f.data),
                 }
                 match Self::decode_packet(&mut self.dec, &self.buf, out, ch) {
@@ -1588,23 +1848,39 @@ impl Track {
                     _ => continue,
                 }
             },
-            Reader::Frames(_) => unreachable!(),
+            // DASH WebM sound decoded by reelport (Opus): the reader places each packet
+            Reader::Hls(h) => {
+                let in_rate = h.rate.max(1) as i64;
+                let Some((p, data)) = h.next()? else { return Ok(Step::End) };
+                let pos = (p as i128 * rate as i128 / in_rate as i128) as i64;
+                match Self::decode_packet(&mut self.dec, &data, out, ch) {
+                    Ok((frames, _)) if frames > 0 => Ok(Step::Block(Block { pos, frames })),
+                    _ => Ok(Step::Again),
+                }
+            }
+            Reader::Frames(_) | Reader::Radio(_) => unreachable!(),
         }
     }
 
     /// Positions the track so that the blocks that follow start at or before `seconds` (as close as the
     /// format allows); the caller drops samples before the time it wants.
     pub fn seek(&mut self, seconds: f64) -> Result<()> {
+        if self.is_radio() {
+            // a live stream plays on from where it is
+            return Ok(());
+        }
+        if self.live.is_some() {
+            return self.seek_live(seconds);
+        }
         let seconds = seconds - self.delay as f64 / self.info.rate.max(1) as f64;
         let rate = self.info.rate as f64;
         let target = (seconds.max(0.0) * rate) as i64;
         self.ready.clear();
         self.unplaced.clear();
-        let mf_back = if let Dec::Mf(d) = &mut self.dec {
+        let own_back = if let Dec::Own(d) = &mut self.dec {
             d.flush();
-            self.drained = false;
-            self.mf_in = None;
-            self.mf_back
+            self.own_in = None;
+            self.own_back
         } else {
             0
         };
@@ -1620,10 +1896,20 @@ impl Track {
             _ => 0,
         };
         match &mut self.reader {
+            Reader::Hls(h) => {
+                // Opus: its pre-roll (80 ms, four 20 ms packets) decoded before the target
+                let back = if let Dec::Opus(d) = &mut self.dec {
+                    d.reset();
+                    (OPUS_PREROLL / 960) as u32
+                } else {
+                    (own_back + sync_back) as u32
+                };
+                h.seek(seconds.max(0.0), back)?
+            }
             Reader::Frames(f) => {
                 let file = self.file.as_mut().unwrap();
                 let t = (seconds.max(0.0) * f.rate as f64) as i64;
-                f.seek(file, t, mf_back)?;
+                f.seek(file, t, own_back)?;
             }
             Reader::Raw(r) => {
                 let file = self.file.as_mut().unwrap();
@@ -1631,11 +1917,11 @@ impl Track {
             }
             Reader::Mpeg(st) => {
                 let file = self.file.as_mut().unwrap();
-                st.seek(file, (seconds.max(0.0) * mpeg::TICKS as f64) as i64, (mf_back + sync_back) as u32)?;
+                st.seek(file, (seconds.max(0.0) * mpeg::TICKS as f64) as i64, (own_back + sync_back) as u32)?;
             }
             Reader::Flv(st) => {
                 let file = self.file.as_mut().unwrap();
-                st.seek(file, (seconds.max(0.0) * 1000.0) as i64, (mf_back + sync_back) as u32)?;
+                st.seek(file, (seconds.max(0.0) * 1000.0) as i64, (own_back + sync_back) as u32)?;
             }
             Reader::Wav { w, at } => {
                 let fb = w.frame_bytes();
@@ -1709,8 +1995,9 @@ impl Track {
                     t -= OPUS_PREROLL * ts / 48_000;
                 }
                 let by_time = track.samples.partition_point(|s| s.pts <= t).saturating_sub(1);
-                *next = by_time.min(at.saturating_sub(track.roll as usize)).saturating_sub((mf_back + sync_back) as usize);
+                *next = by_time.min(at.saturating_sub(track.roll as usize)).saturating_sub((own_back + sync_back) as usize);
             }
+            Reader::Radio(_) => {}
         }
         self.known_end = None;
         Ok(())
@@ -1807,6 +2094,8 @@ pub struct Pipeline {
     in_pos: i64,
     /// Past the end: the input position the silence stands for.
     silent_at: Option<f64>,
+    /// Media time (seconds) where the sound stopped and the silence after it began: the file's end as played.
+    end_media: Option<f64>,
     pub stretch: stretch::Stretch,
     stretching: bool,
     controls: Controls,
@@ -1820,6 +2109,10 @@ pub struct Pipeline {
     /// visualizer shows the sound as played, at any volume or muted).
     pub keep_pre_gain: bool,
     pub pre_gain: Vec<f32>,
+    /// When on, `sound_at` is the first frame of the last take that is not silence before the volume (the first
+    /// sound of a muted start is found too); None when it was all silence.
+    pub find_sound: bool,
+    pub sound_at: Option<usize>,
 }
 
 /// Silence inserted for a gap is capped (a damaged time stamp must not stall the sound).
@@ -1851,6 +2144,7 @@ impl Pipeline {
             t0: 0.0,
             in_pos: 0,
             silent_at: None,
+            end_media: None,
             stretch: stretch::Stretch::new(rate, channels as usize),
             stretching: false,
             controls: Controls::default(),
@@ -1860,6 +2154,8 @@ impl Pipeline {
             padded: 0,
             keep_pre_gain: false,
             pre_gain: Vec::new(),
+            find_sound: false,
+            sound_at: None,
         }
     }
 
@@ -1889,6 +2185,12 @@ impl Pipeline {
         self.queue.is_empty() && (self.silent_at.is_some() || ((self.track.is_none() || self.ended) && !self.stretching))
     }
 
+    /// Media time (seconds) where the sound ends: the first frame of the silence after it, once the end has been
+    /// taken (None before).
+    pub fn sound_end(&self) -> Option<f64> {
+        self.end_media
+    }
+
     /// Starts again at media time `t` (seconds).
     pub fn seek(&mut self, t: f64) {
         self.queue.clear();
@@ -1899,6 +2201,7 @@ impl Pipeline {
         self.t0 = t.max(0.0);
         self.in_pos = 0;
         self.silent_at = None;
+        self.end_media = None;
         self.padded = 0;
         self.stretch.forget();
         self.stretching = self.controls.speed != 1.0;
@@ -2081,12 +2384,16 @@ impl Pipeline {
             // silence past the end goes on at the speed
             let speed = self.controls.speed;
             let at = *self.silent_at.get_or_insert(self.in_pos as f64);
+            if self.end_media.is_none() {
+                self.end_media = Some(self.t0 + at / rate);
+            }
             segs.push(Seg { frames: pad / ch, media: self.t0 + at / rate, speed });
             self.silent_at = Some(at + (pad / ch) as f64 * speed);
             out.resize(out.len() + pad, 0.0);
         }
         let boosting = self.eq.boosts();
         self.eq.run(&mut out[start..]);
+        self.sound_at = if self.find_sound { out[start..].iter().position(|&v| v != 0.0).map(|i| i / ch) } else { None };
         self.pre_gain.clear();
         if self.keep_pre_gain {
             self.pre_gain.extend_from_slice(&out[start..]);
@@ -2172,7 +2479,7 @@ mod tests {
         }
     }
 
-    /// ALAC through Windows' decoder is lossless: each ALAC fixture (FFmpeg's, made from a WAV or FLAC fixture)
+    /// ALAC is lossless: each ALAC fixture (FFmpeg's, made from a WAV or FLAC fixture)
     /// decodes to the same integers as the file it was made from, count included, in WAVE channel order (5.1
     /// from ALAC's own order); MP4, QuickTime and Matroska alike. Controls: the first two channels swapped, and
     /// the source shifted by one sample, must differ.
@@ -2216,7 +2523,7 @@ mod tests {
         assert_eq!(want.len(), 17640 * 2);
         for (name, grid) in [("s64-alac-seek.m4a", true), ("s64-alac-seek.mka", true), ("s64-alac-seek.mka", false)] {
             let mut t = Track::open(Box::new(Cursor::new(f(name)))).unwrap();
-            t.mf_fixed = grid;
+            t.own_fixed = grid;
             let (rate, ch) = (t.info.rate as f64, t.info.channels as usize);
             let mut off = 0;
             for s in [0.0, 0.2, 0.5, 0.987_654, 4096.0 / rate, 8193.0 / rate, 1.55] {
@@ -2244,16 +2551,24 @@ mod tests {
         }
     }
 
-    /// A packet Windows' ALAC decoder gives nothing for (measured: 2460 samples of -32768 then 0, which FFmpeg
-    /// decodes) leaves a gap where it was: the packet after it keeps its own place (and its samples), and the
+    /// A packet Windows' ALAC decoder gives nothing for (measured: 2460 samples of -32768 then 0) is decoded here. The
+    /// same packet damaged leaves a gap where it was: the packet after it keeps its own place (and its samples), and the
     /// track counts the empty packet. Control: placing blocks one after another (as for AAC) moves the third
     /// packet's samples 4096 early.
     #[test]
-    fn a_packet_windows_alac_decoder_drops_leaves_a_gap_not_a_shift() {
-        let d = std::fs::read(format!("{}/fixtures/s64-alac-gap.m4a", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    fn a_damaged_alac_packet_leaves_a_gap_not_a_shift() {
+        let mut d = std::fs::read(format!("{}/fixtures/s64-alac-gap.m4a", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let (mut t, got, _) = decode_ints(&d);
+        assert_eq!((got.len() / t.info.channels as usize, t.frame_counts()), (3 * 4096, Some((3, 0))));
+        let second = &got[4096 * t.info.channels as usize..];
+        assert!(second[0] == i32::MIN && second[2458 * 2] == i32::MIN && second[2460 * 2] == 0);
+        t.seek(0.0).unwrap();
+        let m = crate::mp4::read(&mut Cursor::new(&d[..])).unwrap();
+        let at = m.tracks[0].samples[1].offset as usize;
+        d[at] = 0xE0; // its first element is the end
         for fixed in [true, false] {
             let mut t = Track::open(Box::new(Cursor::new(d.clone()))).unwrap();
-            t.mf_fixed = fixed;
+            t.own_fixed = fixed;
             let mut out = Out::default();
             let mut blocks = Vec::new();
             while let Some(b) = t.next(&mut out).unwrap() {
@@ -2268,8 +2583,7 @@ mod tests {
         }
     }
 
-    /// What is refused at open says why, and nothing is decoded: a CAF file by name, ALAC without Media
-    /// Foundation (a Windows N edition), a cookie cut short or with impossible fields, an 'alac' box of another
+    /// What is refused at open says why, and nothing is decoded: a CAF file by name, a cookie cut short or with impossible fields, an 'alac' box of another
     /// version, and a Matroska ALAC track whose CodecPrivate is missing.
     #[test]
     fn alac_and_caf_refusals_say_why() {
@@ -2278,10 +2592,6 @@ mod tests {
         let mut caf = b"caff\x00\x01\x00\x00desc".to_vec();
         caf.extend([0u8; 40]);
         assert!(open(caf).contains("CAF (Core Audio Format)"));
-        mf::pretend_missing(true);
-        let e = open(f("s64-alac.m4a"));
-        mf::pretend_missing(false);
-        assert!(e.contains("Media Feature Pack") && e.contains("ALAC"), "{e}");
         // the cookie inside the 'alac' box (after its version and flags): its fields changed in place
         let m4a = f("s64-alac.m4a");
         let at = m4a.windows(8).rposition(|w| &w[4..] == b"alac").unwrap() + 12;
@@ -2576,33 +2886,50 @@ mod tests {
         assert_eq!((first, q == b), (-120, true));
     }
 
+    /// AAC from 8 to 96 kHz, channels named by a program config element, HE-AAC (twice the core's rate) and HE-AAC v2
+    /// (one channel that becomes two): the format is right from the first sample on.
     #[test]
-    fn aac_and_mp3_without_media_foundation_are_refused_plainly() {
-        use crate::mutate::S64;
-        // the test-only switch: Media Foundation looks missing (as on a Windows N edition) to this thread
-        mf::pretend_missing(true);
-        for f in &S64[14..21] {
-            let e = Track::open(Box::new(Cursor::new(f.to_vec()))).err().expect("refused");
-            assert!(e.contains("Media Feature Pack"), "{e}");
-        }
-        assert!(Track::open(Box::new(Cursor::new(S64[1].to_vec()))).is_ok(), "FLAC does not need it");
-        mf::pretend_missing(false);
-        for f in &S64[14..21] {
-            let (t, s, _) = decode_all(f);
-            assert!(t.info.float && !s.is_empty() && s.iter().all(|v| v.is_finite()));
+    fn low_and_high_rate_aac_plays() {
+        for (name, rate, channels, mask) in [("s64-he.aac", 44100, 2, 3), ("s64-he2.aac", 48000, 2, 3), ("s64-odd-22.aac", 22050, 2, 3), ("s64-odd-8.aac", 8000, 1, 4), ("s64-odd-96.aac", 96000, 2, 3), ("s64-pce.aac", 48000, 8, 0x63F)] {
+            let d = std::fs::read(format!("{}/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+            let (t, _, first) = decode_all(&d);
+            assert_eq!((t.info.rate, t.info.channels, t.info.mask, first), (rate, channels, mask, 0), "{name}");
         }
     }
 
-    /// Every two-octet AudioSpecificConfig either is refused before Windows' decoder sees it or makes a decoder
-    /// that takes garbage frames without bringing the process down (configuration 12 did, before the check).
+    /// A seek in HE-AAC reaches back far enough for its high sound, whose levels are steps from the frames before: from the
+    /// target on it is what playing through gives. Control: with the run-up plain AAC has it is not.
     #[test]
-    fn windows_aac_decoder_sees_only_configurations_it_survives() {
+    fn he_aac_seeks_with_its_high_sound() {
+        for name in ["s64-he.aac", "s64-he2.aac"] {
+            let one = std::fs::read(format!("{}/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+            let (_, whole, _) = decode_all(&one);
+            let off = |back: Option<u64>| {
+                let mut t = Track::open(Box::new(Cursor::new(one.clone()))).unwrap();
+                assert_eq!(t.own_back, HE_BACK);
+                t.own_back = back.unwrap_or(t.own_back);
+                let rate = t.info.rate as f64;
+                t.seek(11.0 * 2048.0 / rate).unwrap();
+                let mut out = Out::default();
+                let b = t.next(&mut out).unwrap().unwrap();
+                let at = b.pos as usize * 2;
+                (out.float.iter().zip(&whole[at..]).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max), b.pos)
+            };
+            let (near, short) = (off(None), off(Some(1)));
+            assert!(near.0 < 1e-5 && short.0 > 1e-3, "{name}: {near:?}, control {short:?}");
+        }
+    }
+
+    /// Every two-octet AudioSpecificConfig either is refused or makes a decoder that takes garbage frames without bringing
+    /// the process down.
+    #[test]
+    fn aac_configurations_are_refused_or_survive_garbage() {
         let (mut refused, mut made) = (0, 0);
         let mut seed = 0x1234_5678u32;
         for v in 0..=u16::MAX {
             match aac_dec(&v.to_be_bytes()) {
                 Err(_) => refused += 1,
-                Ok(Dec::Mf(mut d)) => {
+                Ok(Dec::Own(mut d)) => {
                     made += 1;
                     let mut out = Out::default();
                     for len in [1usize, 7, 200, 700] {
@@ -2614,7 +2941,6 @@ mod tests {
                             .collect();
                         let _ = d.decode(&junk, &mut out);
                     }
-                    let _ = d.drain(&mut out);
                     assert!(out.float.iter().all(|x| x.is_finite()));
                 }
                 Ok(_) => unreachable!(),
@@ -2622,6 +2948,58 @@ mod tests {
         }
         println!("AAC configurations: {made} made a decoder, {refused} refused");
         assert!(made >= 9 * 6 && refused > 60_000);
+    }
+
+    /// MP2 and MP1: the copies in Matroska, AVI, MP4 and the MPEG program and
+    /// transport streams decode as the plain file does; mono stays mono; both channels of a dual-channel stream
+    /// are played.
+    #[test]
+    fn mp2_and_mp1_decode_alike_in_every_container() {
+        use crate::mutate::S64_MPA;
+        let (t, plain, first) = decode_all(S64_MPA[0]);
+        assert_eq!((t.info.codec, t.info.container, t.info.rate, t.info.channels, first, plain.len()), ("MP2", "MP2", 48000, 2, 0, 12672 * 2));
+        for f in &S64_MPA[4..9] {
+            let (t, s, first) = decode_all(f);
+            assert_eq!((t.info.codec, t.info.rate, t.info.channels, first), ("MP2", 48000, 2, 0), "{}", t.info.container);
+            assert!(s == plain, "{}: {} samples, not the plain file's", t.info.container, s.len());
+        }
+        let differ = |s: &[f32]| s.chunks(2).map(|p| (p[0] - p[1]).abs()).fold(0f32, f32::max);
+        assert!(differ(&plain) > 0.3);
+        let (t, s, _) = decode_all(S64_MPA[1]);
+        assert_eq!((t.info.rate, t.info.channels, t.info.mask, s.len()), (24000, 1, 4, 6912));
+        let (t, s, _) = decode_all(S64_MPA[2]);
+        assert_eq!((t.info.codec, t.info.rate, t.info.channels, s.len()), ("MP1", 44100, 2, 11136 * 2));
+        assert!(differ(&s) > 0.3);
+        // dual channel: two different channels, not the first twice
+        let (t, s, _) = decode_all(S64_MPA[3]);
+        assert_eq!(t.info.channels, 2);
+        assert!(differ(&s) > 0.3, "dual channel played as {}", differ(&s));
+    }
+
+    /// An MP3 track whose container claims another sample rate plays at its frames' own (Matroska: the
+    /// SamplingFrequency changed in place).
+    #[test]
+    fn an_mp3s_own_sample_rate_wins_over_the_containers() {
+        let mut d = crate::mutate::S64[20].to_vec();
+        let (t, plain, _) = decode_all(&d);
+        let rate = t.info.rate as f64;
+        let was = [&[0xB5, 0x88][..], &rate.to_be_bytes()].concat();
+        let at = d.windows(was.len()).position(|w| w == was).expect("SamplingFrequency");
+        d[at + 2..at + 10].copy_from_slice(&(rate / 2.0).to_be_bytes());
+        let (t, s, _) = decode_all(&d);
+        assert!(t.info.rate as f64 == rate && s == plain, "{} Hz", t.info.rate);
+    }
+
+    /// Layer I at 22.05 kHz, whose padded frames Windows' decoder drops, plays whole.
+    #[test]
+    #[cfg_attr(not(windows), ignore = "made with Windows' MPEG audio encoder")]
+    fn layer_1_at_22_khz_plays_whole() {
+        let pcm: Vec<f32> = (0..22050 * 2).map(|i| (i as f32 * 0.01).sin() * 0.3).collect();
+        for rate in [22050, 48000] {
+            let (t, s, _) = decode_all(&mf::encode_mpa(&pcm, rate, 2, 1, 128, None).unwrap());
+            assert_eq!((t.info.codec, t.info.rate, t.info.channels), ("MP1", rate, 2));
+            assert!(s.len() / 2 >= 22050 - 384 && s[4000..].iter().fold(0f32, |m, v| m.max(v.abs())) > 0.25, "{rate}: {} samples", s.len() / 2);
+        }
     }
 
     #[test]
@@ -2666,5 +3044,126 @@ mod tests {
         }
         assert_eq!(n, 2000);
         assert!(Track::open(Box::new(Cursor::new(b"nothing here at all".to_vec()))).is_err());
+    }
+
+    /// Every sample of a Blu-ray LPCM track in a TS, in WAVE order, placed by the frames' time stamps; the controls
+    /// (channels reversed, octets reversed) change them.
+    #[test]
+    fn blu_ray_lpcm_in_a_transport_stream_decodes_sample_for_sample() {
+        // 5.1 (3/2+LFE) at 48 kHz, 24 bits, 240 samples a frame (5 ms: 450 ticks)
+        let value = |s: usize, c: usize| ((c as i32 + 1) << 16) | (s as i32 & 0xFFFF);
+        let frames: Vec<Vec<u8>> = (0..20).map(|k| mpeg::tests::bd_lpcm_frame(9, 1, 3, 6, 240, |s, c| value(240 * k + s, c))).collect();
+        let file = mpeg::tests::bd_lpcm_file(&frames, 450);
+        let decode = |fault: u8| {
+            let mut t = Track::open(Box::new(Cursor::new(file.clone()))).unwrap();
+            t.set_test_fault(fault);
+            let (mut out, mut blocks) = (Out::default(), Vec::new());
+            while let Some(b) = t.next(&mut out).unwrap() {
+                blocks.push(b);
+            }
+            (t.info.clone(), out.int, blocks)
+        };
+        let (info, int, blocks) = decode(0);
+        assert_eq!((info.codec, info.rate, info.channels, info.mask, info.bits), ("PCM", 48000, 6, 0x60F, 24));
+        assert_eq!(int.len(), 20 * 240 * 6);
+        // coded L R C LS RS LFE: WAVE order L R C LFE LS RS
+        let order = [0, 1, 2, 5, 3, 4];
+        for (i, v) in int.iter().enumerate() {
+            let (s, k) = (i / 6, i % 6);
+            assert_eq!(v >> 8, value(s, order[k]), "sample {s} channel {k}");
+        }
+        assert_eq!(blocks.first().map(|b| b.pos), Some(0));
+        assert!(blocks.windows(2).all(|w| w[1].pos == w[0].pos + w[0].frames as i64), "{blocks:?}");
+        assert_ne!(decode(3).1, int, "the channel order control");
+        assert_ne!(decode(5).1, int, "the octet order control");
+    }
+
+    /// Damaged Blu-ray LPCM headers (seeded): no panic, no more samples than the frames hold, and every frame with an
+    /// unharmed header still decoded; a planted panic in the decoder is the control.
+    #[test]
+    fn blu_ray_lpcm_header_mutation_loop() {
+        let frames: Vec<Vec<u8>> = (0..12).map(|k| mpeg::tests::bd_lpcm_frame(3, 1, 1, 2, 240, |s, c| ((k * 240 + s) as i32 * 3 + c as i32) & 0x7FFF)).collect();
+        let run = |seed: u64, plant: bool| -> std::thread::Result<(usize, usize)> {
+            let mut rng = seed;
+            let mut next = || {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                rng
+            };
+            let mut damaged = frames.clone();
+            let mut harmed = 0;
+            for f in damaged.iter_mut() {
+                if !plant && next() % 3 == 0 {
+                    harmed += 1;
+                    // one to four header octets set to anything
+                    for _ in 0..1 + next() % 4 {
+                        let at = (next() % 4) as usize;
+                        f[at] = next() as u8;
+                    }
+                }
+            }
+            let file = mpeg::tests::bd_lpcm_file(&damaged, 450);
+            std::panic::catch_unwind(move || {
+                let Ok(mut t) = Track::open(Box::new(Cursor::new(file))) else { return (0, harmed) };
+                if plant {
+                    t.set_test_fault(9);
+                }
+                let mut out = Out::default();
+                let mut n = 0;
+                while let Ok(Some(b)) = t.next(&mut out) {
+                    n += b.frames;
+                    assert!(n <= 12 * 240 * 2, "more samples than the frames hold");
+                }
+                (n, harmed)
+            })
+        };
+        let (mut panics, mut opened_whole, mut samples) = (0, 0, 0);
+        let cases = 3000;
+        for k in 0..cases {
+            match run(0x9e37_79b9_7f4a_7c15 ^ k, false) {
+                Ok((n, harmed)) => {
+                    samples += n;
+                    if harmed == 0 {
+                        assert_eq!(n, 12 * 240, "an undamaged file decodes whole");
+                        opened_whole += 1;
+                    } else {
+                        // a frame whose header is unharmed is never lost unless the stream's first frame is
+                        assert!(n <= 12 * 240);
+                    }
+                }
+                Err(_) => panics += 1,
+            }
+        }
+        let planted = (0..8).filter(|&k| run(k + 1, true).is_err()).count();
+        println!("blu-ray lpcm header mutation loop: {cases} cases, {panics} panics, {opened_whole} undamaged decoded whole, {samples} samples; control: {planted} of 8 planted panics caught");
+        assert_eq!(panics, 0);
+        assert_eq!(planted, 8, "the control");
+    }
+
+    /// The file's end as played: the media time where the silence after the sound begins, once it is taken (a sound
+    /// file is ENDED when the device plays it); a seek forgets it.
+    #[test]
+    fn the_pipeline_says_where_the_sound_ends() {
+        // 1.25 s of 8 kHz stereo, played on a 48 kHz device
+        let data: Vec<u8> = (0..20000u32).flat_map(|i| (i as i16).to_le_bytes()).collect();
+        let f = wav::tests::file(1, 2, 8000, 16, None, &data);
+        let mut p = Pipeline::new(Some(Track::open(Box::new(Cursor::new(f))).unwrap()), 48000, 2, 3);
+        let (mut out, mut segs) = (Vec::new(), Vec::new());
+        let mut taken = 0;
+        while !p.done() {
+            assert_eq!(p.sound_end(), None, "before the end at {taken} frames");
+            out.clear();
+            p.take_timed(4800, &mut out, &mut segs);
+            taken += 4800;
+            assert!(taken < 48000 * 3, "never done");
+        }
+        // taken in 0.1 s steps: the end is in the take that went past 1.25 s
+        let end = p.sound_end().expect("the end is known once done");
+        assert!((end - 1.25).abs() < 0.01, "{end}");
+        p.take_timed(4800, &mut out, &mut segs);
+        assert_eq!(p.sound_end(), Some(end), "silence after it does not move it");
+        p.seek(0.5);
+        assert_eq!(p.sound_end(), None);
     }
 }

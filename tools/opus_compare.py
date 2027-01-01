@@ -50,7 +50,7 @@ def compare(x, y, stereo=False, rate=48000):
     y = y.reshape(-1, nch)
     downsample = 48000 // rate
     ybands = {8000: 13, 12000: 15, 16000: 17, 24000: 19}.get(rate, NBANDS)
-    yfreqs = NFREQS // downsample
+    NFREQS // downsample
     if len(x) != len(y) * downsample:
         raise ValueError(f"sample counts do not match ({len(x)} != {len(y) * downsample})")
     if len(x) < WIN:

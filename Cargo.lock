@@ -4,8 +4,15 @@ version = 4
 
 [[package]]
 name = "reelport"
-version = "0.0.1"
+version = "0.1.0"
+dependencies = [
+ "typeport",
+]
 
 [[package]]
 name = "reelport-host"
-version = "0.0.1"
+version = "0.1.0"
+
+[[package]]
+name = "typeport"
+version = "0.1.0"

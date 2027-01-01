@@ -11,6 +11,7 @@ cbuffer Colour : register(b0) {
     float4 row_g;
     float4 row_b;
     float4 uv_map;  // texture coordinate = uv * uv_map.xy + uv_map.zw (the visible part of the coded picture)
+    float4 lit;     // x: how the numbers stand for light (light.hlsl); y, z: how far aside the colour samples are looked up
 };
 
 // The picture's turn for showing (the vertex shader's): picture uv = (dot(turn.xy, uv), dot(turn.zw, uv)) +
@@ -35,6 +36,6 @@ VsOut vs_main(uint id : SV_VertexID) {
 
 float4 ps_main(VsOut i) : SV_Target {
     float3 at = float3(i.uv * uv_map.xy + uv_map.zw, 0.0);
-    float4 v = float4(luma.Sample(linear_clamp, at), chroma.Sample(linear_clamp, at), 1.0);
-    return float4(saturate(float3(dot(row_r, v), dot(row_g, v), dot(row_b, v))), 1.0);
+    float4 v = float4(luma.Sample(linear_clamp, at), chroma.Sample(linear_clamp, at + float3(lit.yz, 0.0)), 1.0);
+    return float4(shown(float3(dot(row_r, v), dot(row_g, v), dot(row_b, v)), lit.x), 1.0);
 }

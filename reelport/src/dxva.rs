@@ -10,9 +10,13 @@
 //! one DXVA_Tile_AV1 per tile and the tiles' data (layouts from the dxva.h pages of Microsoft's documentation).
 //! VP9 (profiles 0 and 2) sends DXVA_PicParams_VP9 with the eight slots' surfaces and sizes, one
 //! DXVA_Slice_VPx_Short and the whole frame (Microsoft's "DirectX Video Acceleration Specification for VP8 and VP9").
+//! MPEG-2 (main profile, 4:2:0) sends DXVA 1's DXVA_PictureParameters, DXVA_QmatrixData and one DXVA_SliceInfo per
+//! slice with the slices as they are (the VLD mode: the accelerator parses the macroblocks; layouts from the dxva.h
+//! pages of the Windows driver documentation, the MPEG-2 bits of wBitstreamPCEelements from Microsoft's DXVA
+//! document for MPEG-1 and MPEG-2 VLD). Interlaced MPEG-2 is shown through `out` (deint.rs).
 
-use crate::h264::{Current, Picture, Ref, Sps, NO_SURFACE};
-use crate::{av1, hevc, vp9};
+use crate::h264::{Current, Picture, Ref, Sps};
+use crate::{av1, hevc, mpeg2, vp9};
 use crate::sys::*;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
@@ -31,8 +35,22 @@ pub const PIC_PARAMS_SIZE: usize = 1040;
 pub const QMATRIX_SIZE: usize = 224;
 pub const SLICE_SHORT_SIZE: usize = 10;
 
+/// D3D11_BOX: a region of a subresource (texels; front and back 0 and 1 for a 2D texture).
+#[repr(C)]
+#[allow(non_camel_case_types)]
+struct D3D11_BOX {
+    left: u32,
+    top: u32,
+    front: u32,
+    right: u32,
+    bottom: u32,
+    back: u32,
+}
+
 pub struct Decoder {
     vctx: Com,
+    /// The device's immediate context (copies between surfaces: `conceal`).
+    ctx: Com,
     decoder: Com,
     /// The NV12 texture array the pictures are decoded into (also sampled by the renderer).
     pub texture: Com,
@@ -49,6 +67,9 @@ pub struct Decoder {
     /// DXGI_FORMAT_NV12 (8 bits) or DXGI_FORMAT_P010 (10 bits in the high bits of 16).
     pub format: u32,
     pub label: String,
+    /// The pictures are shown from a texture of their own instead of the array (interlaced MPEG-2: deinterlaced
+    /// there by the video processor, or copied).
+    pub out: Option<Box<crate::deint::Out>>,
 }
 
 /// Picture size and DPB need of an SPS, compared to decide whether a decoder still fits.
@@ -76,6 +97,9 @@ pub const AV1_MAIN10: Profile = Profile { guid: AV1_VLD_PROFILE0, format: DXGI_F
 /// DXVA VPx document, 1.9.2).
 pub const VP9_PROFILE0: Profile = Profile { guid: VP9_VLD_PROFILE0, format: DXGI_FORMAT_NV12, name: "VP9 profile 0 VLD", raw: &[1] };
 pub const VP9_PROFILE2: Profile = Profile { guid: VP9_VLD_10BIT_PROFILE2, format: DXGI_FORMAT_P010, name: "VP9 profile 2 VLD", raw: &[1] };
+/// MPEG-2 main profile: the raw bitstream (ConfigBitstreamRaw 1, as Microsoft's DXVA document for MPEG-1 and
+/// MPEG-2 VLD sets it).
+pub const MPEG2: Profile = Profile { guid: MPEG2_VLD, format: DXGI_FORMAT_NV12, name: "MPEG-2 VLD", raw: &[1] };
 
 /// The decoder profiles the graphics card offers (for messages and tests).
 pub fn profiles(device: &Com) -> Result<Vec<GUID>, String> {
@@ -173,6 +197,7 @@ impl Decoder {
             let fmt = if p.format == DXGI_FORMAT_P010 { "P010" } else { "NV12" };
             Ok(Decoder {
                 vctx,
+                ctx: context.share(),
                 decoder,
                 texture,
                 views,
@@ -183,7 +208,8 @@ impl Decoder {
                 feedback: 0,
                 bits: Vec::new(),
                 format: p.format,
-                label: format!("D3D11VA {} on {adapter} (short slices, {surfaces} {fmt} surfaces sampled in place)", p.name),
+                label: format!("D3D11VA {} on {adapter} ({}, {surfaces} {fmt} surfaces sampled in place)", p.name, if p.guid == MPEG2_VLD { "raw bitstream" } else { "short slices" }),
+                out: None,
             })
         }
     }
@@ -213,6 +239,138 @@ impl Decoder {
         if let Some(r) = self.refs.get_mut(id as usize) {
             *r = r.saturating_sub(1);
         }
+    }
+
+    /// Copies the picture in surface `from` into surface `to` before a picture is decoded there: macroblocks no slice
+    /// covers (lost on the network) then show the picture nearest in time instead of whatever the surface last held
+    /// (FFmpeg's simplest concealment). A whole picture overwrites every macroblock, so nothing changes when nothing is
+    /// lost.
+    pub fn conceal(&self, from: u32, to: u32) {
+        let n = self.surfaces();
+        if from == to || from >= n || to >= n {
+            return;
+        }
+        // SAFETY: CopySubresourceRegion between two different array slices of the decoder's own texture (same format
+        // and size, so no box), on the context this render thread made
+        unsafe {
+            let copy: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, u32, u32, *mut c_void, u32, *const c_void) =
+                self.ctx.method(slot::CTX_COPY_SUBRESOURCE_REGION);
+            copy(self.ctx.0, self.texture.0, to, 0, 0, 0, self.texture.0, from, null());
+        }
+    }
+
+    /// Copies macroblock runs `runs` ([first, end) in raster order, `width_mbs` a row) of the picture in surface `from`
+    /// into surface `to` after a picture was decoded there: the H.264 decoder of some cards fills what no slice covered
+    /// with grey itself (an IDR picture that lost its first slice stays grey to the next keyframe), so what was lost is
+    /// put back from the nearest picture after decoding.
+    pub fn conceal_mbs(&self, from: u32, to: u32, runs: &[(u32, u32)], width_mbs: u32) {
+        let n = self.surfaces();
+        if from == to || from >= n || to >= n || width_mbs == 0 {
+            return;
+        }
+        let (cw, ch) = self.coded;
+        let mut boxes = Vec::new();
+        for &(a, b) in runs {
+            let mut m = a;
+            while m < b {
+                let row = m / width_mbs;
+                let row_end = (row + 1) * width_mbs;
+                let (x0, mut y1, mut next) = ((m % width_mbs) * 16, row * 16 + 16, b.min(row_end));
+                let x1 = if next == row_end { width_mbs * 16 } else { (next % width_mbs) * 16 };
+                if x0 == 0 && next == row_end {
+                    // whole rows at once
+                    let rows = (b - m) / width_mbs;
+                    y1 = (row + rows) * 16;
+                    next = m + rows * width_mbs;
+                }
+                let bx = D3D11_BOX { left: x0, top: row * 16, front: 0, right: x1.min(cw), bottom: y1.min(ch), back: 1 };
+                if bx.right > bx.left && bx.bottom > bx.top {
+                    boxes.push(bx);
+                }
+                m = next;
+            }
+        }
+        // SAFETY: CopySubresourceRegion between two different array slices of the decoder's own texture, boxes inside
+        // the coded size on 16-pixel boundaries (even, as NV12 and P010 need), on the context this thread made
+        unsafe {
+            let copy: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, u32, u32, *mut c_void, u32, *const D3D11_BOX) =
+                self.ctx.method(slot::CTX_COPY_SUBRESOURCE_REGION);
+            for bx in &boxes {
+                copy(self.ctx.0, self.texture.0, to, bx.left, bx.top, 0, self.texture.0, from, bx);
+            }
+        }
+    }
+
+    /// The texture the renderer samples and how many slices of it hold pictures.
+    pub fn shown_texture(&self) -> (&Com, u32) {
+        match &self.out {
+            Some(o) => (&o.texture, 1),
+            None => (&self.texture, self.surfaces()),
+        }
+    }
+
+    /// Gets field `field` of the frame in surface `id` ready for drawing (with `out`: deinterlaced or copied into its
+    /// texture; `future`: the next frame, decoded and held by the caller); returns the texture slice it is in.
+    pub fn present(&mut self, context: &Com, id: u32, field: u8, future: Option<u32>) -> Result<u32, String> {
+        let Some(out) = self.out.as_mut() else { return Ok(id) };
+        let new_frame = out.current != Some(id);
+        self.move_on(id);
+        let out = self.out.as_mut().ok_or("no output texture")?;
+        out.show(context, &self.texture, id, field, new_frame, future)?;
+        Ok(0)
+    }
+
+    /// A frame decoded on the way to a seek's target, not shown: a past frame for the deinterlacer all the same.
+    pub fn passed(&mut self, id: u32) {
+        let new_frame = self.out.as_ref().is_some_and(|o| o.current != Some(id));
+        self.move_on(id);
+        if let Some(out) = self.out.as_mut() {
+            out.passed(new_frame);
+        }
+    }
+
+    /// Makes the frame in surface `id` the current one.
+    fn move_on(&mut self, id: u32) {
+        let Some(out) = self.out.as_mut() else { return };
+        if out.current != Some(id) {
+            // the frame shown before becomes a past frame of the deinterlacer; all stay held until they move on
+            if let Some(c) = out.current.replace(id) {
+                out.past.push_back(c);
+            }
+            let gone = if out.past.len() > out.past_frames as usize { out.past.pop_front() } else { None };
+            if let Some(r) = self.refs.get_mut(id as usize) {
+                *r += 1;
+            }
+            if let Some(g) = gone {
+                if let Some(r) = self.refs.get_mut(g as usize) {
+                    *r = r.saturating_sub(1);
+                }
+            }
+        }
+    }
+
+    /// Forgets the frames the deinterlacer holds (a seek: the next frame has no past).
+    pub fn forget_shown(&mut self) {
+        let Some(out) = self.out.as_mut() else { return };
+        out.named = None;
+        let held: Vec<u32> = out.past.drain(..).chain(out.current.take()).collect();
+        for id in held {
+            self.release(id);
+        }
+    }
+
+    /// Decodes one MPEG-2 picture (a frame, or one field of it) of access unit `au` into surface `target`, from the
+    /// reference frames `forward` and `backward`.
+    pub fn decode_mpeg2(&mut self, seq: &mpeg2::Sequence, pic: &mpeg2::Picture, au: &[u8], target: u32, forward: Option<u32>, backward: Option<u32>) -> Result<(), String> {
+        let view = self.views.get(target as usize).ok_or("bad decode surface")?.0;
+        let params = mpeg2_pic_params(seq, pic, target, forward, backward);
+        let qmatrix = mpeg2_qmatrix(&pic.matrices);
+        self.bits.clear();
+        let (control, mbs) = mpeg2_slices(seq, pic, au, &mut self.bits)?;
+        let used = self.bits.len();
+        self.bits.resize(used.div_ceil(128) * 128, 0);
+        let buffers = [(buffer::PICTURE_PARAMETERS, &params[..]), (buffer::INVERSE_QUANTIZATION_MATRIX, &qmatrix[..]), (buffer::SLICE_CONTROL, &control[..]), (buffer::BITSTREAM, &self.bits[..])];
+        submit(&self.vctx, self.decoder.0, view, &buffers, mbs)
     }
 
     /// Decodes one picture into surface `target`.
@@ -317,6 +475,121 @@ impl Decoder {
         let buffers = [(buffer::PICTURE_PARAMETERS, &params[..]), (buffer::SLICE_CONTROL, &control[..]), (buffer::BITSTREAM, &self.bits[..])];
         submit(&self.vctx, self.decoder.0, view, &buffers, sbs)
     }
+}
+
+/// sizeof(DXVA_PictureParameters), sizeof(DXVA_QmatrixData) (four matrices of 64 WORDs) and sizeof(DXVA_SliceInfo):
+/// the members one after another with no padding (the slice entries too: 22 bytes, no padding to a DWORD at the
+/// end; both cards decode byte for byte as FFmpeg's d3d11va does with them, and garbage with 24-byte entries).
+pub const MPEG2_PIC_PARAMS_SIZE: usize = 44;
+pub const MPEG2_QMATRIX_SIZE: usize = 4 + 4 * 64 * 2;
+pub const MPEG2_SLICE_SIZE: usize = 22;
+
+/// Macroblock rows of an MPEG-2 picture: the frame's, or half of them for a field picture (6.3.3).
+pub fn mpeg2_mb_rows(seq: &mpeg2::Sequence, pic: &mpeg2::Picture) -> u32 {
+    if pic.is_field() {
+        seq.mb_height() / 2
+    } else {
+        seq.mb_height()
+    }
+}
+
+/// DXVA_PictureParameters for an MPEG-2 picture (VLD: the accelerator does the inverse scan, inverse quantisation,
+/// IDCT and motion compensation), little-endian. `forward` and `backward`: the reference frames' surfaces.
+pub fn mpeg2_pic_params(seq: &mpeg2::Sequence, pic: &mpeg2::Picture, target: u32, forward: Option<u32>, backward: Option<u32>) -> Vec<u8> {
+    let c = &pic.coding;
+    let kind = pic.header.coding_type;
+    let mut v = Vec::with_capacity(MPEG2_PIC_PARAMS_SIZE);
+    let u16le = |v: &mut Vec<u8>, x: u16| v.extend_from_slice(&x.to_le_bytes());
+    let index = |s: Option<u32>| s.map_or(0xFFFF, |i| i as u16);
+    u16le(&mut v, target as u16); // wDecodedPictureIndex
+    u16le(&mut v, 0); // wDeblockedPictureIndex (no deblocking)
+    u16le(&mut v, if kind == mpeg2::I { 0xFFFF } else { index(forward) });
+    u16le(&mut v, if kind == mpeg2::B { index(backward) } else { 0xFFFF });
+    u16le(&mut v, (seq.mb_width() - 1) as u16);
+    u16le(&mut v, (mpeg2_mb_rows(seq, pic) - 1) as u16);
+    v.extend_from_slice(&[15, 15, 7, 7, 7]); // macroblock 16x16, blocks 8x8, 8 bits a sample
+    v.push(c.picture_structure);
+    v.push(pic.second_field as u8);
+    v.push((kind == mpeg2::I) as u8); // bPicIntra
+    v.push((kind == mpeg2::B) as u8); // bPicBackwardPrediction
+    v.push(0); // bBidirectionalAveragingMode: MPEG rounding
+    v.push(0); // bMVprecisionAndChromaRelation: half samples, chroma as H.262
+    v.push(1); // bChromaFormat: 4:2:0
+    v.push(1); // bPicScanFixed
+    v.push(c.alternate_scan as u8); // bPicScanMethod: zigzag or alternate vertical
+    // bPicReadbackRequests, bRcontrol, bPicSpatialResid8, bPicOverflowBlocks, bPicExtrapolation, bPicDeblocked,
+    // bPicDeblockConfined, bPic4MVallowed, bPicOBMC, bPicBinPB, bMV_RPS, bReservedBits (MPEG-2)
+    v.extend_from_slice(&[0; 12]);
+    let f = c.f_code;
+    u16le(&mut v, (f[0][0] as u16 & 15) << 12 | (f[0][1] as u16 & 15) << 8 | (f[1][0] as u16 & 15) << 4 | (f[1][1] as u16 & 15));
+    let pce: u16 = (c.intra_dc_precision as u16 & 3) << 14
+        | (c.picture_structure as u16 & 3) << 12
+        | (c.top_field_first as u16) << 11
+        | (c.frame_pred_frame_dct as u16) << 10
+        | (c.concealment_motion_vectors as u16) << 9
+        | (c.q_scale_type as u16) << 8
+        | (c.intra_vlc_format as u16) << 7
+        | (c.alternate_scan as u16) << 6
+        | (c.repeat_first_field as u16) << 5
+        | (c.chroma_420_type as u16) << 4
+        | (c.progressive_frame as u16) << 3;
+    u16le(&mut v, pce);
+    v.push(0); // bBitstreamConcealmentNeed
+    v.push(0); // bBitstreamConcealmentMethod
+    debug_assert_eq!(v.len(), MPEG2_PIC_PARAMS_SIZE);
+    v
+}
+
+/// DXVA_QmatrixData: all four matrices sent (intra and non-intra luminance, then chrominance), each in the zigzag
+/// order the bitstream codes them (the documentation's note on MPEG-2: "zigzag inverse scan order ... figure 7-2").
+pub fn mpeg2_qmatrix(m: &mpeg2::Matrices) -> Vec<u8> {
+    let mut q = Vec::with_capacity(MPEG2_QMATRIX_SIZE);
+    q.extend_from_slice(&[1, 1, 1, 1]);
+    for w in [&m.intra, &m.non_intra, &m.chroma_intra, &m.chroma_non_intra] {
+        for &x in w.iter() {
+            q.extend_from_slice(&(x as u16).to_le_bytes());
+        }
+    }
+    q
+}
+
+/// The picture's slices into `bits` (each from its start code) and one DXVA_SliceInfo each: position, the bits in
+/// the buffer, where it starts, the bits of slice header before its first macroblock, its macroblocks (up to the
+/// next slice's first, or the picture's end) and its quantiser_scale_code. Also the picture's macroblock count.
+/// Slices outside the picture, or not after the one before, are left out (damage).
+pub fn mpeg2_slices(seq: &mpeg2::Sequence, pic: &mpeg2::Picture, au: &[u8], bits: &mut Vec<u8>) -> Result<(Vec<u8>, u32), String> {
+    let (w, h) = (seq.mb_width(), mpeg2_mb_rows(seq, pic));
+    let total = w * h;
+    let mut kept: Vec<&mpeg2::Slice> = Vec::with_capacity(pic.slices.len());
+    for s in &pic.slices {
+        let addr = s.row * w + s.column;
+        if s.row >= h || s.column >= w || kept.last().is_some_and(|k| k.row * w + k.column >= addr) {
+            continue;
+        }
+        kept.push(s);
+    }
+    if kept.is_empty() {
+        return Err("damaged stream: an MPEG-2 picture with no slice inside it".into());
+    }
+    let mut control = Vec::with_capacity(kept.len() * MPEG2_SLICE_SIZE);
+    for (i, s) in kept.iter().enumerate() {
+        let addr = s.row * w + s.column;
+        let next = kept.get(i + 1).map_or(total, |n| n.row * w + n.column);
+        let data = au.get(s.offset..s.offset + s.size).ok_or("damaged stream: a slice is outside its access unit")?;
+        let at = bits.len() as u32;
+        bits.extend_from_slice(data);
+        control.extend_from_slice(&(s.column as u16).to_le_bytes());
+        control.extend_from_slice(&(s.row as u16).to_le_bytes());
+        control.extend_from_slice(&((data.len() * 8) as u32).to_le_bytes());
+        control.extend_from_slice(&at.to_le_bytes());
+        control.push(0); // bStartCodeBitOffset
+        control.push(0);
+        control.extend_from_slice(&(s.mb_bit_offset as u16).to_le_bytes());
+        control.extend_from_slice(&((next - addr) as u16).to_le_bytes());
+        control.extend_from_slice(&(s.quantiser_scale_code as u16).to_le_bytes());
+        control.extend_from_slice(&0u16.to_le_bytes()); // wBadSliceChopping
+    }
+    Ok((control, total))
 }
 
 /// sizeof(DXVA_PicParams_VP9) (packed: every field but the segmentation block's start falls on its natural
@@ -803,10 +1076,11 @@ pub fn pic_params(pic: &Picture, cur: &Current, target: u32, feedback: u32) -> V
     u16le(&mut p, 0);
     p.extend_from_slice(&feedback.to_le_bytes());
     let refs: Vec<_> = cur.refs.iter().take(16).collect();
+    // a frame a lost picture left (non-existing, gaps not allowed) is decoded from the nearest real one's surface
     for i in 0..16 {
         p.push(match refs.get(i) {
             Some(f) => {
-                let index = if f.id == NO_SURFACE { target } else { f.id } as u8 & 0x7f;
+                let index = cur.stand_in(sps, f).unwrap_or(target) as u8 & 0x7f;
                 index | if matches!(f.reference, Ref::Long(_)) { 0x80 } else { 0 }
             }
             None => 0xff,
@@ -838,7 +1112,7 @@ pub fn pic_params(pic: &Picture, cur: &Current, target: u32, feedback: u32) -> V
     let mut non_existing = 0u16;
     for (i, f) in refs.iter().enumerate() {
         used |= 3 << (2 * i);
-        if f.non_existing {
+        if f.non_existing && cur.stand_in(sps, f).is_none() {
             non_existing |= 1 << i;
         }
     }
@@ -881,7 +1155,20 @@ pub fn read_back(device: &Com, context: &Com, dec: &Decoder, surface: u32) -> Re
 
 /// The same for a picture that fills `visible` of its surface (VP9 pictures smaller than the decoder's).
 pub fn read_back_at(device: &Com, context: &Com, dec: &Decoder, surface: u32, visible: (u32, u32, u32, u32)) -> Result<Vec<u8>, String> {
-    let (cw, ch) = dec.coded;
+    read_texture(device, context, &dec.texture, surface, dec.format, dec.coded, visible)
+}
+
+/// The picture on show in a decoder with its own output texture (deinterlaced or copied there), as NV12.
+pub fn read_back_shown(device: &Com, context: &Com, dec: &Decoder, visible: (u32, u32, u32, u32)) -> Result<Vec<u8>, String> {
+    match &dec.out {
+        Some(o) => read_texture(device, context, &o.texture, 0, dec.format, dec.coded, visible),
+        None => Err("the decoder shows its pictures from its own surfaces".into()),
+    }
+}
+
+/// Slice `surface` of a texture of `format` and size `coded`, its `visible` part as tightly packed NV12 or P010.
+fn read_texture(device: &Com, context: &Com, texture: &Com, surface: u32, format: u32, coded: (u32, u32), visible: (u32, u32, u32, u32)) -> Result<Vec<u8>, String> {
+    let (cw, ch) = coded;
     let (x0, y0, w, h) = visible;
     // SAFETY: a staging copy of one array slice, mapped for reading within its pitch and height
     unsafe {
@@ -890,7 +1177,7 @@ pub fn read_back_at(device: &Com, context: &Com, dec: &Decoder, surface: u32, vi
             Height: ch,
             MipLevels: 1,
             ArraySize: 1,
-            Format: dec.format,
+            Format: format,
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             Usage: D3D11_USAGE_STAGING,
             BindFlags: 0,
@@ -903,7 +1190,7 @@ pub fn read_back_at(device: &Com, context: &Com, dec: &Decoder, surface: u32, vi
         check(make(device.0, &desc, null(), &mut staging.0), "CreateTexture2D (staging)")?;
         let copy: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, u32, u32, *mut c_void, u32, *const c_void) =
             context.method(slot::CTX_COPY_SUBRESOURCE_REGION);
-        copy(context.0, staging.0, 0, 0, 0, 0, dec.texture.0, surface, null());
+        copy(context.0, staging.0, 0, 0, 0, 0, texture.0, surface, null());
         let map: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, u32, *mut D3D11_MAPPED_SUBRESOURCE) -> i32 =
             context.method(slot::CTX_MAP);
         let mut m = D3D11_MAPPED_SUBRESOURCE { pData: null_mut(), RowPitch: 0, DepthPitch: 0 };
@@ -911,7 +1198,7 @@ pub fn read_back_at(device: &Com, context: &Com, dec: &Decoder, surface: u32, vi
         let pitch = m.RowPitch as usize;
         let base = m.pData as *const u8;
         // NV12: one octet a sample; P010: two (little-endian, the 10 bits at the top)
-        let bps = if dec.format == DXGI_FORMAT_P010 { 2 } else { 1 };
+        let bps = if format == DXGI_FORMAT_P010 { 2 } else { 1 };
         let mut out = Vec::with_capacity((w * h * 3 / 2) as usize * bps);
         for y in y0..y0 + h {
             let row = std::slice::from_raw_parts(base.add(y as usize * pitch + x0 as usize * bps), w as usize * bps);
@@ -937,12 +1224,25 @@ mod tests {
     use crate::mp4;
     use std::io::Cursor;
 
+    /// Every decoder profile each adapter offers, as GUIDs (for choosing which codecs need a software path).
+    #[test]
+    #[ignore = "needs the graphics adapters: cargo test --release -- --ignored --nocapture every_decoder"]
+    fn adapters_list_every_decoder_profile() {
+        for (name, f) in [("default adapter", 0), ("Intel adapter (flag 1024)", crate::flags::INTEGRATED_GPU)] {
+            let Ok(dev) = crate::render::create_device(f, &|_| {}) else { continue };
+            for g in profiles(&dev.device).unwrap_or_default() {
+                println!("{name} = {}: {:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}", dev.adapter,
+                         g.0, g.1, g.2, g.3[0], g.3[1], g.3[2], g.3[3], g.3[4], g.3[5], g.3[6], g.3[7]);
+            }
+        }
+    }
+
     /// Which AV1 decoders this machine's adapters offer: profile, surface formats, configurations at 1080p and
     /// 2160p (ConfigBitstreamRaw values). Prints only (needs the graphics adapters).
     #[test]
     #[ignore = "needs the graphics adapters: cargo test --release -- --ignored --nocapture adapters"]
     fn adapters_name_their_av1_and_vp9_decoders() {
-        for (name, f) in [("default adapter", 0), ("Intel adapter (flag 1024)", crate::flags::INTEGRATED_GPU), ("WARP", crate::flags::WARP)] {
+        for (name, f) in [("default adapter", 0), ("Intel adapter (flag 1024)", crate::flags::INTEGRATED_GPU), ("the processor", crate::flags::ON_PROCESSOR)] {
             let dev = match crate::render::create_device(f, &|_| {}) {
                 Ok(d) => d,
                 Err(e) => {
@@ -1022,5 +1322,85 @@ mod tests {
         // ContinuationFlag at 16+16+8+128+3 = 171, UsedForReferenceFlags at 176+32 = 208
         assert_eq!(last[171], 1);
         assert_eq!(u32::from_le_bytes(last[208..212].try_into().unwrap()), 0b1111);
+    }
+
+    /// DXVA_PictureParameters, DXVA_QmatrixData and DXVA_SliceInfo for MPEG-2, field by field as the DXVA 1 document
+    /// lays them out (checked byte for byte against FFmpeg's d3d11va decode in exact12c1.py; this pins the layout).
+    #[test]
+    fn mpeg2_buffers_are_laid_out_as_dxva_has_them() {
+        use crate::mpeg2::tests::{picture, sequence, slice, Writer};
+        use crate::mpeg2::{Parser, BOTTOM_FIELD, B, P, TOP_FIELD};
+        let mut w = Writer::default();
+        sequence(&mut w, 1, false);
+        picture(&mut w, 1, B, 3, true);
+        slice(&mut w, 1, 7, 0, false);
+        slice(&mut w, 1, 9, 8, true);
+        slice(&mut w, 36, 3, 32, false);
+        let mut parser = Parser::default();
+        let f = parser.frame(&w.d).unwrap();
+        let seq = parser.seq.clone().unwrap();
+        let pic = &f.pictures[0];
+        let v = mpeg2_pic_params(&seq, pic, 5, Some(2), Some(3));
+        assert_eq!(v.len(), MPEG2_PIC_PARAMS_SIZE);
+        let u16at = |v: &[u8], i: usize| u16::from_le_bytes([v[i], v[i + 1]]);
+        // indices: decoded 5, no deblocking, forward 2, backward 3; 45 x 36 macroblocks
+        assert_eq!([u16at(&v, 0), u16at(&v, 2), u16at(&v, 4), u16at(&v, 6), u16at(&v, 8), u16at(&v, 10)], [5, 0, 2, 3, 44, 35]);
+        // sizes, structure 3, first field, not intra, backward prediction, averaging, MV precision, 4:2:0,
+        // scan fixed, alternate scan
+        assert_eq!(v[12..26], [15, 15, 7, 7, 7, 3, 0, 0, 1, 0, 0, 1, 1, 1]);
+        assert_eq!(v[26..38], [0; 12]);
+        // f_codes 2, 3, 4, 5 (picture() writes them for P and B)
+        assert_eq!(u16at(&v, 38), 0x2345);
+        // intra_dc_precision 1, structure 3, top_field_first, concealment MVs, q_scale_type, alternate_scan
+        assert_eq!(u16at(&v, 40), 1 << 14 | 3 << 12 | 1 << 11 | 1 << 9 | 1 << 8 | 1 << 6);
+        assert_eq!(v[42..44], [0, 0]);
+        // an I picture names no reference; a P picture no backward one
+        let mut wi = Writer::default();
+        picture(&mut wi, 0, crate::mpeg2::I, 3, false);
+        slice(&mut wi, 1, 7, 0, false);
+        let fi = parser.frame(&wi.d).unwrap();
+        let vi = mpeg2_pic_params(&seq, &fi.pictures[0], 1, Some(2), Some(3));
+        assert_eq!([u16at(&vi, 4), u16at(&vi, 6), vi[19] as u16, vi[20] as u16], [0xFFFF, 0xFFFF, 1, 0]);
+        // field pictures: half the macroblock rows, the second field marked
+        let mut wf = Writer::default();
+        picture(&mut wf, 0, P, TOP_FIELD as u32, false);
+        slice(&mut wf, 1, 7, 0, false);
+        picture(&mut wf, 0, P, BOTTOM_FIELD as u32, false);
+        slice(&mut wf, 1, 7, 0, false);
+        let ff = parser.frame(&wf.d).unwrap();
+        let vf = mpeg2_pic_params(&seq, &ff.pictures[1], 4, Some(4), None);
+        assert_eq!([u16at(&vf, 4), u16at(&vf, 6), u16at(&vf, 10), vf[17] as u16, vf[18] as u16], [4, 0xFFFF, 17, BOTTOM_FIELD as u16, 1]);
+
+        // the matrices: all four loaded, each in zigzag order as coded
+        let q = mpeg2_qmatrix(&pic.matrices);
+        assert_eq!(q.len(), MPEG2_QMATRIX_SIZE);
+        assert_eq!(q[..4], [1, 1, 1, 1]);
+        assert_eq!([u16at(&q, 4), u16at(&q, 6), u16at(&q, 4 + 128), u16at(&q, 4 + 256), u16at(&q, 4 + 384 + 126)], [8, 30, 20, 8, 20]);
+
+        // slices: position, bits, offset in the buffer, header bits before the first macroblock, macroblocks up
+        // to the next slice, quantiser_scale_code
+        let mut bits = Vec::new();
+        let (control, total) = mpeg2_slices(&seq, pic, &w.d, &mut bits).unwrap();
+        assert_eq!((control.len(), total), (3 * MPEG2_SLICE_SIZE, 45 * 36));
+        let slice_at = |i: usize| {
+            let c = &control[i * MPEG2_SLICE_SIZE..];
+            let u32at = |j: usize| u32::from_le_bytes([c[j], c[j + 1], c[j + 2], c[j + 3]]);
+            (u16at(c, 0), u16at(c, 2), u32at(4), u32at(8), c[12], c[13], u16at(c, 14), u16at(c, 16), u16at(c, 18), u16at(c, 20))
+        };
+        let s0 = &pic.slices[0];
+        assert_eq!(slice_at(0), (0, 0, s0.size as u32 * 8, 0, 0, 0, 38, 8, 7, 0));
+        assert_eq!(slice_at(1), (8, 0, pic.slices[1].size as u32 * 8, s0.size as u32, 0, 0, 56, 35 * 45 + 32 - 8, 9, 0));
+        assert_eq!(slice_at(2).7, 45 * 36 - (35 * 45 + 32));
+        assert_eq!(bits.len(), pic.slices.iter().map(|s| s.size).sum::<usize>());
+        assert_eq!(&bits[..4], &[0, 0, 1, 1]);
+        // a slice not after the one before it (damage) is left out, and the one before it runs on
+        let mut wd = Writer::default();
+        picture(&mut wd, 0, crate::mpeg2::I, 3, false);
+        slice(&mut wd, 2, 7, 0, false);
+        slice(&mut wd, 1, 7, 0, false);
+        let fd = parser.frame(&wd.d).unwrap();
+        let (cd, _) = mpeg2_slices(&seq, &fd.pictures[0], &wd.d, &mut Vec::new()).unwrap();
+        assert_eq!(cd.len(), MPEG2_SLICE_SIZE);
+        assert_eq!((u16at(&cd, 2), u16at(&cd, 16)), (1, 45 * 35));
     }
 }

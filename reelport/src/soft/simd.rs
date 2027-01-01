@@ -217,6 +217,41 @@ mod x86 {
         }
     }
 
+    /// The 16-bit little-endian samples of `a` and `b` interleaved, each shifted up 6 bits (10-bit planes to
+    /// P010's chroma rows); with `b` empty, `a` alone shifted (P010's luma rows).
+    #[target_feature(enable = "sse2")]
+    pub fn shift6(dst: &mut [u8], a: &[u8], b: &[u8]) {
+        if b.is_empty() {
+            let n = a.len().min(dst.len()) / 2;
+            let mut i = 0;
+            while i + 8 <= n {
+                st16(dst, 2 * i, _mm_slli_epi16(ld16(a, 2 * i), 6));
+                i += 8;
+            }
+            while i < n {
+                let v = u16::from_le_bytes([a[2 * i], a[2 * i + 1]]) << 6;
+                dst[2 * i..2 * i + 2].copy_from_slice(&v.to_le_bytes());
+                i += 1;
+            }
+            return;
+        }
+        let n = a.len().min(b.len()).min(dst.len() / 2) / 2;
+        let mut i = 0;
+        while i + 8 <= n {
+            let (x, y) = (_mm_slli_epi16(ld16(a, 2 * i), 6), _mm_slli_epi16(ld16(b, 2 * i), 6));
+            st16(dst, 4 * i, _mm_unpacklo_epi16(x, y));
+            st16(dst, 4 * i + 16, _mm_unpackhi_epi16(x, y));
+            i += 8;
+        }
+        while i < n {
+            let x = u16::from_le_bytes([a[2 * i], a[2 * i + 1]]) << 6;
+            let y = u16::from_le_bytes([b[2 * i], b[2 * i + 1]]) << 6;
+            dst[4 * i..4 * i + 2].copy_from_slice(&x.to_le_bytes());
+            dst[4 * i + 2..4 * i + 4].copy_from_slice(&y.to_le_bytes());
+            i += 1;
+        }
+    }
+
     /// dst = (a + b + 1) >> 1 (two sources with the same stride).
     #[target_feature(enable = "sse2")]
     pub fn avg2(dst: &mut [u8], ds: usize, a: &[u8], b: &[u8], ss: usize, w: usize, h: usize) {
@@ -884,6 +919,33 @@ pub fn interleave(dst: &mut [u8], a: &[u8], b: &[u8]) {
     }
 }
 
+/// 10-bit samples (16-bit little-endian words, as FFmpeg's yuv420p10le has them) to P010's (shifted up 6 bits):
+/// a luma row when `b` is empty, else the rows of Cb (`a`) and Cr (`b`) interleaved; `dst` holds as many octets
+/// as `a` (luma) or `a` and `b` together.
+#[inline]
+pub fn shift6(dst: &mut [u8], a: &[u8], b: &[u8]) {
+    #[cfg(target_arch = "x86_64")]
+    if current() >= 2 {
+        // SAFETY: SSE2 is part of the x86-64 baseline.
+        return unsafe { x86::shift6(dst, a, b) };
+    }
+    shift6_scalar(dst, a, b)
+}
+
+fn shift6_scalar(dst: &mut [u8], a: &[u8], b: &[u8]) {
+    let word = |s: &[u8], i: usize| (u16::from_le_bytes([s[2 * i], s[2 * i + 1]]) << 6).to_le_bytes();
+    if b.is_empty() {
+        for i in 0..a.len().min(dst.len()) / 2 {
+            dst[2 * i..2 * i + 2].copy_from_slice(&word(a, i));
+        }
+        return;
+    }
+    for i in 0..a.len().min(b.len()).min(dst.len() / 2) / 2 {
+        dst[4 * i..4 * i + 2].copy_from_slice(&word(a, i));
+        dst[4 * i + 2..4 * i + 4].copy_from_slice(&word(b, i));
+    }
+}
+
 /// Default bi-prediction from two whole-sample references in one pass.
 #[inline]
 pub fn avg2(dst: &mut [u8], ds: usize, a: &[u8], b: &[u8], ss: usize, w: usize, h: usize) {
@@ -1110,6 +1172,29 @@ mod tests {
             // SAFETY: SSE2 is part of the x86-64 baseline.
             unsafe { x86::interleave(&mut got, &a, &b) };
             assert_eq!(got, want, "length {n}");
+        }
+    }
+
+    #[test]
+    fn ten_bit_shifting_matches_the_scalar_version() {
+        let mut rng = Rng(98);
+        for n in [0, 1, 7, 8, 9, 16, 17, 31, 64, 960] {
+            // 10-bit samples, as FFmpeg's yuv420p10le has them
+            let words = |rng: &mut Rng| -> Vec<u8> { (0..n).flat_map(|_| ((rng.next() as u16) & 1023).to_le_bytes()).collect() };
+            let (a, b) = (words(&mut rng), words(&mut rng));
+            let p010 = |s: &[u8], i: usize| u16::from_le_bytes([s[2 * i], s[2 * i + 1]]) << 6;
+            let want_luma: Vec<u8> = (0..n).flat_map(|i| p010(&a, i).to_le_bytes()).collect();
+            let want_chroma: Vec<u8> = (0..n).flat_map(|i| [p010(&a, i).to_le_bytes(), p010(&b, i).to_le_bytes()].concat()).collect();
+            let (mut l, mut c) = (vec![0u8; 2 * n], vec![0u8; 4 * n]);
+            // SAFETY: SSE2 is part of the x86-64 baseline.
+            unsafe { x86::shift6(&mut l, &a, &[]) };
+            // SAFETY: as above
+            unsafe { x86::shift6(&mut c, &a, &b) };
+            assert_eq!((&l, &c), (&want_luma, &want_chroma), "length {n}");
+            let (mut l, mut c) = (vec![0u8; 2 * n], vec![0u8; 4 * n]);
+            shift6_scalar(&mut l, &a, &[]);
+            shift6_scalar(&mut c, &a, &b);
+            assert_eq!((&l, &c), (&want_luma, &want_chroma), "scalar, length {n}");
         }
     }
 

@@ -1,7 +1,8 @@
-//! ISO base media file format (ISO/IEC 14496-12, "MP4") reader, as far as playing a progressive (not
-//! fragmented) file needs: the movie's tracks, their sample tables (stsd, stts, ctts, stsc, stsz/stz2,
-//! stco/co64, stss), edit lists and timescales. Gives each track's samples with decoding and presentation
-//! times, keyframe flags and byte ranges, and finds the keyframe at or before a time.
+//! ISO base media file format (ISO/IEC 14496-12, "MP4") reader, as far as playing a file needs: the movie's
+//! tracks, their sample tables (stsd, stts, ctts, stsc, stsz/stz2, stco/co64, stss), edit lists and timescales,
+//! and in a fragmented file (mvex in the movie box: CMAF, HLS and DASH segments) the movie fragments (moof: tfhd,
+//! tfdt, trun, with the trex defaults). Gives each track's samples with decoding and presentation times, keyframe
+//! flags and byte ranges, and finds the keyframe at or before a time.
 //!
 //! Portable: no Windows types. Everything read from the file is bounds-checked, and no count read from the
 //! file sizes an allocation unless the bytes that back it are there: a damaged or hostile file gives an
@@ -17,6 +18,8 @@ const MAX_MOOV: u64 = 256 << 20;
 const MAX_SAMPLES: u64 = 1 << 20;
 /// Box nesting deeper than this is refused.
 const MAX_DEPTH: u32 = 16;
+/// The largest movie fragment box (moof) read into memory.
+const MAX_MOOF: u64 = 16 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Sample {
@@ -58,6 +61,10 @@ pub struct Track {
     /// The video sample entry's colour box (14496-12 12.1.5 'nclx', QuickTime 'nclc'): matrix coefficients and,
     /// for nclx, the full-range flag. None without one (or for an ICC profile).
     pub colr: Option<(u16, Option<bool>)>,
+    /// The transfer characteristics its colour boxes name (colr's nclx or nclc, VP9's vpcC); None for none.
+    pub transfer: Option<u8>,
+    /// The video sample entry's pixel aspect ratio box (pasp: hSpacing : vSpacing), None without one.
+    pub pasp: Option<crate::shape::Sar>,
     pub avc: Option<AvcConfig>,
     /// The decoder configuration box of a video sample entry (avcC, hvcC, vpcC or av1C) or a sound sample
     /// entry (dfLa, dOps) and its contents.
@@ -93,6 +100,13 @@ pub struct Track {
     /// Where the track's presentation starts (track timescale): its earliest sample's presentation time, and with
     /// an edit list not before the edit.
     pub start: i64,
+    /// The edit list as read (track timescale): where the media starts, how late the track starts (empty edits),
+    /// whether there is one. Fragments' samples are timed with it as the sample tables' are.
+    pub(crate) edit: Edit,
+    /// A fragmented track: the trex defaults (sample duration, size, flags) and the decoding time the next
+    /// fragment goes on from when it has no tfdt.
+    pub(crate) trex: Option<(u32, u32, u32)>,
+    pub(crate) next_dts: i64,
 }
 
 /// The quarter turn of a track header's matrix (14496-12 8.3.2: a, b, c, d in 16.16 fixed point; a picture
@@ -141,9 +155,18 @@ pub struct Movie {
     /// tracks (what ffprobe calls the start time). Every time in the movie (samples, lengths, chapters) is
     /// counted from it once read, so the first sound or picture is at 0 or just after.
     pub start: f64,
+    /// A fragmented file (mvex): the samples come from its movie fragments.
+    pub fragmented: bool,
+    /// A fragmented file cut off in a movie fragment (a recording stopped by a crash or a power cut): read up to
+    /// the last whole fragment; the octets from here on are left out.
+    pub cut_at: Option<u64>,
 }
 
 impl Track {
+    pub fn is_mjpeg(&self) -> bool {
+        self.config.as_ref().is_some_and(|c| c.0 == MJPEG)
+    }
+
     pub fn seconds(&self, t: i64) -> f64 {
         t as f64 / self.timescale.max(1) as f64
     }
@@ -189,9 +212,17 @@ impl Movie {
         self.tracks.iter().find(|t| &t.handler == b"vide" && t.avc.is_some() && !t.samples.is_empty())
     }
 
-    /// The first video track whose sample entry is one reelport knows (H.264, HEVC, VP9 or AV1).
+    /// The first video track whose sample entry is one reelport knows; one of JPEG pictures only when there is no other (it
+    /// is a movie's poster or its chapters' pictures more often than the movie).
     pub fn video_track(&self) -> Option<&Track> {
-        self.tracks.iter().find(|t| &t.handler == b"vide" && t.config.is_some() && !t.samples.is_empty())
+        let mut known = self.tracks.iter().filter(|t| &t.handler == b"vide" && t.config.is_some() && !t.samples.is_empty() && !self.is_chapters(t));
+        let first = known.next()?;
+        Some(if first.is_mjpeg() { known.find(|t| !t.is_mjpeg()).unwrap_or(first) } else { first })
+    }
+
+    /// Whether a track holds another's chapters (tref/chap points to it): their titles, or a picture of each.
+    pub fn is_chapters(&self, t: &Track) -> bool {
+        self.tracks.iter().any(|o| o.chapter_refs.contains(&t.id))
     }
 
     /// The first sound track whose sample entry is one reelport decodes (FLAC).
@@ -242,15 +273,39 @@ impl Movie {
 
 // ---- reading the file ----------------------------------------------------------------------------------------
 /// Reads the movie box of a file (it may come before or after the media data) and builds the sample tables.
+/// What a file that is no MP4 (nor any other kind reelport reads) is told: the MP4 reader is the last one tried.
+pub const NOT_KNOWN: &str = "reelport doesn't know this kind of file";
+
+/// Whether four octets can be an ISO BMFF box type (letters, digits, spaces and the like; QuickTime's (c) sign).
+pub fn box_type_like(t: &[u8]) -> bool {
+    t.len() == 4 && t.iter().all(|&b| b.is_ascii_graphic() || b == b' ' || b == 0xA9)
+}
+
 pub fn read<R: Read + Seek>(r: &mut R) -> Result<Movie> {
+    let mut movie = read_raw(r)?;
+    movie.count_from_start();
+    Ok(movie)
+}
+
+/// As `read`, with every time as the file gives it (not counted from the movie's start): an HLS or DASH segment's
+/// samples on the stream's own clock (its tfdt), `start` 0.
+pub fn read_raw<R: Read + Seek>(r: &mut R) -> Result<Movie> {
     let len = r.seek(SeekFrom::End(0)).map_err(|e| format!("can't read the file: {e}"))?;
     let mut pos = 0u64;
     let mut seen_ftyp = false;
+    let mut fragmented: Option<Movie> = None;
     while pos < len {
         let mut head = [0u8; 16];
         let n = read_at(r, pos, &mut head)?;
         if n < 8 {
+            if let Some(movie) = fragmented.as_mut() {
+                movie.cut_at = Some(pos);
+            }
             break;
+        }
+        if pos == 0 && !box_type_like(&head[4..8]) {
+            // not an MP4 file (its first box would have a type there): DV, ASF and the like
+            return Err(NOT_KNOWN.into());
         }
         let size32 = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as u64;
         let kind = [head[4], head[5], head[6], head[7]];
@@ -261,11 +316,16 @@ pub fn read<R: Read + Seek>(r: &mut R) -> Result<Movie> {
             s => (s, 8),
         };
         if size < header || size > len - pos {
+            if let Some(movie) = fragmented.as_mut().filter(|m| m.tracks.iter().any(|t| !t.samples.is_empty())) {
+                // the end of a fragmented file cut off: what came before plays
+                movie.cut_at = Some(pos);
+                break;
+            }
             return Err(format!("damaged file: box {} at {pos} claims {size} bytes, {} are left", fourcc(&kind), len - pos));
         }
         match &kind {
             b"ftyp" => seen_ftyp = true,
-            b"moov" => {
+            b"moov" if fragmented.is_none() => {
                 let body = size - header;
                 if body > MAX_MOOV {
                     return Err(format!("the movie box is {body} bytes, more than {MAX_MOOV} are not read"));
@@ -275,14 +335,42 @@ pub fn read<R: Read + Seek>(r: &mut R) -> Result<Movie> {
                     return Err("damaged file: the movie box is cut off".into());
                 }
                 let mut movie = parse_moov(&moov, len)?;
-                // titles from the chapter text track; a damaged one leaves the chpl chapters (or none)
-                if let Some(ch) = text_chapters(r, &movie) {
-                    movie.chapters = ch;
+                if movie.fragmented {
+                    // the samples are in the movie fragments that follow
+                    fragmented = Some(movie);
+                } else {
+                    // titles from the chapter text track; a damaged one leaves the chpl chapters (or none)
+                    if let Some(ch) = text_chapters(r, &movie) {
+                        movie.chapters = ch;
+                    }
+                    return Ok(movie);
                 }
-                movie.count_from_start();
-                return Ok(movie);
             }
-            b"moof" => return Err("fragmented MP4 files are not supported yet".into()),
+            b"moof" => {
+                let Some(movie) = fragmented.as_mut() else { return Err("damaged file: a movie fragment before the movie box".into()) };
+                let body = size - header;
+                if body > MAX_MOOF {
+                    return Err(format!("a movie fragment box is {body} bytes, more than {MAX_MOOF} are not read"));
+                }
+                let mut moof = vec![0u8; body as usize];
+                if read_at(r, pos + header, &mut moof)? != moof.len() {
+                    return Err("damaged file: a movie fragment box is cut off".into());
+                }
+                // a fragment whose media data the file's end cuts off is left out whole (a recording stopped by a
+                // crash), once an earlier fragment gave samples
+                let had: Vec<(usize, i64)> = movie.tracks.iter().map(|t| (t.samples.len(), t.next_dts)).collect();
+                if let Err(e) = parse_moof(&moof, pos, movie, len) {
+                    if !(e.starts_with(CUT_OFF) && had.iter().any(|&(n, _)| n > 0)) {
+                        return Err(e);
+                    }
+                    for (t, &(n, dts)) in movie.tracks.iter_mut().zip(&had) {
+                        t.samples.truncate(n);
+                        t.next_dts = dts;
+                    }
+                    movie.cut_at = Some(pos);
+                    break;
+                }
+            }
             _ => {}
         }
         if !seen_ftyp && pos == 0 && !matches!(&kind, b"ftyp" | b"free" | b"skip" | b"mdat" | b"wide" | b"pnot") {
@@ -290,7 +378,108 @@ pub fn read<R: Read + Seek>(r: &mut R) -> Result<Movie> {
         }
         pos += size;
     }
-    Err("not a playable MP4 file (no movie box)".into())
+    match fragmented {
+        Some(mut movie) => {
+            for t in &mut movie.tracks {
+                finish_fragmented(t)?;
+            }
+            if movie.cut_at.is_some() {
+                // the header's length was written for the whole file: the samples left say how long it is now
+                movie.duration = 0.0;
+            }
+            Ok(movie)
+        }
+        None => Err("not a playable MP4 file (no movie box)".into()),
+    }
+}
+
+/// The samples of one movie fragment (moof at file offset `moof_pos`): each track fragment's runs appended to its
+/// track, timed from its tfdt (else on from the last fragment), with the tfhd and trex defaults (14496-12 8.8).
+fn parse_moof(moof: &[u8], moof_pos: u64, movie: &mut Movie, file_len: u64) -> Result<()> {
+    check_tree(moof, 0)?;
+    let mut c = Cur::new(moof);
+    while let Some((k, traf)) = c.child()? {
+        if &k != b"traf" {
+            continue;
+        }
+        let mut h = Cur::new(need(traf, b"tfhd", "a track fragment")?);
+        let (_, flags) = h.full()?;
+        let id = h.u32()?;
+        let Some(t) = movie.tracks.iter_mut().find(|t| t.id == id) else { continue };
+        let (trex_dur, trex_size, trex_flags) = t.trex.unwrap_or((0, 0, 0));
+        // without a base offset the data is counted from the moof (default-base-is-moof, or the first fragment)
+        let base = if flags & 0x1 != 0 { h.u64()? } else { moof_pos };
+        if flags & 0x2 != 0 {
+            h.skip(4)?; // the sample description index: one sample entry is read
+        }
+        let def_dur = if flags & 0x8 != 0 { h.u32()? } else { trex_dur };
+        let def_size = if flags & 0x10 != 0 { h.u32()? } else { trex_size };
+        let def_flags = if flags & 0x20 != 0 { h.u32()? } else { trex_flags };
+        if let Some(tfdt) = first(traf, b"tfdt")? {
+            let mut d = Cur::new(tfdt);
+            let (v, _) = d.full()?;
+            let at = if v == 1 { d.u64()? } else { d.u32()? as u64 };
+            t.next_dts = at.min(i64::MAX as u64 / 4) as i64;
+        }
+        let mut end = base;
+        for trun in children(traf, b"trun")? {
+            let mut r = Cur::new(trun);
+            let (v, fl) = r.full()?;
+            let n = r.u32()? as u64;
+            let data_offset = if fl & 0x1 != 0 { Some(r.u32()? as i32 as i64) } else { None };
+            let first_flags = if fl & 0x4 != 0 { Some(r.u32()?) } else { None };
+            let per = 4 * (fl & 0xF00).count_ones() as u64;
+            if n.saturating_mul(per) > r.left() as u64 || t.samples.len() as u64 + n > MAX_SAMPLES {
+                return Err("damaged file: a track run is shorter than its sample count".into());
+            }
+            let mut off = match data_offset {
+                Some(d) => (base as i64).checked_add(d).filter(|&o| o >= 0).ok_or("damaged file: a track run's data offset is before the file")? as u64,
+                None => end,
+            };
+            for i in 0..n {
+                let dur = if fl & 0x100 != 0 { r.u32()? } else { def_dur };
+                let size = if fl & 0x200 != 0 { r.u32()? } else { def_size };
+                let sflags = if fl & 0x400 != 0 { r.u32()? } else if i == 0 { first_flags.unwrap_or(def_flags) } else { def_flags };
+                // signed in version 1; version 0 read as signed too (as ctts is)
+                let cts = if fl & 0x800 != 0 { r.u32()? as i32 as i64 } else { 0 };
+                let _ = v;
+                let stop = off.checked_add(size as u64).ok_or("damaged file: a sample offset overflows")?;
+                if stop > file_len {
+                    return Err(format!("{CUT_OFF}: sample {} lies past the end of the file", t.samples.len() + 1));
+                }
+                let dts = t.next_dts;
+                t.next_dts = dts.saturating_add(dur as i64);
+                // sample_is_non_sync_sample (bit 16): set on every picture but the keyframes
+                let key = sflags & 0x1_0000 == 0;
+                let pts = dts.saturating_add(cts).saturating_sub(t.edit.start).saturating_add(t.edit.delay);
+                t.samples.push(Sample { offset: off, size, dts, pts, key });
+                off = stop;
+            }
+            end = off;
+        }
+    }
+    Ok(())
+}
+
+/// How parse_moof's error for a fragment whose data runs past the file's end starts.
+const CUT_OFF: &str = "damaged or cut-off file";
+
+/// A fragmented track's keyframes, presentation order, start and end once every fragment is in.
+fn finish_fragmented(t: &mut Track) -> Result<()> {
+    t.media_end = t.next_dts.saturating_sub(t.edit.start).saturating_add(t.edit.delay);
+    if t.samples.is_empty() {
+        return Ok(());
+    }
+    let first = t.samples.iter().map(|s| s.pts).min().unwrap_or(0);
+    t.start = if t.edit.listed { first.max(t.edit.delay) } else { first };
+    t.keys = t.samples.iter().enumerate().filter(|(_, s)| s.key).map(|(i, _)| i as u32).collect();
+    if t.keys.is_empty() {
+        return Err("damaged file: no sample is a keyframe".into());
+    }
+    let mut order: Vec<u32> = (0..t.samples.len() as u32).collect();
+    order.sort_by_key(|&i| (t.samples[i as usize].pts, i));
+    t.display_order = order;
+    Ok(())
 }
 
 fn read_at<R: Read + Seek>(r: &mut R, pos: u64, buf: &mut [u8]) -> Result<usize> {
@@ -410,7 +599,7 @@ fn check_tree(d: &[u8], depth: u32) -> Result<()> {
     }
     let mut c = Cur::new(d);
     while let Some((k, body)) = c.child()? {
-        if matches!(&k, b"trak" | b"mdia" | b"minf" | b"stbl" | b"edts" | b"dinf") {
+        if matches!(&k, b"trak" | b"mdia" | b"minf" | b"stbl" | b"edts" | b"dinf" | b"mvex" | b"traf") {
             check_tree(body, depth + 1)?;
         }
     }
@@ -421,9 +610,7 @@ fn check_tree(d: &[u8], depth: u32) -> Result<()> {
 /// Parses the contents of a moov box; `file_len` bounds the sample byte ranges.
 pub fn parse_moov(moov: &[u8], file_len: u64) -> Result<Movie> {
     check_tree(moov, 0)?;
-    if first(moov, b"mvex")?.is_some() {
-        return Err("fragmented MP4 files are not supported yet".into());
-    }
+    let mvex = first(moov, b"mvex")?;
     let mvhd = need(moov, b"mvhd", "the movie")?;
     let mut c = Cur::new(mvhd);
     let (v, _) = c.full()?;
@@ -436,6 +623,22 @@ pub fn parse_moov(moov: &[u8], file_len: u64) -> Result<Movie> {
     }
     for trak in children(moov, b"trak")? {
         movie.tracks.push(parse_trak(trak, timescale, file_len)?);
+    }
+    if let Some(mvex) = mvex {
+        movie.fragmented = true;
+        for t in &mut movie.tracks {
+            t.trex = Some((0, 0, 0));
+        }
+        for trex in children(mvex, b"trex")? {
+            let mut c = Cur::new(trex);
+            c.full()?;
+            let id = c.u32()?;
+            c.skip(4)?; // the default sample description index
+            let d = (c.u32()?, c.u32()?, c.u32()?);
+            if let Some(t) = movie.tracks.iter_mut().find(|t| t.id == id) {
+                t.trex = Some(d);
+            }
+        }
     }
     // optional boxes: a damaged one gives no tags or chapters, it does not refuse the movie
     if let Ok(Some(udta)) = first(moov, b"udta") {
@@ -618,6 +821,7 @@ fn parse_trak(trak: &[u8], movie_scale: u32, file_len: u64) -> Result<Track> {
         },
         None => Edit::default(),
     };
+    t.edit = edit;
     build_samples(stbl, &mut t, edit, file_len)?;
     t.edit_end = edit.len.map(|l| edit.delay.saturating_add(l));
     // an optional box: a damaged one does not refuse the track
@@ -649,6 +853,23 @@ fn parse_stsd(stsd: &[u8], t: &mut Track) -> Result<()> {
     let depth = e.skip(46).and_then(|_| e.u16());
     // the video sample entries played, and the box that configures each one's decoder
     let config: &[u8; 4] = match &kind {
+        k if mpeg2_entry(k, entry) => {
+            (t.width, t.height) = size?;
+            t.depth = depth?;
+            let rest = e.skip(2).ok().and_then(|_| entry.get(e.p..)).unwrap_or_default();
+            (t.colr, t.transfer, t.pasp) = (colour_box(rest), transfer_box(rest), pasp_box(rest));
+            // (the settings are in the pictures themselves: each keyframe has its sequence header)
+            t.config = Some((MPEG2, Vec::new()));
+            return Ok(());
+        }
+        k if mjpeg_entry(k, entry) || prores_entry(k) => {
+            (t.width, t.height) = size?;
+            t.depth = depth?;
+            let rest = e.skip(2).ok().and_then(|_| entry.get(e.p..)).unwrap_or_default();
+            (t.colr, t.transfer, t.pasp) = (colour_box(rest), transfer_box(rest), pasp_box(rest));
+            t.config = Some((if prores_entry(k) { PRORES } else { MJPEG }, Vec::new()));
+            return Ok(());
+        }
         b"avc1" | b"avc3" => b"avcC",
         b"hvc1" | b"hev1" => b"hvcC",
         b"vp09" => b"vpcC",
@@ -658,6 +879,7 @@ fn parse_stsd(stsd: &[u8], t: &mut Track) -> Result<()> {
             if let (Ok((w, h)), Ok(d)) = (size, depth) {
                 (t.width, t.height, t.depth) = (w, h, d);
                 t.colr = e.skip(2).ok().and_then(|_| colour_box(&entry[e.p..]));
+                t.pasp = pasp_box(entry.get(e.p..).unwrap_or_default());
             }
             return Ok(());
         }
@@ -667,6 +889,8 @@ fn parse_stsd(stsd: &[u8], t: &mut Track) -> Result<()> {
     e.skip(2)?;
     let rest = &entry[e.p..];
     t.colr = colour_box(rest);
+    t.transfer = transfer_box(rest);
+    t.pasp = pasp_box(rest);
     let Some(body) = first(rest, config)? else {
         return Err(format!("damaged file: a {} track has no {} box", fourcc(&kind), fourcc(config)));
     };
@@ -675,6 +899,59 @@ fn parse_stsd(stsd: &[u8], t: &mut Track) -> Result<()> {
     }
     t.config = Some((*config, body.to_vec()));
     Ok(())
+}
+
+/// What stands for the configuration box of MPEG-2 and MPEG-1 video, which have none of their own.
+pub const MPEG2: [u8; 4] = *b"mp2v";
+
+/// The same for Motion JPEG.
+pub const MJPEG: [u8; 4] = *b"jpeg";
+
+/// The same for ProRes.
+pub const PRORES: [u8; 4] = *b"apcn";
+
+/// Whether a video sample entry is of ProRes: 422 Proxy, LT, 422 and HQ, 4444 and 4444 XQ.
+fn prores_entry(kind: &[u8; 4]) -> bool {
+    matches!(kind, b"apco" | b"apcs" | b"apcn" | b"apch" | b"ap4h" | b"ap4x")
+}
+
+/// Whether a video sample entry is of Motion JPEG: QuickTime's Photo-JPEG and Motion JPEG format A (each field a whole
+/// JPEG; format B, whose pictures have no markers, isn't), the names cameras and Avid use, and MPEG-4 Systems' entry with
+/// JPEG's object type (0x6C).
+fn mjpeg_entry(kind: &[u8; 4], entry: &[u8]) -> bool {
+    match kind {
+        b"jpeg" | b"mjpa" | b"mjpg" | b"MJPG" | b"AVDJ" | b"dmb1" => true,
+        b"mp4v" => systems_type(entry) == Some(0x6C),
+        _ => false,
+    }
+}
+
+/// The object type an MPEG-4 Systems sample entry's esds box names.
+fn systems_type(entry: &[u8]) -> Option<u8> {
+    let d = entry.get(78..).and_then(|rest| first(rest, b"esds").ok().flatten())?;
+    crate::sound::aac::esds(d).ok().map(|e| e.0)
+}
+
+/// Whether a video sample entry is of MPEG-2 or MPEG-1 video: QuickTime's names for it (by camera: HDV, XDCAM, IMX), or
+/// MPEG-4 Systems' entry with one of their object types (14496-1 Table 5: 0x60 to 0x65 MPEG-2's profiles, 0x6A MPEG-1).
+fn mpeg2_entry(kind: &[u8; 4], entry: &[u8]) -> bool {
+    match kind {
+        b"m2v1" | b"mpg2" | b"mp2v" | b"mpg1" | b"mp1v" | b"m1v " | b"m2v " | b"xdhd" => true,
+        b"mp4v" => systems_type(entry).is_some_and(|k| matches!(k, 0x60..=0x65 | 0x6A)),
+        [b'h', b'd', b'v', n] => matches!(n, b'1'..=b'9' | b'a'),
+        [b'x', b'd', b'v', n] => matches!(n, b'1'..=b'9' | b'a'..=b'f'),
+        [b'x', b'd', b'5', n] => matches!(n, b'1'..=b'9' | b'a'..=b'f'),
+        [b'm', b'x', b'3'..=b'5', n] => matches!(n, b'n' | b'p'),
+        _ => false,
+    }
+}
+
+/// The transfer characteristics (ITU-T H.273) a video sample entry's colour box names, or else its vpcC box (VP9).
+fn transfer_box(boxes: &[u8]) -> Option<u8> {
+    let colr = first(boxes, b"colr").ok().flatten().filter(|b| matches!(b.get(..4), Some(b"nclx" | b"nclc")));
+    let colr = colr.and_then(|b| Some(u16::from_be_bytes([*b.get(6)?, *b.get(7)?]) as u8));
+    let vpcc = || first(boxes, b"vpcC").ok().flatten().filter(|b| b.first() == Some(&1)).and_then(|b| b.get(8).copied());
+    colr.filter(|&t| t != 2).or_else(vpcc).filter(|&t| t != 2)
 }
 
 /// The colour box among a video sample entry's boxes: (matrix coefficients, full range) of an 'nclx' (14496-12
@@ -691,6 +968,14 @@ fn colour_box(boxes: &[u8]) -> Option<(u16, Option<bool>)> {
         b"nclc" => Some((matrix, None)),
         _ => None,
     }
+}
+
+/// The pixel aspect ratio box among a video sample entry's boxes (14496-12 12.1.4: hSpacing and vSpacing, the
+/// shape of a pixel); None without one or with a zero or absurd one. Damage here never refuses the track.
+fn pasp_box(boxes: &[u8]) -> Option<crate::shape::Sar> {
+    let body = first(boxes, b"pasp").ok()??;
+    let mut c = Cur::new(body);
+    crate::shape::reduce(c.u32().ok()? as u64, c.u32().ok()? as u64)
 }
 
 /// An AudioSampleEntry (ISO/IEC 14496-12 12.2.3; QuickTime versions 1 and 2 add fields after it).
@@ -772,7 +1057,7 @@ pub fn parse_avcc(d: &[u8]) -> Result<AvcConfig> {
 /// The part of an edit list this reader applies: a leading empty edit (a delay) and the media time where
 /// the first real edit starts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Edit {
+pub(crate) struct Edit {
     /// Track timescale.
     delay: i64,
     start: i64,
@@ -1230,6 +1515,35 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_fragmented_file_cut_off_plays_up_to_its_last_whole_fragment() {
+        // init + two segments of the HLS fixture: one fragmented file of 2 x 30 pictures (a recording's layout)
+        let mut f = include_bytes!("../fixtures/hls/f/init.mp4").to_vec();
+        let first_end = f.len() + include_bytes!("../fixtures/hls/f/seg0.m4s").len();
+        f.extend_from_slice(include_bytes!("../fixtures/hls/f/seg0.m4s"));
+        f.extend_from_slice(include_bytes!("../fixtures/hls/f/seg1.m4s"));
+        let whole = read(&mut Cursor::new(&f[..])).unwrap();
+        assert_eq!((whole.h264_track().unwrap().samples.len(), whole.cut_at), (60, None));
+        let mut partial = 0;
+        for cut in (1350..f.len()).step_by(7) {
+            let m = read(&mut Cursor::new(&f[..cut]));
+            if cut < first_end {
+                // the first fragment isn't whole yet: nothing plays (refused, or the header alone with no samples)
+                assert!(m.is_err() || m.as_ref().unwrap().h264_track().map_or(0, |t| t.samples.len()) == 0, "cut {cut}");
+                continue;
+            }
+            let m = m.unwrap_or_else(|e| panic!("cut {cut}: {e}"));
+            let n = m.h264_track().unwrap().samples.len();
+            // the first fragment whole; the second only when it is whole too
+            assert_eq!(n, if cut >= f.len() { 60 } else { 30 }, "cut {cut}");
+            assert!(m.cut_at.is_some() || cut == first_end, "cut {cut}");
+            partial += 1;
+        }
+        assert!(partial > 1000, "{partial}");
+        // the control: a plain (unfragmented) file cut anywhere is still refused
+        assert!(read(&mut Cursor::new(&P64[..P64.len() - 1])).is_err());
+    }
+
+    #[test]
     fn every_truncation_is_an_error() {
         // moov is at the end of b64: every cut loses it or part of it
         let mut errors = 0;
@@ -1329,4 +1643,15 @@ pub(crate) mod tests {
         f[moov_at..moov_at + 4].copy_from_slice(&u32::MAX.to_be_bytes());
         assert!(read(&mut Cursor::new(&f)).is_err());
     }
+
+    #[test]
+    fn the_pasp_box_gives_the_pixels_shape() {
+        let pasp = |h: u32, v: u32| [&24u32.to_be_bytes()[..], b"colr", &[0u8; 16], &16u32.to_be_bytes(), b"pasp", &h.to_be_bytes(), &v.to_be_bytes()].concat();
+        assert_eq!(pasp_box(&pasp(64, 45)), Some((64, 45)));
+        assert_eq!(pasp_box(&pasp(128, 90)), Some((64, 45)));
+        assert_eq!(pasp_box(&pasp(0, 1)), None);
+        assert_eq!(pasp_box(&pasp(1, 0)), None);
+        assert_eq!(pasp_box(&[&24u32.to_be_bytes()[..], b"colr", &[0u8; 16]].concat()), None);
+    }
+
 }

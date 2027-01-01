@@ -4,10 +4,10 @@
 //! from the codec's own headers (H.264 and HEVC VUI, the AV1 sequence header, the VP9 key frame header, Theora's
 //! identification header, MPEG-4 Part 2's visual object header, a PNG's IHDR, the depth of a QuickTime RLE or
 //! uncompressed AVI picture) and the container's colour (MP4 colr and vpcC, Matroska Colour). An empty name means
-//! reelport does not read that codec's headers (MJPEG, ProRes, FFV1, ...): ask another tool.
+//! reelport does not read that codec's headers (FFV1, DNxHD, ...): ask another tool.
 //!
 //! How the names and the precedence were found (ffprobe 9.0.1 run as a program on files made for it, some with
-//! their headers changed by hand; ConvertAll work/m10/bb10b5*.py):
+//! their headers changed by hand; Latheport work/m10/bb10b5*.py):
 //! - a matrix the container names wins over the codec's: MP4 colr (nclx or nclc) or vpcC with any value but 2
 //!   (3 is "reserved"); Matroska Colour with any value but 2 and 3 (3 falls back to the codec's);
 //! - H.264 and HEVC at 8 bits in full range are "yuvj" formats; the codec's VUI decides the range when it gives
@@ -26,6 +26,11 @@ const MATRIX: [&str; 18] = [
 /// ffprobe's name for an H.273 matrix_coefficients value ("" past the table: not known here).
 pub fn matrix_name(m: u16) -> &'static str {
     MATRIX.get(m as usize).copied().unwrap_or("")
+}
+
+/// The H.273 matrix_coefficients value of an ffprobe color_space name (None for a name not in the table).
+pub fn matrix_number(name: &str) -> Option<u8> {
+    MATRIX.iter().position(|&m| m == name).map(|i| i as u8)
 }
 
 /// The pixel format and colour matrix as ffprobe names them ("" when not known here).
@@ -108,11 +113,13 @@ pub struct Coded {
     pub j_names: bool,
     /// H.264: 4:0:0 is handed out as 4:2:0.
     pub gray_as_420: bool,
+    /// There is an alpha channel beside the colours.
+    pub alpha: bool,
 }
 
 impl Coded {
     fn new(chroma: Chroma, depth: u32, matrix: u16) -> Coded {
-        Coded { chroma, depth, rgb: false, matrix, full: None, j_names: false, gray_as_420: false }
+        Coded { chroma, depth, rgb: false, matrix, full: None, j_names: false, gray_as_420: false, alpha: false }
     }
 
     /// The pixel format and colour matrix with the container's colour applied.
@@ -132,9 +139,9 @@ impl Coded {
             match chroma {
                 Chroma::Gray => format!("gray{bits}"),
                 Chroma::C420 => format!("yuv{}420p{bits}", if j { "j" } else { "" }),
-                Chroma::C422 => format!("yuv{}422p{bits}", if j { "j" } else { "" }),
+                Chroma::C422 => format!("yuv{}422p{bits}", if self.alpha { "a" } else if j { "j" } else { "" }),
                 Chroma::C440 => format!("yuv440p{bits}"),
-                Chroma::C444 => format!("yuv{}444p{bits}", if j { "j" } else { "" }),
+                Chroma::C444 => format!("yuv{}444p{bits}", if self.alpha { "a" } else if j { "j" } else { "" }),
             }
         };
         Look { pix_fmt: pix, color_space: matrix_name(b.matrix.unwrap_or(self.matrix)).into() }
@@ -156,6 +163,40 @@ pub fn h264(s: &crate::h264::Sps) -> Coded {
 pub fn hevc(s: &crate::hevc::Sps) -> Coded {
     let chroma = Chroma::from_idc(s.chroma_format_idc);
     Coded { rgb: chroma == Chroma::C444 && s.matrix == 0, full: s.range_given.then_some(s.full_range), j_names: true, ..Coded::new(chroma, s.bit_depth_luma as u32, s.matrix as u16) }
+}
+
+/// MPEG-2 video: 8 bits, the sequence extension's chroma format, the sequence display extension's matrix.
+pub fn mpeg2(s: &crate::mpeg2::Sequence) -> Coded {
+    let chroma = Chroma::from_idc(s.ext.map_or(1, |e| e.chroma_format as u32));
+    Coded::new(chroma, 8, s.matrix().map_or(2, u16::from))
+}
+
+/// VP8 is always 8-bit 4:2:0 and names no matrix (RFC 6386 section 9.2).
+pub fn vp8() -> Coded {
+    Coded::new(Chroma::C420, 8, 2)
+}
+
+/// JPEG's own colours: BT.601's matrix at full range (T.871), whatever the picture says. Nothing for a damaged one.
+pub fn mjpeg(first: &[u8]) -> Coded {
+    use crate::soft::mjpeg::Layout;
+    let i = crate::soft::mjpeg::info(first).unwrap_or_default();
+    let chroma = match i.layout {
+        Layout::Gray => Chroma::Gray,
+        Layout::Yuv422 => Chroma::C422,
+        Layout::Yuv444 => Chroma::C444,
+        Layout::Yuv440 => Chroma::C440,
+        _ => Chroma::C420,
+    };
+    Coded { full: Some(!i.limited), j_names: true, ..Coded::new(chroma, i.bits as u32, 5) }
+}
+
+/// ProRes: 4:2:2 in 10 bits or 4:4:4 in 12, with its alpha channel, and the matrix its frame header names. Nothing for a
+/// damaged one.
+pub fn prores(first: &[u8]) -> Option<Coded> {
+    let i = crate::soft::prores::info(first).ok()?;
+    let matrix = if i.matrix == 0 { 2 } else { i.matrix as u16 };
+    let (chroma, depth) = if i.c444 { (Chroma::C444, 12) } else { (Chroma::C422, 10) };
+    Some(Coded { alpha: i.alpha != 0, ..Coded::new(chroma, depth, matrix) })
 }
 
 pub fn av1(s: &crate::av1::SequenceHeader) -> Coded {
@@ -312,6 +353,10 @@ mod tests {
     #[test]
     fn names_and_precedence() {
         assert_eq!((matrix_name(0), matrix_name(1), matrix_name(2), matrix_name(6), matrix_name(17), matrix_name(18)), ("gbr", "bt709", "unknown", "smpte170m", "ycgco-ro", ""));
+        for m in 0..18u8 {
+            assert_eq!(matrix_number(matrix_name(m as u16)), Some(m));
+        }
+        assert_eq!((matrix_number(""), matrix_number("bt601")), (None, None));
         let c = Coded { j_names: true, ..Coded::new(Chroma::C420, 8, 1) };
         // the container's matrix wins unless it says unspecified (MP4) or unspecified/reserved (Matroska)
         assert_eq!(c.look(Boxed::mp4(Some((6, Some(false))), None)).color_space, "smpte170m");

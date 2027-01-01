@@ -1,19 +1,15 @@
-//! AAC, MP3 and ALAC through Windows Media Foundation: the AAC decoder MFT (CLSID_CMSAACDecMFT), the Windows Media
-//! MP3 decoder (CLSID_CMP3DecMediaObject, used through IMFTransform) and the ALAC decoder MFT (CLSID_CMSALACDecMFT),
-//! black boxes driven through their documented COM interfaces (learn.microsoft.com: "AAC Decoder", "Windows Media
-//! MP3 Decoder", "ALAC Decoder", IMFTransform, IMFMediaType,
+//! Windows Media Foundation's sound decoders, for the tests to compare reelport's own with (not part of the library): the
+//! AAC decoder MFT (CLSID_CMSAACDecMFT), the Windows Media MP3 decoder (CLSID_CMP3DecMediaObject, used through
+//! IMFTransform), the MPEG audio decoder MFT
+//! (CLSID_MSMPEGAudDecMFT: MPEG-1 and MPEG-2 layers I and II, mono and stereo) and the ALAC decoder MFT
+//! (CLSID_CMSALACDecMFT), black boxes driven through their documented COM interfaces (learn.microsoft.com: "AAC
+//! Decoder", "Windows Media MP3 Decoder", "MPEG Audio Decoder", "ALAC Decoder", IMFTransform, IMFMediaType,
 //! IMFSample, IMFMediaBuffer). Declared by hand like `sys.rs`: methods by their vtable slots, which follow the
 //! order of the methods in the Windows SDK headers (mftransform.h, mfobjects.h).
 //!
-//! Optional at run time: mfplat.dll is loaded when the first such track is opened. Without it (Windows N
-//! editions without the Media Feature Pack) or without the decoder, the track is refused with a message that
-//! says so; nothing else depends on it. `pretend_missing` (and REELPORT_TEST_NO_MEDIA_FOUNDATION=1) makes it
-//! look missing, for the tests.
-//!
 //! The AAC and MP3 decoders give 32-bit floats in WAVE channel order with a channel mask; the ALAC decoder gives
 //! integer PCM only (its registered output type), which is kept as integers (lossless). One compressed frame goes
-//! in at a time; whatever comes out is appended. `drain` gives what the decoder still holds at the end, `flush` drops
-//! it (a seek).
+//! in at a time; whatever comes out is appended. `drain` gives what the decoder still holds at the end.
 
 #![allow(non_snake_case)]
 
@@ -35,6 +31,8 @@ const MF_AUDIO_FORMAT_MP3: GUID = wave(0x0055);
 const MF_AUDIO_FORMAT_AAC: GUID = wave(0x1610);
 const MF_AUDIO_FORMAT_PCM: GUID = wave(0x0001);
 const MF_AUDIO_FORMAT_ALAC: GUID = wave(0x6C61);
+// "MPEG-1 audio payload", WAVE_FORMAT_MPEG
+const MF_AUDIO_FORMAT_MPEG: GUID = wave(0x0050);
 
 // Media type attributes (mfapi.h). Their values are checked against the types the decoders themselves offer
 // (tests::the_decoders_offer_the_attributes_used_here).
@@ -55,17 +53,24 @@ const CLSID_CMP3DECMEDIAOBJECT: GUID = GUID(0xbbeea841, 0x0a63, 0x4f52, [0xa7, 0
 // the class registered as "Microsoft ALAC Audio Decoder MFT" (MSAlacDecoder.dll; its registered input type is
 // MFAudioFormat_ALAC, its output type MFAudioFormat_PCM: HKLM\SOFTWARE\Classes\MediaFoundation\Transforms)
 const CLSID_CMSALACDECMFT: GUID = GUID(0xc0cd7d12, 0x31fc, 0x4bbc, [0xb3, 0x63, 0x73, 0x22, 0xee, 0x3e, 0x18, 0x79]);
+// CLSID_MSMPEGAudDecMFT: the class registered as "Microsoft MPEG Audio Decoder MFT" (MSAudDecMFT.dll;
+// HKLM\SOFTWARE\Classes\MediaFoundation\Transforms), whose input type is MFAudioFormat_MPEG
+const CLSID_MSMPEGAUDDECMFT: GUID = GUID(0x70707b39, 0xb2ca, 0x4015, [0xab, 0xea, 0xf8, 0x44, 0x7d, 0x22, 0xd8, 0x8b]);
+// Its transform attribute CODECAPI_AVDecAudioDualMonoReproMode (its page: read/write, default LEFT_MONO), found
+// among the three attributes the decoder keeps (tests::mpa_decoder_attributes): the one holding 1 (LEFT_MONO) that
+// decoding leaves alone; the other two are the bit rate (0, then the stream's 192000) and the read-only
+// AVDecAudioDualMono. eAVDecAudioDualMonoReproMode_STEREO is 0.
+const CODECAPI_AVDECAUDIODUALMONOREPROMODE: GUID = GUID(0xa5106186, 0xcc94, 0x4bc9, [0x8c, 0xd9, 0xaa, 0x2f, 0x61, 0xf6, 0x80, 0x7e]);
+const DUAL_MONO_STEREO: u32 = 0;
 const IID_IMFTRANSFORM: GUID = GUID(0xbf94c121, 0x5b05, 0x4e6f, [0x80, 0x00, 0xba, 0x59, 0x89, 0x61, 0x41, 0x4d]);
 
 const MF_E_TRANSFORM_NEED_MORE_INPUT: i32 = 0xC00D6D72u32 as i32;
 const MF_E_TRANSFORM_STREAM_CHANGE: i32 = 0xC00D6D61u32 as i32;
 const MF_E_NOTACCEPTING: i32 = 0xC00D36B5u32 as i32;
-const MFT_MESSAGE_COMMAND_FLUSH: u32 = 0;
 const MFT_MESSAGE_COMMAND_DRAIN: u32 = 1;
 const MFT_MESSAGE_NOTIFY_BEGIN_STREAMING: u32 = 0x1000_0000;
 const MFT_MESSAGE_NOTIFY_START_OF_STREAM: u32 = 0x1000_0003;
 const MFT_OUTPUT_STREAM_PROVIDES_SAMPLES: u32 = 0x100;
-const MP3_ADVANCE: i64 = 528;
 const MF_VERSION: u32 = 0x0002_0070;
 const MFSTARTUP_LITE: u32 = 1;
 const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x800;
@@ -93,7 +98,7 @@ const UNLOCK: usize = 4;
 const SET_CURRENT_LENGTH: usize = 6;
 // IMFTransform
 const GET_OUTPUT_STREAM_INFO: usize = 7;
-#[cfg(test)]
+const GET_ATTRIBUTES: usize = 8;
 const GET_INPUT_AVAILABLE_TYPE: usize = 13;
 const GET_OUTPUT_AVAILABLE_TYPE: usize = 14;
 const SET_INPUT_TYPE: usize = 15;
@@ -122,9 +127,11 @@ type MFStartupFn = unsafe extern "system" fn(u32, u32) -> i32;
 type MFCreateFn = unsafe extern "system" fn(*mut *mut c_void) -> i32;
 type MFCreateMemoryBufferFn = unsafe extern "system" fn(u32, *mut *mut c_void) -> i32;
 
-#[link(name = "kernel32")]
-extern "system" {
-    fn LoadLibraryExW(name: *const u16, file: isize, flags: u32) -> isize;
+windows_api! {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryExW(name: *const u16, file: isize, flags: u32) -> isize;
+    }
 }
 
 struct Api {
@@ -134,33 +141,24 @@ struct Api {
 }
 
 static API: OnceLock<std::result::Result<Api, String>> = OnceLock::new();
-thread_local! {
-    static PRETEND_MISSING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
 /// What a track says when Media Foundation cannot be used.
-pub const MISSING: &str = "Windows Media Foundation is not available on this PC (Windows N editions need the Media Feature Pack)";
+pub const MISSING: &str = if cfg!(windows) {
+    "Windows Media Foundation is not available on this PC (Windows N editions need the Media Feature Pack)"
+} else {
+    "reelport has no decoder of its own for these on this system yet"
+};
 
-/// Test-only: makes Media Foundation look missing (as on a Windows N edition) to this thread, or present again.
-pub fn pretend_missing(on: bool) {
-    PRETEND_MISSING.with(|p| p.set(on));
-}
-
-fn missing() -> bool {
-    PRETEND_MISSING.with(|p| p.get()) || std::env::var_os("REELPORT_TEST_NO_MEDIA_FOUNDATION").is_some_and(|v| v == "1")
-}
+/// MPEG-2 layer I at 22.05 kHz, which Windows' MPEG audio decoder does not decode whole.
+const LAYER1_22K: &str = "MPEG audio layer I at 22.05 kHz is not played by reelport: Windows' MPEG audio decoder drops its padded frames";
 
 fn api() -> Result<&'static Api> {
-    if missing() {
-        return Err(format!("{MISSING}, so AAC, MP3 and ALAC sound cannot be played"));
-    }
     API.get_or_init(|| {
         // SAFETY: loading a system DLL by name from System32 only, and looking up exported functions whose
         // signatures are the documented ones
         unsafe {
             let m = LoadLibraryExW(crate::sys::wide("mfplat.dll").as_ptr(), 0, LOAD_LIBRARY_SEARCH_SYSTEM32);
             if m == 0 {
-                return Err(format!("{MISSING}, so AAC, MP3 and ALAC sound cannot be played"));
+                return Err(format!("{MISSING}, so AAC sound cannot be played"));
             }
             let get = |name: &[u8]| crate::sys::GetProcAddress(m, name.as_ptr());
             let (s, t, sa, b) = (get(b"MFStartup\0"), get(b"MFCreateMediaType\0"), get(b"MFCreateSample\0"), get(b"MFCreateMemoryBuffer\0"));
@@ -217,18 +215,9 @@ impl Attrs<'_> {
     }
 }
 
-/// What to decode.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Input {
-    /// Raw AAC frames (raw_data_block) with their AudioSpecificConfig: the core (before SBR) rate and channels.
-    Aac { config: Vec<u8>, rate: u32, channels: u32 },
-    /// MPEG audio layer 3 frames, header included.
-    Mp3 { rate: u32, channels: u32 },
-    /// ALAC packets with their magic cookie (`alac.rs`) and its fields: samples per packet, rate, channels, bits.
-    Alac { cookie: Vec<u8>, frame: u32, rate: u32, channels: u32, bits: u32 },
-}
+pub use super::own::Input;
 
-/// One decoder MFT, set up for one input format, giving floats.
+/// One decoder set up for one input format, giving floats.
 pub struct Decoder {
     mft: Com,
     pub rate: u32,
@@ -244,16 +233,6 @@ pub struct Decoder {
     started: bool,
     time: i64,
     input: Input,
-    /// Test-only: a release of the output sample left out (a lost reference the leak check must catch).
-    pub lose_release: bool,
-    /// The output format changed (the decoder found SBR or PS): set until the owner clears it.
-    pub changed: bool,
-    /// Test-only: the first two output channels swapped (a control that must fail a comparison).
-    pub swap_channels: bool,
-    /// ALAC: packets decoded, and those the decoder gave no samples for (damage, or what Windows' decoder does
-    /// not take: measured, a packet where a long run of the most negative value turns to 0).
-    pub packets: u64,
-    pub empty: u64,
 }
 
 // SAFETY: the decoders run in the multithreaded apartment (each thread that uses one joins it first) and one
@@ -263,11 +242,17 @@ unsafe impl Send for Decoder {}
 impl Decoder {
     pub fn new(input: Input) -> Result<Decoder> {
         let api = api()?;
+        if let Input::Mpa { layer: 1, rate: 22050, .. } = input {
+            // measured: the decoder gives nothing for the padded frames (two in three at 22.05 kHz) and plays the
+            // rest; layer I at its other rates, and layer II at 22.05 kHz, decode whole
+            return Err(LAYER1_22K.into());
+        }
         // SAFETY: joining the multithreaded apartment (a thread already in one is left as it is)
         unsafe { CoInitializeEx(null_mut(), COINIT_MULTITHREADED) };
         let (clsid, name) = match &input {
             Input::Aac { .. } => (&CLSID_CMSAACDECMFT, "AAC"),
             Input::Mp3 { .. } => (&CLSID_CMP3DECMEDIAOBJECT, "MP3"),
+            Input::Mpa { .. } => (&CLSID_MSMPEGAUDDECMFT, "MPEG audio"),
             Input::Alac { .. } => (&CLSID_CMSALACDECMFT, "ALAC"),
         };
         let mut mft = Com::null();
@@ -289,13 +274,26 @@ impl Decoder {
                 // the part of HEAACWAVEINFO after its WAVEFORMATEX (payload type, profile level, struct type,
                 // reserved), then the AudioSpecificConfig
                 let mut user = vec![0u8, 0, 0xFE, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-                user.extend_from_slice(config);
+                user.extend(super::aac::parse_config(config)?.for_decoder(config));
                 a.set_blob(&MF_MT_USER_DATA, &user)?;
             }
             Input::Mp3 { rate, channels } => {
                 a.set_guid(&MF_MT_SUBTYPE, &MF_AUDIO_FORMAT_MP3)?;
                 a.set_u32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, *rate)?;
                 a.set_u32(&MF_MT_AUDIO_NUM_CHANNELS, *channels)?;
+            }
+            Input::Mpa { rate, channels, .. } => {
+                // rate and channels are optional for this decoder; given, they must be MPEG's (its page)
+                a.set_guid(&MF_MT_SUBTYPE, &MF_AUDIO_FORMAT_MPEG)?;
+                // (left out, the decoder still drops padded layer I frames at 22.05 kHz: measured)
+                a.set_u32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, *rate)?;
+                a.set_u32(&MF_MT_AUDIO_NUM_CHANNELS, *channels)?;
+                // dual channel streams as two channels, not the left one twice (the decoder's default)
+                let mut t = Com::null();
+                // SAFETY: IMFTransform::GetAttributes(IMFAttributes**)
+                if unsafe { mft.method::<unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32>(GET_ATTRIBUTES)(mft.0, &mut t.0) } >= 0 && !t.is_null() {
+                    Attrs(&t).set_u32(&CODECAPI_AVDECAUDIODUALMONOREPROMODE, DUAL_MONO_STEREO)?;
+                }
             }
             Input::Alac { cookie, rate, channels, bits, .. } => {
                 a.set_guid(&MF_MT_SUBTYPE, &MF_AUDIO_FORMAT_ALAC)?;
@@ -312,7 +310,7 @@ impl Decoder {
         if hr < 0 {
             return Err(format!("Windows' {name} decoder does not take this stream ({}; 0x{:08x})", describe(&input), hr as u32));
         }
-        let mut d = Decoder { mft, rate: 0, channels: 0, mask: 0, out_bits: 0, order: None, out_size: 0, provides: false, out_sample: Com::null(), started: false, time: 0, input, lose_release: false, changed: false, swap_channels: false, packets: 0, empty: 0 };
+        let mut d = Decoder { mft, rate: 0, channels: 0, mask: 0, out_bits: 0, order: None, out_size: 0, provides: false, out_sample: Com::null(), started: false, time: 0, input };
         d.pick_output(api)?;
         Ok(d)
     }
@@ -347,7 +345,13 @@ impl Decoder {
                 }
                 0
             };
-            if ch > 0 && rate > 0 && best.as_ref().is_none_or(|b| (ch, bits) > (b.1, b.4)) {
+            // the MPEG audio decoder offers stereo for every stream, and mono too for a mono one (its page): a mono
+            // stream stays mono
+            let rank = |c: u32| match self.input {
+                Input::Mpa { channels, .. } => (c == channels, c),
+                _ => (true, c),
+            };
+            if ch > 0 && rate > 0 && best.as_ref().is_none_or(|b| (rank(ch), bits) > (rank(b.1), b.4)) {
                 best = Some((t, ch, rate, mask, bits));
             }
         }
@@ -405,6 +409,7 @@ impl Decoder {
         let dur: i64 = match &self.input {
             Input::Aac { rate, .. } => 1024 * 10_000_000 / (*rate).max(1) as i64,
             Input::Mp3 { rate, .. } => 1152 * 10_000_000 / (*rate).max(1) as i64,
+            Input::Mpa { layer, rate, .. } => (if *layer == 1 { 384 } else { 1152 }) * 10_000_000 / (*rate).max(1) as i64,
             Input::Alac { frame, rate, .. } => *frame as i64 * 10_000_000 / (*rate).max(1) as i64,
         };
         // SAFETY: IMFSample::SetSampleTime(LONGLONG) and SetSampleDuration(LONGLONG)
@@ -429,21 +434,7 @@ impl Decoder {
             break;
         }
         self.pull(api, out)?;
-        let n = (self.len(out) - before) / self.channels.max(1) as usize;
-        if matches!(self.input, Input::Alac { .. }) {
-            self.packets += 1;
-            self.empty += (n == 0) as u64;
-        }
-        Ok(n)
-    }
-
-    /// The codec's name.
-    pub fn input_kind(&self) -> &'static str {
-        match self.input {
-            Input::Aac { .. } => "AAC",
-            Input::Mp3 { .. } => "MP3",
-            Input::Alac { .. } => "ALAC",
-        }
+        Ok((self.len(out) - before) / self.channels.max(1) as usize)
     }
 
     /// The samples in `out` of the kind this decoder gives.
@@ -458,10 +449,7 @@ impl Decoder {
     /// Takes every output the decoder has ready.
     fn pull(&mut self, api: &Api, out: &mut super::Out) -> Result<()> {
         for _ in 0..64 {
-            // the control: a new output sample each time, its release lost
-            let fresh = if self.lose_release && !self.provides { Some(new_sample(api, self.out_size)?) } else { None };
-            let target = fresh.as_ref().map_or(self.out_sample.0, |f| f.0);
-            let mut db = OutputDataBuffer { stream_id: 0, sample: if self.provides { null_mut() } else { target }, status: 0, events: null_mut() };
+            let mut db = OutputDataBuffer { stream_id: 0, sample: if self.provides { null_mut() } else { self.out_sample.0 }, status: 0, events: null_mut() };
             let mut status = 0u32;
             if !self.provides {
                 // SAFETY: IMFSample::GetBufferByIndex then IMFMediaBuffer::SetCurrentLength(0): the buffer is reused
@@ -481,15 +469,11 @@ impl Decoder {
                 return Ok(());
             }
             if hr == MF_E_TRANSFORM_STREAM_CHANGE {
-                let was = (self.channels, self.rate);
                 self.pick_output(api)?;
-                if (self.channels, self.rate) != was {
-                    self.changed = true;
-                }
                 continue;
             }
             check(hr, "ProcessOutput")?;
-            let sample = if self.provides { Com(db.sample) } else { fresh.as_ref().unwrap_or(&self.out_sample).share() };
+            let sample = if self.provides { Com(db.sample) } else { self.out_sample.share() };
             if sample.is_null() {
                 continue;
             }
@@ -504,38 +488,8 @@ impl Decoder {
                     }
                 }
             }
-            if self.swap_channels && self.channels >= 2 {
-                let ch = self.channels as usize;
-                if self.out_bits == 0 {
-                    out.float[at..].chunks_exact_mut(ch).for_each(|f| f.swap(0, 1));
-                } else {
-                    out.int[at..].chunks_exact_mut(ch).for_each(|f| f.swap(0, 1));
-                }
-            }
-            if self.lose_release {
-                std::mem::forget(sample);
-                std::mem::forget(fresh);
-            }
         }
         Ok(())
-    }
-
-    /// How many samples of the standard decoded stream the decoder's output leaves out at its start, so that
-    /// its sample k is the stream's sample k + advance. Windows' MP3 decoder: 528 (measured: its output leads
-    /// FFmpeg's by 528 samples on every file of the accuracy set, and it gives the first frame's samples only
-    /// with the second's); its AAC and ALAC decoders: 0.
-    pub fn advance(&self) -> i64 {
-        match self.input {
-            Input::Mp3 { .. } => MP3_ADVANCE,
-            Input::Aac { .. } | Input::Alac { .. } => 0,
-        }
-    }
-
-    /// The input's sampling rate (the AAC core's, before SBR).
-    pub fn input_rate(&self) -> u32 {
-        match &self.input {
-            Input::Aac { rate, .. } | Input::Mp3 { rate, .. } | Input::Alac { rate, .. } => *rate,
-        }
     }
 
     /// What the decoder still holds at the end of the stream.
@@ -549,11 +503,189 @@ impl Decoder {
         self.pull(api, out)?;
         Ok((self.len(out) - before) / self.channels.max(1) as usize)
     }
+}
 
-    /// Drops everything in the decoder (a seek).
-    pub fn flush(&mut self) {
-        self.message(MFT_MESSAGE_COMMAND_FLUSH);
-        self.time = 0;
+// The encoder side, for making test streams only (layer I has no encoder in FFmpeg): Windows' MPEG-2 audio encoder
+// MFT (learn.microsoft.com "MPEG-2 Audio Encoder": MPEG-1 and MPEG-2 LSF, layers 1 and 2, mono and stereo), the
+// class registered as "Microsoft MPEG-2 Audio Encoder MFT" (msmpeg2enc.dll).
+const CLSID_CMPEG2AUDIOENCODERMFT: GUID = GUID(0x46a4dd5c, 0x73f8, 0x4304, [0x94, 0xdf, 0x30, 0x8f, 0x76, 0x09, 0x74, 0xf4]);
+const IID_ICODECAPI: GUID = GUID(0x901db4c7, 0x31ce, 0x41a2, [0x85, 0xdc, 0x8f, 0xa0, 0xbf, 0x41, 0xb8, 0xda]);
+// codecapi.h's property keys; checked by encode_mpa itself: the encoder must say it supports each, its layer must
+// read back as the documented default (2) before it is changed, and every frame written must carry the layer,
+// bit rate and mode asked (mpa_header), else encode_mpa fails
+const CODECAPI_AVENCMPALAYER: GUID = GUID(0x9d377230, 0xf91b, 0x453d, [0x9c, 0xe0, 0x78, 0x44, 0x54, 0x14, 0xc2, 0x2d]);
+const CODECAPI_AVENCCOMMONMEANBITRATE: GUID = GUID(0xf7222374, 0x2144, 0x4815, [0xb5, 0x50, 0xa3, 0x7f, 0x8e, 0x12, 0xee, 0x52]);
+const CODECAPI_AVENCMPACODINGMODE: GUID = GUID(0xb16ade03, 0x4b93, 0x43d7, [0xa5, 0x50, 0x90, 0xb4, 0xfe, 0x22, 0x45, 0x37]);
+const MF_MT_AUDIO_AVG_BYTES_PER_SECOND: GUID = GUID(0x1aab75c8, 0xcfef, 0x451c, [0xab, 0x95, 0xac, 0x03, 0x4b, 0x8e, 0x17, 0x31]);
+// ICodecAPI slots (after IUnknown's 3): IsSupported, IsModifiable, GetParameterRange, GetParameterValues,
+// GetDefaultValue, GetValue, SetValue
+const CODECAPI_IS_SUPPORTED: usize = 3;
+const CODECAPI_GET_VALUE: usize = 8;
+const CODECAPI_SET_VALUE: usize = 9;
+const VT_UI4: u16 = 19;
+
+#[repr(C)]
+#[derive(Default)]
+struct Variant {
+    vt: u16,
+    reserved: [u16; 3],
+    value: u64,
+    rest: u64,
+}
+
+/// MPEG audio frames made by Windows' MPEG-2 audio encoder from interleaved floats (test streams: layer I has no
+/// encoder in FFmpeg). `layer` 1 or 2, `kbps` one of the layer's bit rates, `mode` the eAVEncMPACodingMode value
+/// for 2 channels (None: the encoder's default, stereo). The frames are checked: each must parse with the layer,
+/// rate, channels and bit rate asked.
+pub fn encode_mpa(pcm: &[f32], rate: u32, channels: u32, layer: u8, kbps: u32, mode: Option<u32>) -> Result<Vec<u8>> {
+    let api = api()?;
+    // SAFETY: COM calls on the encoder MFT and its ICodecAPI through their documented vtable slots, with
+    // arguments of the documented types; every object made here is released by Com's Drop
+    unsafe {
+        CoInitializeEx(null_mut(), COINIT_MULTITHREADED);
+        let mut mft = Com::null();
+        check(CoCreateInstance(&CLSID_CMPEG2AUDIOENCODERMFT, null_mut(), CLSCTX_ALL, &IID_IMFTRANSFORM, &mut mft.0), "creating the MPEG-2 audio encoder")?;
+        // output first (its page): the offered type with this rate and channel count
+        let mut chosen = None;
+        for i in 0..256 {
+            let mut t = Com::null();
+            if mft.method::<unsafe extern "system" fn(*mut c_void, u32, u32, *mut *mut c_void) -> i32>(GET_OUTPUT_AVAILABLE_TYPE)(mft.0, 0, i, &mut t.0) < 0 || t.is_null() {
+                break;
+            }
+            let a = Attrs(&t);
+            if a.u32(&MF_MT_AUDIO_SAMPLES_PER_SECOND) == Some(rate) && a.u32(&MF_MT_AUDIO_NUM_CHANNELS) == Some(channels) {
+                chosen = Some(t);
+                break;
+            }
+        }
+        let out_type = chosen.ok_or_else(|| format!("the MPEG-2 audio encoder offers no output at {rate} Hz, {channels} channels"))?;
+        if layer == 2 {
+            Attrs(&out_type).set_u32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, kbps * 1000 / 8)?;
+        }
+        check(mft.method::<unsafe extern "system" fn(*mut c_void, u32, *mut c_void, u32) -> i32>(SET_OUTPUT_TYPE)(mft.0, 0, out_type.0, 0), "the encoder's SetOutputType")?;
+        let mut input = None;
+        for i in 0..16 {
+            let mut t = Com::null();
+            if mft.method::<unsafe extern "system" fn(*mut c_void, u32, u32, *mut *mut c_void) -> i32>(GET_INPUT_AVAILABLE_TYPE)(mft.0, 0, i, &mut t.0) < 0 || t.is_null() {
+                break;
+            }
+            if Attrs(&t).guid(&MF_MT_SUBTYPE) == Some(MF_AUDIO_FORMAT_FLOAT) {
+                input = Some(t);
+                break;
+            }
+        }
+        let in_type = input.ok_or("the MPEG-2 audio encoder offers no float input")?;
+        check(mft.method::<unsafe extern "system" fn(*mut c_void, u32, *mut c_void, u32) -> i32>(SET_INPUT_TYPE)(mft.0, 0, in_type.0, 0), "the encoder's SetInputType")?;
+        let api_c = mft.query(&IID_ICODECAPI).map_err(|hr| format!("the encoder has no ICodecAPI (0x{:08x})", hr as u32))?;
+        for (key, name) in [(&CODECAPI_AVENCMPALAYER, "AVEncMPALayer"), (&CODECAPI_AVENCCOMMONMEANBITRATE, "AVEncCommonMeanBitRate"), (&CODECAPI_AVENCMPACODINGMODE, "AVEncMPACodingMode")] {
+            if api_c.method::<unsafe extern "system" fn(*mut c_void, *const GUID) -> i32>(CODECAPI_IS_SUPPORTED)(api_c.0, key) != 0 {
+                return Err(format!("the encoder does not support {name}: the property key is wrong"));
+            }
+        }
+        let mut v = Variant::default();
+        check(api_c.method::<unsafe extern "system" fn(*mut c_void, *const GUID, *mut Variant) -> i32>(CODECAPI_GET_VALUE)(api_c.0, &CODECAPI_AVENCMPALAYER, &mut v), "GetValue(AVEncMPALayer)")?;
+        if v.vt != VT_UI4 || v.value as u32 != 2 {
+            return Err(format!("AVEncMPALayer reads {} (type {}), not the documented default 2", v.value as u32, v.vt));
+        }
+        let set = |key: &GUID, value: u32, name: &str| -> Result<()> {
+            let mut v = Variant { vt: VT_UI4, value: value as u64, ..Default::default() };
+            check(api_c.method::<unsafe extern "system" fn(*mut c_void, *const GUID, *mut Variant) -> i32>(CODECAPI_SET_VALUE)(api_c.0, key, &mut v), name)
+        };
+        if layer == 1 {
+            set(&CODECAPI_AVENCMPALAYER, 1, "SetValue(AVEncMPALayer)")?;
+            set(&CODECAPI_AVENCCOMMONMEANBITRATE, kbps * 1000, "SetValue(AVEncCommonMeanBitRate)")?;
+        }
+        if let Some(m) = mode {
+            set(&CODECAPI_AVENCMPACODINGMODE, m, "SetValue(AVEncMPACodingMode)")?;
+        }
+        let mut info = OutputStreamInfo::default();
+        check(mft.method::<unsafe extern "system" fn(*mut c_void, u32, *mut OutputStreamInfo) -> i32>(GET_OUTPUT_STREAM_INFO)(mft.0, 0, &mut info), "GetOutputStreamInfo")?;
+        let provides = info.flags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES != 0;
+        let out_size = info.size.max(8192);
+        let mft_ref = &mft;
+        let mut frames = Vec::new();
+        let pull = |frames: &mut Vec<u8>| -> Result<()> {
+            for _ in 0..1024 {
+                let s = if provides { Com::null() } else { new_sample(api, out_size)? };
+                let mut db = OutputDataBuffer { stream_id: 0, sample: s.0, status: 0, events: null_mut() };
+                let mut status = 0u32;
+                let hr = mft_ref.method::<unsafe extern "system" fn(*mut c_void, u32, u32, *mut OutputDataBuffer, *mut u32) -> i32>(PROCESS_OUTPUT)(mft_ref.0, 0, 1, &mut db, &mut status);
+                if !db.events.is_null() {
+                    drop(Com(db.events));
+                }
+                if hr == MF_E_TRANSFORM_NEED_MORE_INPUT {
+                    return Ok(());
+                }
+                check(hr, "the encoder's ProcessOutput")?;
+                let got = if provides { Com(db.sample) } else { s };
+                let mut count = 0u32;
+                check(got.method::<unsafe extern "system" fn(*mut c_void, *mut u32) -> i32>(GET_BUFFER_COUNT)(got.0, &mut count), "GetBufferCount")?;
+                for i in 0..count {
+                    let mut b = Com::null();
+                    check(got.method::<unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32>(GET_BUFFER_BY_INDEX)(got.0, i, &mut b.0), "GetBufferByIndex")?;
+                    let (mut p, mut max, mut cur) = (null_mut::<u8>(), 0u32, 0u32);
+                    check(b.method::<unsafe extern "system" fn(*mut c_void, *mut *mut u8, *mut u32, *mut u32) -> i32>(LOCK)(b.0, &mut p, &mut max, &mut cur), "Lock")?;
+                    if !p.is_null() {
+                        frames.extend_from_slice(std::slice::from_raw_parts(p, cur.min(max) as usize));
+                    }
+                    b.method::<unsafe extern "system" fn(*mut c_void) -> i32>(UNLOCK)(b.0);
+                }
+            }
+            Ok(())
+        };
+        mft.method::<unsafe extern "system" fn(*mut c_void, u32, usize) -> i32>(PROCESS_MESSAGE)(mft.0, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+        mft.method::<unsafe extern "system" fn(*mut c_void, u32, usize) -> i32>(PROCESS_MESSAGE)(mft.0, MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+        let chunk = 1152 * channels as usize;
+        let mut time = 0i64;
+        for c in pcm.chunks(chunk) {
+            let n = c.len() - c.len() % channels as usize;
+            let bytes = std::slice::from_raw_parts(c.as_ptr() as *const u8, n * 4);
+            let s = new_sample(api, bytes.len() as u32)?;
+            fill_sample(&s, bytes)?;
+            let dur = (n / channels as usize) as i64 * 10_000_000 / rate as i64;
+            s.method::<unsafe extern "system" fn(*mut c_void, i64) -> i32>(SET_SAMPLE_TIME)(s.0, time);
+            s.method::<unsafe extern "system" fn(*mut c_void, i64) -> i32>(SET_SAMPLE_DURATION)(s.0, dur);
+            time += dur;
+            loop {
+                let hr = mft.method::<unsafe extern "system" fn(*mut c_void, u32, *mut c_void, u32) -> i32>(PROCESS_INPUT)(mft.0, 0, s.0, 0);
+                if hr == MF_E_NOTACCEPTING {
+                    pull(&mut frames)?;
+                    continue;
+                }
+                check(hr, "the encoder's ProcessInput")?;
+                break;
+            }
+            pull(&mut frames)?;
+        }
+        mft.method::<unsafe extern "system" fn(*mut c_void, u32, usize) -> i32>(PROCESS_MESSAGE)(mft.0, MFT_MESSAGE_COMMAND_DRAIN, 0);
+        pull(&mut frames)?;
+        // every frame as asked
+        let mut at = 0;
+        let mut count = 0;
+        while at + 4 <= frames.len() {
+            let h = super::mpa::mpa_header(&frames[at..]).ok_or_else(|| format!("the encoder wrote no frame header at octet {at}"))?;
+            let m = frames[at + 3] >> 6;
+            if h.layer != layer || h.rate != rate || h.channels != channels || h.bitrate != kbps || mode.is_some_and(|w| mode_bits(w) != Some(m)) {
+                return Err(format!("the encoder wrote layer {} at {} Hz, {} channels, {} kbit/s, mode {m} for layer {layer} at {rate} Hz, {channels} channels, {kbps} kbit/s, mode {mode:?}", h.layer, h.rate, h.channels, h.bitrate));
+            }
+            at += h.size;
+            count += 1;
+        }
+        if count == 0 || at != frames.len() {
+            return Err(format!("the encoder's output is not whole frames ({count} frames, {at} of {} octets)", frames.len()));
+        }
+        Ok(frames)
+    }
+}
+
+/// The header's mode bits for an eAVEncMPACodingMode value (its page: mono, stereo, dual channel, joint stereo).
+fn mode_bits(mode: u32) -> Option<u8> {
+    match mode {
+        0 => Some(3),
+        1 => Some(0),
+        2 => Some(2),
+        3 => Some(1),
+        _ => None,
     }
 }
 
@@ -561,6 +693,7 @@ fn describe(i: &Input) -> String {
     match i {
         Input::Aac { config, rate, channels } => format!("AAC, {rate} Hz, {channels} channels, config {}", config.iter().map(|b| format!("{b:02x}")).collect::<String>()),
         Input::Mp3 { rate, channels } => format!("MP3, {rate} Hz, {channels} channels"),
+        Input::Mpa { layer, rate, channels } => format!("MPEG audio layer {}, {rate} Hz, {channels} channels", if *layer == 1 { "I" } else { "II" }),
         Input::Alac { frame, rate, channels, bits, .. } => format!("ALAC, {rate} Hz, {channels} channels, {bits} bits, {frame} samples a packet"),
     }
 }
@@ -698,6 +831,7 @@ mod tests {
     /// The GUID values written above come from the SDK headers' names; the decoders' own offered types carry
     /// the same keys and subtypes, which is the check that they are right.
     #[test]
+    #[cfg_attr(not(windows), ignore = "needs Windows' own AAC decoder")]
     fn the_decoders_offer_the_attributes_used_here() {
         let lc = Input::Aac { config: vec![0x12, 0x10], rate: 44100, channels: 2 };
         let (in_keys, subtypes, out_keys) = offered(&CLSID_CMSAACDECMFT, Some(&lc)).unwrap();
@@ -714,10 +848,49 @@ mod tests {
         assert!(out_keys.contains(&MF_MT_AUDIO_NUM_CHANNELS));
     }
 
+    /// reelport's ALAC decoder gives what Windows' does, packet by packet, on every ALAC fixture. Two controls: one packet
+    /// with an octet changed differs; and a packet Windows' gives nothing for (2460 samples of -32768, then 0) is
+    /// decoded by reelport's.
+    #[test]
+    #[cfg_attr(not(windows), ignore = "needs Windows' own AAC decoder")]
+    fn alac_is_what_windows_decoder_gives() {
+        let (mut same, mut dropped, mut changed) = (0, 0, 0);
+        for (name, len) in [("s64-alac.m4a", 0), ("s64-alac24.m4a", 0), ("s64-alac6.m4a", 0), ("s64-alac-seek.m4a", 0), ("s64-alac-gap.m4a", 1)] {
+            let path = format!("{}/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
+            let Ok(data) = std::fs::read(&path) else { continue };
+            let m = crate::mp4::read(&mut std::io::Cursor::new(&data[..])).unwrap();
+            let (t, config) = m.tracks.iter().find_map(|t| t.config.as_ref().filter(|c| &c.0 == b"alac").map(|c| (t, &c.1))).unwrap();
+            let c = super::super::alac::parse(&config[4..]).unwrap();
+            let input = || Input::Alac { cookie: c.data.clone(), frame: c.frame, rate: c.rate, channels: c.channels, bits: c.bits };
+            let (mut own, mut windows) = (super::super::own::Decoder::new(input()).unwrap(), Decoder::new(input()).unwrap());
+            for s in &t.samples {
+                let packet = &data[s.offset as usize..][..s.size as usize];
+                let (mut a, mut b, mut x) = (crate::sound::Out::default(), crate::sound::Out::default(), crate::sound::Out::default());
+                let (na, nb) = (own.decode(packet, &mut a).unwrap(), windows.decode(packet, &mut b).unwrap());
+                assert!(na > 0, "{name}");
+                if nb == 0 {
+                    dropped += 1;
+                    continue;
+                }
+                assert!(na == nb && a.int == b.int, "{name}: {na} and {nb} samples");
+                same += 1;
+                let mut wrong = packet.to_vec();
+                let k = wrong.len() / 2;
+                wrong[k] ^= 0x10;
+                own.decode(&wrong, &mut x).unwrap();
+                changed += (x.int != a.int) as u32;
+            }
+            assert_eq!(dropped, len, "{name}");
+        }
+        println!("ALAC: {same} packets the same as Windows' decoder's, {dropped} it drops; {changed} of {same} changed packets differ");
+        assert!(same >= 9 && changed == same);
+    }
+
     /// What Windows' ALAC decoder takes, by depth, channels and rate (cookies made here in FFmpeg's layout): every
     /// depth ALAC has (16, 20, 24, 32), 1 to 8 channels, 8 to 384 kHz; its PCM output has the channels and at
     /// least the depth, and its type carries the attribute keys used here (block alignment included).
     #[test]
+    #[cfg_attr(not(windows), ignore = "needs Windows' own AAC decoder")]
     fn alac_configurations_windows_takes() {
         let (mut taken, mut refused) = (0, Vec::new());
         for bits in [16u32, 20, 24, 32] {
@@ -751,12 +924,45 @@ mod tests {
         }
     }
 
+    /// Exploration (ignored): the MPEG audio decoder's transform attributes before and after decoding a file
+    /// (MPA_FILE: a raw layer I/II stream), printed as key, type and value.
     #[test]
-    fn a_missing_media_foundation_is_an_error_not_a_crash() {
-        pretend_missing(true);
-        let r = Decoder::new(Input::Mp3 { rate: 44100, channels: 2 });
-        pretend_missing(false);
-        assert!(r.err().unwrap().contains("Media Feature Pack"));
-        assert!(Decoder::new(Input::Mp3 { rate: 44100, channels: 2 }).is_ok());
+    #[ignore]
+    fn mpa_decoder_attributes() {
+        let path = std::env::var("MPA_FILE").unwrap();
+        let data = std::fs::read(&path).unwrap();
+        let h = super::super::mpa::mpa_header(&data).unwrap();
+        let mut d = Decoder::new(Input::Mpa { layer: h.layer, rate: h.rate, channels: h.channels }).unwrap();
+        let dump = |d: &Decoder, when: &str| unsafe {
+            let mut a = Com::null();
+            let hr = d.mft.method::<unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32>(GET_ATTRIBUTES)(d.mft.0, &mut a.0);
+            println!("{when}: GetAttributes 0x{:08x}", hr as u32);
+            if a.is_null() {
+                return;
+            }
+            let mut n = 0u32;
+            a.method::<unsafe extern "system" fn(*mut c_void, *mut u32) -> i32>(GET_COUNT)(a.0, &mut n);
+            for i in 0..n {
+                let mut k = GUID::default();
+                let mut pv = [0u64; 3];
+                a.method::<unsafe extern "system" fn(*mut c_void, u32, *mut GUID, *mut c_void) -> i32>(GET_ITEM_BY_INDEX)(a.0, i, &mut k, pv.as_mut_ptr() as *mut c_void);
+                println!("  {k:?} vt {} value {}", pv[0] & 0xFFFF, pv[1]);
+            }
+        };
+        dump(&d, "before");
+        let mut out = super::super::Out::default();
+        let mut at = 0;
+        while let Some(h) = super::super::mpa::mpa_header(&data[at.min(data.len())..]) {
+            if at + h.size > data.len() {
+                break;
+            }
+            d.decode(&data[at..at + h.size], &mut out).unwrap();
+            at += h.size;
+        }
+        dump(&d, "after");
+        let ch = d.channels as usize;
+        let f = &out.float;
+        let same = f.chunks_exact(ch).filter(|s| ch == 2 && s[0] == s[1]).count();
+        println!("channels {ch}, frames {}, frames with both channels equal {same}", f.len() / ch.max(1));
     }
 }

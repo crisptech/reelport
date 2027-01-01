@@ -46,6 +46,7 @@ pub mod id {
     pub const TRACK_TYPE: u32 = 0x83;
     pub const FLAG_ENABLED: u32 = 0xB9;
     pub const FLAG_DEFAULT: u32 = 0x88;
+    pub const FLAG_FORCED: u32 = 0x55AA;
     pub const FLAG_LACING: u32 = 0x9C;
     pub const DEFAULT_DURATION: u32 = 0x23_E383;
     pub const TRACK_TIMESTAMP_SCALE: u32 = 0x23_314F;
@@ -63,6 +64,9 @@ pub mod id {
     pub const PIXEL_CROP_TOP: u32 = 0x54BB;
     pub const PIXEL_CROP_LEFT: u32 = 0x54CC;
     pub const PIXEL_CROP_RIGHT: u32 = 0x54DD;
+    pub const DISPLAY_WIDTH: u32 = 0x54B0;
+    pub const DISPLAY_HEIGHT: u32 = 0x54BA;
+    pub const DISPLAY_UNIT: u32 = 0x54B2;
     pub const COLOUR: u32 = 0x55B0;
     pub const MATRIX_COEFFICIENTS: u32 = 0x55B1;
     pub const BITS_PER_CHANNEL: u32 = 0x55B2;
@@ -340,6 +344,26 @@ pub struct VideoInfo {
     /// How far the picture is turned for showing, counter-clockwise degrees (0, 90, 180, -90): the
     /// Projection's ProjectionPoseRoll for a rectangular projection (RFC 9559 5.1.4.1.32.6).
     pub rotation: i32,
+    /// DisplayWidth, DisplayHeight (0 when absent) and DisplayUnit.
+    pub display: (u64, u64, u64),
+}
+
+impl VideoInfo {
+    /// The sample aspect ratio the track's display size gives its pictures (RFC 9559 5.1.4.1.28.12 to 14: the
+    /// display size applies to the picture after PixelCrop; with DisplayUnit 0 a missing DisplayWidth or
+    /// DisplayHeight is the cropped size's, so a track without either has square pixels). None when it gives
+    /// none (no pixel size, or another unit with a side missing).
+    pub fn sar(&self) -> Option<crate::shape::Sar> {
+        let (top, bottom, left, right) = self.crop;
+        let w = self.width.saturating_sub(left.saturating_add(right));
+        let h = self.height.saturating_sub(top.saturating_add(bottom));
+        let (mut dw, mut dh, unit) = self.display;
+        if unit == 0 {
+            dw = if dw == 0 { w as u64 } else { dw };
+            dh = if dh == 0 { h as u64 } else { dh };
+        }
+        crate::shape::sar_of_display(w, h, dw, dh)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -361,6 +385,8 @@ pub struct TrackEntry {
     pub track_scale: f64,
     pub enabled: bool,
     pub default: bool,
+    /// FlagForced: shown even when subtitles are off (a film's foreign-language lines).
+    pub forced: bool,
     pub lacing: bool,
     pub language: String,
     /// The track's name (Name; empty without one) and TrackUID (0 without one).
@@ -385,6 +411,7 @@ impl Default for TrackEntry {
             track_scale: 1.0,
             enabled: true,
             default: true,
+            forced: false,
             lacing: true,
             language: "eng".into(),
             name: String::new(),
@@ -436,6 +463,9 @@ pub struct Matroska {
     /// sound tracks (what ffprobe calls the start time). Frame and cue times, the length and the chapters are
     /// counted from it.
     pub start: i64,
+    /// Read from a pipe as it is written (`read_live`): the Segment ends where the data does, and only what comes
+    /// before the first Cluster is read.
+    pub live: bool,
     max_id: usize,
     max_size: usize,
 }
@@ -468,13 +498,25 @@ impl Matroska {
 /// Reads the headers of a Matroska or WebM file: everything up to the first Cluster, and the Cues wherever the
 /// SeekHead says they are. Times are counted from the file's start (`Matroska::start`).
 pub fn read<R: Read + Seek>(r: &mut R) -> Result<Matroska> {
-    let mut m = read_headers(r)?;
+    let mut m = read_headers(r, false)?;
     m.start = first_time(r, &m);
     if m.start != 0 {
         let s = m.start as f64 / 1e9;
         m.duration = m.duration.map(|d| (d - s).max(0.0));
         m.chapters = crate::media::Chapter::count_from(std::mem::take(&mut m.chapters), s);
     }
+    Ok(m)
+}
+
+/// Reads the headers of Matroska written into a pipe as it is read (FFmpeg's output: a Segment of unknown size,
+/// the headers before the first Cluster, no Cues): `r` goes forward only, but for a few octets back, and its
+/// length is unknown (any large number). Frame times are counted from `start` (nanoseconds on the stream's
+/// clock); the Clusters end where the data ends.
+pub fn read_live<R: Read + Seek>(r: &mut R, start: i64) -> Result<Matroska> {
+    let mut m = read_headers(r, true)?;
+    m.live = true;
+    m.start = start;
+    m.cues.clear();
     Ok(m)
 }
 
@@ -504,7 +546,7 @@ fn first_time<R: Read + Seek>(r: &mut R, m: &Matroska) -> i64 {
     best.unwrap_or(0)
 }
 
-fn read_headers<R: Read + Seek>(r: &mut R) -> Result<Matroska> {
+fn read_headers<R: Read + Seek>(r: &mut R, live: bool) -> Result<Matroska> {
     let len = r.seek(SeekFrom::End(0)).map_err(|e| format!("can't read the file: {e}"))?;
     let mut io = Io::new(r, len, (0, Vec::new()));
     let mut m = Matroska { timestamp_scale: 1_000_000, file_len: len, max_id: 4, max_size: 8, ..Default::default() };
@@ -592,6 +634,10 @@ fn read_headers<R: Read + Seek>(r: &mut R) -> Result<Matroska> {
             return Err("damaged file: no Cluster among the first 4096 top-level elements".into());
         }
         pos = e.end(m.segment_end);
+    }
+    if live {
+        // a pipe goes forward only: what the SeekHead points to after the first Cluster is not there yet
+        sought.clear();
     }
     for (what, at) in sought {
         let todo = match what {
@@ -798,6 +844,7 @@ fn parse_track(d: &[u8], m: &Matroska, depth: u32) -> Result<TrackEntry> {
             id::TRACK_TYPE => t.kind = uint(v)?,
             id::FLAG_ENABLED => t.enabled = uint(v)? != 0,
             id::FLAG_DEFAULT => t.default = uint(v)? != 0,
+            id::FLAG_FORCED => t.forced = uint(v)? != 0,
             id::FLAG_LACING => t.lacing = uint(v)? != 0,
             id::DEFAULT_DURATION => t.default_duration = Some(uint(v)?).filter(|&n| n > 0),
             id::TRACK_TIMESTAMP_SCALE => {
@@ -852,6 +899,9 @@ fn parse_video(d: &[u8], m: &Matroska, depth: u32) -> Result<VideoInfo> {
             id::PIXEL_CROP_BOTTOM => v.crop.1 = small(x)?,
             id::PIXEL_CROP_LEFT => v.crop.2 = small(x)?,
             id::PIXEL_CROP_RIGHT => v.crop.3 = small(x)?,
+            id::DISPLAY_WIDTH => v.display.0 = uint(x)?,
+            id::DISPLAY_HEIGHT => v.display.1 = uint(x)?,
+            id::DISPLAY_UNIT => v.display.2 = uint(x)?,
             id::COLOUR => {
                 for (k, c) in children(x, m.max_id, m.max_size)? {
                     let byte = || -> Result<Option<u8>> { Ok(Some(uint(c)?.min(255) as u8)) };
@@ -937,6 +987,8 @@ pub struct Frame {
     pub cluster: u64,
     /// Nanoseconds of the frame's end to drop after decoding (a BlockGroup's DiscardPadding; sound).
     pub discard: i64,
+    /// How long the frame lasts, nanoseconds (a BlockGroup's BlockDuration; subtitles). None without one.
+    pub duration: Option<i64>,
 }
 
 /// Splits a block's data (from its track number on) into frames: `d` holds at least the header and lacing,
@@ -1099,6 +1151,10 @@ impl Walker {
     /// start of the next Cluster. False at the end of the Segment.
     fn step<R: Read + Seek>(&mut self, io: &mut Io<R>, m: &Matroska) -> Result<bool> {
         if let Some(mut c) = self.cluster {
+            if self.pos < c.end && m.live && c.unknown && io.peek(self.pos, 1)?.is_empty() {
+                // a pipe's last Cluster of unknown size ends with the data
+                return Ok(false);
+            }
             if self.pos < c.end {
                 let h = io.head(self.pos, c.end, m.max_id, m.max_size)?;
                 if c.unknown && TOP_LEVEL.contains(&h.id) {
@@ -1124,7 +1180,7 @@ impl Walker {
             }
             self.cluster = None;
         }
-        if self.pos >= m.segment_end {
+        if self.pos >= m.segment_end || (m.live && io.peek(self.pos, 1)?.is_empty()) {
             return Ok(false);
         }
         let h = io.head(self.pos, m.segment_end, m.max_id, m.max_size)?;
@@ -1144,6 +1200,7 @@ impl Walker {
         let mut block = None;
         let mut referenced = false;
         let mut discard = 0i64;
+        let mut duration = None;
         let mut p = g.data;
         while p < end {
             let h = io.head(p, end, m.max_id, m.max_size)?;
@@ -1153,6 +1210,11 @@ impl Walker {
             match h.id {
                 id::BLOCK => block = Some((h.data, h.end(end) - h.data)),
                 id::REFERENCE_BLOCK => referenced = true,
+                id::BLOCK_DURATION => {
+                    let d = io.peek(h.data, (h.end(end) - h.data).min(8) as usize)?;
+                    let ticks = d.iter().fold(0u64, |a, &b| (a << 8) | b as u64);
+                    duration = i64::try_from(ticks.saturating_mul(m.timestamp_scale)).ok();
+                }
                 id::DISCARD_PADDING => {
                     let d = io.peek(h.data, (h.end(end) - h.data).min(8) as usize)?;
                     discard = d.iter().fold(if d.first().is_some_and(|&b| b & 0x80 != 0) { -1i64 } else { 0 }, |a, &b| (a << 8) | b as i64);
@@ -1167,6 +1229,7 @@ impl Walker {
             if self.pending.len() > before {
                 if let Some(f) = self.pending.back_mut() {
                     f.discard = discard;
+                    f.duration = duration;
                 }
             }
         }
@@ -1201,7 +1264,7 @@ impl Walker {
         for (i, (offset, size)) in frames.into_iter().enumerate() {
             // counted from the file's start (it is 0 while `read` looks for it)
             let time = base as i64 + i as i64 * step - m.start;
-            let f = Frame { track, time, key: key && i == 0, invisible, offset, size, cluster: c.pos, discard: 0 };
+            let f = Frame { track, time, key: key && i == 0, invisible, offset, size, cluster: c.pos, discard: 0, duration: None };
             if f.key {
                 if let Err(i) = self.keys.binary_search_by_key(&time, |e| e.0) {
                     self.keys.insert(i, (time, c.pos));
@@ -1327,7 +1390,7 @@ pub(crate) mod tests {
         el(id::SIMPLE_BLOCK, &b)
     }
 
-    fn tracks() -> Vec<u8> {
+    pub fn tracks() -> Vec<u8> {
         let video = el(id::VIDEO, &[u(id::PIXEL_WIDTH, 64), u(id::PIXEL_HEIGHT, 48)].concat());
         let t1 = el(id::TRACK_ENTRY, &[u(id::TRACK_NUMBER, 1), u(id::TRACK_TYPE, 1), el(id::CODEC_ID, b"V_TEST"), el(id::CODEC_PRIVATE, &[9, 8, 7]), u(id::DEFAULT_DURATION, 40_000_000), video].concat());
         let audio = el(id::AUDIO, &[el(id::SAMPLING_FREQUENCY, &48000f64.to_be_bytes()), u(id::CHANNELS, 2)].concat());
@@ -1336,7 +1399,7 @@ pub(crate) mod tests {
     }
 
     /// Clusters of 5 frames each at 40 ms (25 fps): a keyframe first, then 4 others; audio blocks between.
-    fn clusters(n: usize, unknown_size: bool) -> Vec<Vec<u8>> {
+    pub fn clusters(n: usize, unknown_size: bool) -> Vec<Vec<u8>> {
         (0..n)
             .map(|c| {
                 let mut body = u(id::TIMESTAMP, c as u64 * 200);
@@ -1555,4 +1618,25 @@ pub(crate) mod tests {
             }
         }
     }
+
+    #[test]
+    fn the_display_size_gives_the_pixels_shape() {
+        let v = |w, h, crop, display| VideoInfo { width: w, height: h, crop, display, ..Default::default() };
+        // FFmpeg: the display aspect (unit 3); mkvmerge: pixels (unit 0)
+        assert_eq!(v(720, 576, (0, 0, 0, 0), (16, 9, 3)).sar(), Some((64, 45)));
+        assert_eq!(v(1440, 1080, (0, 0, 0, 0), (1920, 1080, 0)).sar(), Some((4, 3)));
+        // no display size with unit 0: the cropped size, square pixels (RFC 9559's default)
+        assert_eq!(v(1440, 1080, (0, 0, 0, 0), (0, 0, 0)).sar(), Some((1, 1)));
+        // the display size applies after the crop: 1920 x 1080 with 240 cut each side is 1440 wide
+        assert_eq!(v(1920, 1080, (0, 0, 240, 240), (1920, 1080, 0)).sar(), Some((4, 3)));
+        assert_eq!(v(1920, 1088, (0, 8, 0, 0), (0, 0, 0)).sar(), Some((1, 1)));
+        // another unit with a side missing says nothing
+        assert_eq!(v(720, 576, (0, 0, 0, 0), (16, 0, 3)).sar(), None);
+        // read from the file's elements
+        let video = el(id::VIDEO, &[u(id::PIXEL_WIDTH, 720), u(id::PIXEL_HEIGHT, 576), u(id::DISPLAY_WIDTH, 16), u(id::DISPLAY_HEIGHT, 9), u(id::DISPLAY_UNIT, 3)].concat());
+        let m = Matroska { max_id: 4, max_size: 8, ..Default::default() };
+        let (_, body) = children(&video, 4, 8).unwrap()[0];
+        assert_eq!(parse_video(body, &m, 0).unwrap().sar(), Some((64, 45)));
+    }
+
 }

@@ -7,6 +7,8 @@
 //!
 //! Two styles: bars, a spectrum of 1/6-octave bands (1/3 in a narrow window) from 50 Hz to 16 kHz, centred on
 //! 1 kHz; and levels, a meter per channel with its peak held. Colours come from the host, light and dark.
+//! Without a window (HOST; off Windows the only way) the host says how large it is, asks for the frames one by one
+//! (rp_visual_snapshot, at most 60 a second) and shows them itself: they are drawn on the processor, the same picture.
 //! It draws only while the file plays and the window is visible: paused, ended, hidden or minimised, it waits
 //! without touching the graphics card (a change of style, colours or size while paused is drawn once).
 
@@ -33,6 +35,8 @@ pub const THEME_LIGHT: i32 = 1;
 pub const THEME_DARK: i32 = 2;
 /// rp_visual_attach: keep a log of the frames drawn (rp_visual_log), for measuring.
 pub const LOG: u32 = 1;
+/// rp_visual_attach: no window; the host takes the frames.
+pub const HOST: u32 = 2;
 
 /// Samples a spectrum is taken over (85 ms at 48 kHz), Hann windowed.
 pub const FFT_N: usize = 4096;
@@ -275,6 +279,8 @@ pub struct Stats {
 /// A session's visualizer: what the host set, read by the drawing thread.
 pub struct Ctl {
     pub hwnd: AtomicIsize,
+    /// With HOST: the size (pixels) and the scale (1 at 96 DPI).
+    pub size: Mutex<(u32, u32, f32)>,
     pub style: AtomicI32,
     /// Light, dark, and which (THEME_SYSTEM follows Windows' app theme).
     pub colours: Mutex<(Colours, Colours, i32)>,
@@ -295,6 +301,7 @@ impl Ctl {
     pub fn new(hwnd: HWND, flags: u32) -> Ctl {
         Ctl {
             hwnd: AtomicIsize::new(hwnd),
+            size: Mutex::new((0, 0, 1.0)),
             style: AtomicI32::new(BARS),
             colours: Mutex::new((Colours::LIGHT, Colours::DARK, THEME_SYSTEM)),
             gen: AtomicU64::new(1),
@@ -413,8 +420,88 @@ fn check(hr: i32, what: &str) -> Hr {
     }
 }
 
+/// Where the frames go: a window, or (HOST) memory.
+enum Canvas {
+    Window(Painter),
+    Memory(u32, u32),
+}
+
+impl Canvas {
+    fn new(hwnd: HWND, host: bool) -> Result<Canvas, String> {
+        if host {
+            return Ok(Canvas::Memory(0, 0));
+        }
+        Painter::new(hwnd).map(Canvas::Window)
+    }
+
+    fn adapter(&self) -> String {
+        match self {
+            Canvas::Window(p) => p.dev.adapter.clone(),
+            Canvas::Memory(..) => "the processor".into(),
+        }
+    }
+
+    fn size(&self) -> (u32, u32) {
+        match self {
+            Canvas::Window(p) => p.size,
+            Canvas::Memory(w, h) => (*w, *h),
+        }
+    }
+
+    fn hwnd(&self) -> HWND {
+        match self {
+            Canvas::Window(p) => p.hwnd,
+            Canvas::Memory(..) => 0,
+        }
+    }
+
+    fn resize(&mut self, w: u32, h: u32) -> Hr {
+        match self {
+            Canvas::Window(p) => return p.resize(w, h),
+            Canvas::Memory(pw, ph) => (*pw, *ph) = (w, h),
+        }
+        Ok(())
+    }
+
+    fn wait_vblank(&mut self) -> bool {
+        match self {
+            Canvas::Window(p) => p.wait_vblank(),
+            Canvas::Memory(..) => false,
+        }
+    }
+
+    fn draw(&mut self, cb: &Cb, read: bool) -> Result<(u32, Option<Vec<u8>>), String> {
+        match self {
+            Canvas::Window(p) => p.draw(cb, read),
+            Canvas::Memory(w, h) => Ok((0, read.then(|| crate::cpu3d::shade::visual(cb.numbers(), *w as usize, *h as usize)))),
+        }
+    }
+
+    fn shown(&self) -> Option<(u32, f64)> {
+        match self {
+            Canvas::Window(p) => p.shown(),
+            Canvas::Memory(..) => None,
+        }
+    }
+}
+
+impl Cb {
+    fn numbers(&self) -> &[f32] {
+        // SAFETY: the structure is floats only, without gaps
+        unsafe { std::slice::from_raw_parts((self as *const Cb).cast(), std::mem::size_of::<Cb>() / 4) }
+    }
+}
+
 impl Painter {
     fn new(hwnd: HWND) -> Result<Painter, String> {
+        let mut p = Painter::bare(hwnd)?;
+        let (w, h) = render::client_size(hwnd);
+        p.attach(w, h)?;
+        Ok(p)
+    }
+
+    /// What it draws with, and nothing to draw into yet.
+    fn bare(hwnd: HWND) -> Result<Painter, String> {
         // a device of its own kind (no video decoding: the pool keeps it apart from the video's)
         let dev = render::create_device(flags::NO_VIDEO_SUPPORT, &|_| {})?;
         let (mut vs, mut ps, mut cb) = (Com::null(), Com::null(), Com::null());
@@ -441,10 +528,7 @@ impl Painter {
             QueryPerformanceCounter(&mut c);
             QueryPerformanceFrequency(&mut f);
         }
-        let mut p = Painter { vs, ps, cb, staging: Com::null(), staging_size: (0, 0), swap: Com::null(), output: Com::null(), size: (0, 0), hwnd, qpc_freq: f.max(1) as f64, dev };
-        let (w, h) = render::client_size(hwnd);
-        p.attach(w, h)?;
-        Ok(p)
+        Ok(Painter { vs, ps, cb, staging: Com::null(), staging_size: (0, 0), swap: Com::null(), output: Com::null(), size: (0, 0), hwnd, qpc_freq: f.max(1) as f64, dev })
     }
 
     fn attach(&mut self, w: u32, h: u32) -> Hr {
@@ -525,8 +609,33 @@ impl Painter {
     /// Draws one frame from `cb` and presents it on the next vertical blank; the frame as BGRA when `read`.
     /// Returns the present count DXGI gave it (0 when it can't say).
     fn draw(&mut self, cb: &Cb, read: bool) -> Result<(u32, Option<Vec<u8>>), String> {
-        let (dev, ctx) = (&self.dev.device, &self.dev.context);
         let mut pixels = None;
+        // SAFETY: swap chain and device context methods on live objects
+        unsafe {
+            let mut buffer = Com::null();
+            let get: unsafe extern "system" fn(*mut c_void, u32, *const GUID, *mut *mut c_void) -> i32 = self.swap.method(slot::SC_GET_BUFFER);
+            check(get(self.swap.0, 0, &IID_ID3D11TEXTURE2D, &mut buffer.0), "GetBuffer (visualizer)")?;
+            let rtv = self.paint(cb, &buffer)?;
+            if read {
+                pixels = Some(read_back(&self.dev, &mut self.staging, &mut self.staging_size, self.size, &buffer)?);
+            }
+            let present: unsafe extern "system" fn(*mut c_void, u32, u32) -> i32 = self.swap.method(slot::SC_PRESENT);
+            check(present(self.swap.0, 1, 0), "Present (visualizer)")?;
+            let set_rt: unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void, *mut c_void) = self.dev.context.method(slot::CTX_OM_SET_RENDER_TARGETS);
+            set_rt(self.dev.context.0, 0, null(), null_mut());
+            drop(rtv);
+            let last: unsafe extern "system" fn(*mut c_void, *mut u32) -> i32 = self.swap.method(slot::SC_GET_LAST_PRESENT_COUNT);
+            let mut count = 0u32;
+            if last(self.swap.0, &mut count) < 0 {
+                count = 0;
+            }
+            Ok((count, pixels))
+        }
+    }
+
+    /// Draws the frame `cb` says into `buffer` (a texture of this size); its view, still set.
+    fn paint(&self, cb: &Cb, buffer: &Com) -> Result<Com, String> {
+        let (dev, ctx) = (&self.dev.device, &self.dev.context);
         // SAFETY: device context methods on objects made by this device; arrays live across each call; the
         // mapped constant buffer is written within its size
         unsafe {
@@ -538,9 +647,6 @@ impl Painter {
                 std::ptr::copy_nonoverlapping(cb as *const Cb as *const u8, m.pData as *mut u8, std::mem::size_of::<Cb>());
             }
             unmap(ctx.0, self.cb.0, 0);
-            let mut buffer = Com::null();
-            let get: unsafe extern "system" fn(*mut c_void, u32, *const GUID, *mut *mut c_void) -> i32 = self.swap.method(slot::SC_GET_BUFFER);
-            check(get(self.swap.0, 0, &IID_ID3D11TEXTURE2D, &mut buffer.0), "GetBuffer (visualizer)")?;
             let mut rtv = Com::null();
             let make_rtv: unsafe extern "system" fn(*mut c_void, *mut c_void, *const c_void, *mut *mut c_void) -> i32 = dev.method(slot::DEV_CREATE_RENDER_TARGET_VIEW);
             check(make_rtv(dev.0, buffer.0, null(), &mut rtv.0), "CreateRenderTargetView (visualizer)")?;
@@ -561,18 +667,7 @@ impl Painter {
             cbs(ctx.0, 0, 1, &self.cb.0);
             let draw: unsafe extern "system" fn(*mut c_void, u32, u32) = ctx.method(slot::CTX_DRAW);
             draw(ctx.0, 3, 0);
-            if read {
-                pixels = Some(read_back(&self.dev, &mut self.staging, &mut self.staging_size, self.size, &buffer)?);
-            }
-            let present: unsafe extern "system" fn(*mut c_void, u32, u32) -> i32 = self.swap.method(slot::SC_PRESENT);
-            check(present(self.swap.0, 1, 0), "Present (visualizer)")?;
-            set_rt(ctx.0, 0, null(), null_mut());
-            let last: unsafe extern "system" fn(*mut c_void, *mut u32) -> i32 = self.swap.method(slot::SC_GET_LAST_PRESENT_COUNT);
-            let mut count = 0u32;
-            if last(self.swap.0, &mut count) < 0 {
-                count = 0;
-            }
-            Ok((count, pixels))
+            Ok(rtv)
         }
     }
 
@@ -665,7 +760,8 @@ pub fn run(ctl: Arc<Ctl>, win: Arc<Win>) {
     // SAFETY: joins this thread to the multithreaded apartment (the sound clock is called from here)
     unsafe { CoInitializeEx(null_mut(), COINIT_MULTITHREADED) };
     let timer = Timer::new();
-    let mut painter: Option<Painter> = None;
+    let mut painter: Option<Canvas> = None;
+    let host = ctl.flags & HOST != 0;
     let mut seen_gen = 0u64;
     let mut tapped: Option<Arc<Sound>> = None;
     let mut an: Option<Analyser> = None;
@@ -697,16 +793,23 @@ pub fn run(ctl: Arc<Ctl>, win: Arc<Win>) {
             tapped = snd.clone();
         }
         let is_playing = snd.is_some() && shared.as_deref().is_some_and(playing);
-        let shown = visible(hwnd) && style != OFF;
-        let size = if shown { render::client_size(hwnd) } else { (0, 0) };
+        let given = *ctl.size.lock().unwrap_or_else(|e| e.into_inner());
+        let shown = (host || visible(hwnd)) && style != OFF;
+        let size = match shown {
+            true if host => (given.0, given.1),
+            true => render::client_size(hwnd),
+            false => (0, 0),
+        };
         let snap_wanted = ctl.snap.lock().map(|s| s.is_some()).unwrap_or(false);
-        let changed = gen != seen_gen || style != last_style || painter.as_ref().is_some_and(|p| p.size != (size.0.max(1), size.1.max(1)) || p.hwnd != hwnd);
+        let changed = gen != seen_gen || style != last_style || painter.as_ref().is_some_and(|p| p.size() != (size.0.max(1), size.1.max(1)) || p.hwnd() != hwnd);
         if let Ok(mut s) = ctl.stats.lock() {
-            s.drawing = shown && is_playing;
+            s.drawing = shown && is_playing && (!host || last_draw.is_some_and(|t| qpc_seconds() - t < 0.5));
         }
-        if !shown || size.0 == 0 || size.1 == 0 || (!is_playing && !changed && !snap_wanted) {
+        if !shown || size.0 == 0 || size.1 == 0 || (!snap_wanted && (host || !is_playing && !changed)) {
             // nothing to draw: no work for the graphics card until something changes (checked 20 times a second)
-            last_draw = None;
+            if !(host && is_playing) {
+                last_draw = None;
+            }
             timer.wait_or(0.05, &ctl.kick);
             continue;
         }
@@ -714,14 +817,14 @@ pub fn run(ctl: Arc<Ctl>, win: Arc<Win>) {
             timer.wait_or(0.05, &ctl.kick);
             continue;
         }
-        if painter.as_ref().is_some_and(|p| p.hwnd != hwnd) {
+        if painter.as_ref().is_some_and(|p| p.hwnd() != hwnd) {
             painter = None;
         }
         if painter.is_none() {
-            match Painter::new(hwnd) {
+            match Canvas::new(hwnd, host) {
                 Ok(p) => {
                     if let Ok(mut s) = ctl.stats.lock() {
-                        s.adapter = p.dev.adapter.clone();
+                        s.adapter = p.adapter();
                         s.error.clear();
                     }
                     painter = Some(p);
@@ -745,7 +848,12 @@ pub fn run(ctl: Arc<Ctl>, win: Arc<Win>) {
             continue;
         }
         seen_gen = gen;
-        if is_playing {
+        if host {
+            // at most 60 a second, however soon the next one is asked for
+            while let Some(wait) = last_draw.map(|t| t + 1.0 / 60.0 - qpc_seconds()).filter(|&w| w > 0.0005 && is_playing && !ctl.stop.load(Ordering::Acquire)) {
+                std::thread::sleep(std::time::Duration::from_secs_f64(wait.min(0.02)));
+            }
+        } else if is_playing {
             // on the vertical blank (a fast monitor is drawn for every other one)
             let mut waited = p.wait_vblank();
             while waited && last_draw.is_some_and(|t| qpc_seconds() - t < MIN_PERIOD) {
@@ -772,9 +880,9 @@ pub fn run(ctl: Arc<Ctl>, win: Arc<Win>) {
             }
         };
         peaks(&buf, ch, ((period * rate as f64).round() as usize).max(1), &mut levels);
-        let (w, h) = (p.size.0 as f32, p.size.1 as f32);
+        let (w, h) = (p.size().0 as f32, p.size().1 as f32);
         // SAFETY: a plain query on a live window
-        let scale = (unsafe { GetDpiForWindow(hwnd) }.max(96) as f32) / 96.0;
+        let scale = if host { given.2 } else { (unsafe { GetDpiForWindow(hwnd) }.max(96) as f32) / 96.0 };
         let (card, inner) = layout(w, h, scale);
         let mut band_max = -200.0f64;
         let count = if style == BARS {
@@ -840,7 +948,7 @@ pub fn run(ctl: Arc<Ctl>, win: Arc<Win>) {
             }
         };
         if let Some(tx) = snap {
-            let _ = tx.send(Ok((p.size.0, p.size.1, pixels.unwrap_or_default())));
+            let _ = tx.send(Ok((p.size().0, p.size().1, pixels.unwrap_or_default())));
         }
         last_draw = Some(now);
         n += 1;
@@ -871,7 +979,7 @@ pub fn run(ctl: Arc<Ctl>, win: Arc<Win>) {
                 s.redraws += 1;
             }
             s.shown_known += known;
-            s.size = p.size;
+            s.size = p.size();
             s.inner = inner;
             s.rate = rate;
             s.channels = ch as u32;
@@ -974,5 +1082,87 @@ mod tests {
     fn the_constant_buffer_matches_the_shader() {
         // shaders/visual.hlsl: 4 float4, 7 colours, 64 values
         assert_eq!(std::mem::size_of::<Cb>(), 16 * (4 + 7 + 64));
+    }
+
+    /// Frames of both styles, at several sizes and scales, their values made from `seed`.
+    fn frames() -> Vec<Cb> {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut value = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 40) as f32 / (1u64 << 24) as f32
+        };
+        let mut out = Vec::new();
+        for (w, h, scale) in [(720.0f32, 400.0f32, 1.0f32), (1080.0, 600.0, 1.5), (161.0, 90.0, 1.0), (433.0, 257.0, 1.25), (24.0, 18.0, 2.0)] {
+            for (style, count) in [(BARS, 50), (BARS, 25), (LEVELS, 2), (LEVELS, 8), (LEVELS, 1), (BARS, 0)] {
+                let (card, inner) = layout(w, h, scale);
+                let c = if count == 25 { Colours::DARK } else { Colours::LIGHT };
+                let mut cb = Cb {
+                    size: [w, h, style as f32, count as f32],
+                    card,
+                    inner,
+                    misc: [(16.0 * scale).min(h * 0.25), scale, if count > 40 { 0.28 } else { 0.22 }, 0.9],
+                    colours: [c.background, c.surface, c.border, c.bar, c.bar_low, c.peak, c.hot].map(Colours::rgb),
+                    values: [[0.0; 4]; MAX_VALUES],
+                };
+                for v in &mut cb.values[..count] {
+                    let level = value();
+                    *v = [level, level + (1.0 - level) * value(), 0.0, 0.0];
+                }
+                if count > 8 {
+                    cb.values[..4].copy_from_slice(&[[0.0; 4], [0.0, 1.0, 0.0, 0.0], [1.0, 1.0, 0.0, 0.0], [0.5, 0.503, 0.0, 0.0]]);
+                }
+                out.push(cb);
+            }
+        }
+        out
+    }
+
+    #[test]
+    #[cfg_attr(not(windows), ignore = "holds the processor's drawing against a graphics card's")]
+    fn the_processor_draws_the_shaders_picture() {
+        let mut p = Painter::bare(0).unwrap();
+        for cb in frames() {
+            let (w, h) = (cb.size[0] as u32, cb.size[1] as u32);
+            p.size = (w, h);
+            // SAFETY: a texture of this device's, drawn into and read
+            let card = unsafe {
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: w,
+                    Height: h,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Usage: 0,
+                    BindFlags: D3D11_BIND_RENDER_TARGET,
+                    CPUAccessFlags: 0,
+                    MiscFlags: 0,
+                };
+                let make: unsafe extern "system" fn(*mut c_void, *const D3D11_TEXTURE2D_DESC, *const c_void, *mut *mut c_void) -> i32 = p.dev.device.method(slot::DEV_CREATE_TEXTURE2D);
+                let mut t = Com::null();
+                check(make(p.dev.device.0, &desc, null(), &mut t.0), "CreateTexture2D").unwrap();
+                p.paint(&cb, &t).unwrap();
+                read_back(&p.dev, &mut p.staging, &mut p.staging_size, (w, h), &t).unwrap()
+            };
+            let ours = crate::cpu3d::shade::visual(cb.numbers(), w as usize, h as usize);
+            let far = card.iter().zip(&ours).filter(|(a, b)| a.abs_diff(**b) > 1).count();
+            let worst = card.iter().zip(&ours).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+            println!("{w}x{h} style {} of {}: worst {worst}, {far} of {} past 1", cb.size[2], cb.size[3], ours.len());
+            assert!(far * 2000 <= ours.len() && worst <= 8, "{w}x{h} style {} of {}: worst {worst}, {far} past 1", cb.size[2], cb.size[3]);
+        }
+    }
+
+    #[test]
+    #[ignore = "a measurement"]
+    fn how_long_a_frame_takes_on_the_processor() {
+        for cb in frames().iter().take(4) {
+            let t = std::time::Instant::now();
+            for _ in 0..10 {
+                std::hint::black_box(crate::cpu3d::shade::visual(cb.numbers(), 720, 400));
+            }
+            println!("style {} of {}: {:.2} ms a frame", cb.size[2], cb.size[3], t.elapsed().as_secs_f64() * 100.0);
+        }
     }
 }

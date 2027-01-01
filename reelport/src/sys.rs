@@ -136,90 +136,135 @@ pub struct MONITORINFO {
     pub flags: u32,
 }
 
-#[link(name = "user32")]
-extern "system" {
-    pub fn RegisterClassExW(class: *const WNDCLASSEXW) -> u16;
-    pub fn CreateWindowExW(
-        ex_style: u32,
-        class: *const u16,
-        title: *const u16,
-        style: u32,
-        x: i32,
-        y: i32,
-        w: i32,
-        h: i32,
-        parent: HWND,
-        menu: isize,
-        instance: isize,
-        param: *mut c_void,
-    ) -> HWND;
-    pub fn ShowWindow(hwnd: HWND, cmd: i32) -> i32;
-    pub fn DestroyWindow(hwnd: HWND) -> i32;
-    pub fn DefWindowProcW(hwnd: HWND, msg: u32, w: usize, l: isize) -> isize;
-    pub fn GetMessageW(msg: *mut MSG, hwnd: HWND, min: u32, max: u32) -> i32;
-    pub fn TranslateMessage(msg: *const MSG) -> i32;
-    pub fn DispatchMessageW(msg: *const MSG) -> isize;
-    pub fn PostMessageW(hwnd: HWND, msg: u32, w: usize, l: isize) -> i32;
-    pub fn PostQuitMessage(code: i32);
-    pub fn LoadCursorW(instance: isize, name: usize) -> isize;
-    pub fn AdjustWindowRectEx(rect: *mut RECT, style: u32, menu: i32, ex_style: u32) -> i32;
-    pub fn SystemParametersInfoW(action: u32, param: u32, data: *mut c_void, ini: u32) -> i32;
-    pub fn GetClientRect(hwnd: HWND, rect: *mut RECT) -> i32;
-    pub fn SetWindowLongPtrW(hwnd: HWND, index: i32, value: isize) -> isize;
-    pub fn GetWindowLongPtrW(hwnd: HWND, index: i32) -> isize;
-    pub fn SetWindowPos(hwnd: HWND, after: HWND, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32;
-    pub fn GetWindowRect(hwnd: HWND, rect: *mut RECT) -> i32;
-    pub fn ClientToScreen(hwnd: HWND, point: *mut [i32; 2]) -> i32;
-    pub fn GetAncestor(hwnd: HWND, flags: u32) -> HWND;
-    pub fn MonitorFromWindow(hwnd: HWND, flags: u32) -> isize;
-    pub fn GetMonitorInfoW(monitor: isize, info: *mut MONITORINFO) -> i32;
-    pub fn FindWindowExW(parent: HWND, after: HWND, class: *const u16, title: *const u16) -> HWND;
-    pub fn SendMessageTimeoutW(hwnd: HWND, msg: u32, w: usize, l: isize, flags: u32, ms: u32, result: *mut usize) -> isize;
-    pub fn SetWindowTextW(hwnd: HWND, text: *const u16) -> i32;
-    pub fn SetThreadDpiAwarenessContext(context: isize) -> isize;
-    pub fn GetKeyState(key: i32) -> i16;
-    pub fn SetCursor(cursor: isize) -> isize;
-    pub fn GetCursorPos(point: *mut POINT) -> i32;
-    pub fn WindowFromPoint(point: POINT) -> HWND;
-    pub fn SetTimer(hwnd: HWND, id: usize, ms: u32, f: *const c_void) -> usize;
-    pub fn KillTimer(hwnd: HWND, id: usize) -> i32;
-    pub fn FillRect(dc: isize, rect: *const RECT, brush: isize) -> i32;
-    pub fn InvalidateRect(hwnd: HWND, rect: *const RECT, erase: i32) -> i32;
-    pub fn LoadImageW(instance: isize, name: *const u16, kind: u32, cx: i32, cy: i32, flags: u32) -> isize;
-    pub fn GetSystemMetrics(index: i32) -> i32;
-    pub fn IsWindow(hwnd: HWND) -> i32;
-    pub fn IsWindowVisible(hwnd: HWND) -> i32;
-    pub fn IsIconic(hwnd: HWND) -> i32;
-    pub fn GetDpiForWindow(hwnd: HWND) -> u32;
+windows_api! {
+    #[link(name = "user32")]
+    extern "system" {
+        pub fn RegisterClassExW(class: *const WNDCLASSEXW) -> u16;
+        pub fn CreateWindowExW(
+            ex_style: u32,
+            class: *const u16,
+            title: *const u16,
+            style: u32,
+            x: i32,
+            y: i32,
+            w: i32,
+            h: i32,
+            parent: HWND,
+            menu: isize,
+            instance: isize,
+            param: *mut c_void,
+        ) -> HWND;
+        pub fn ShowWindow(hwnd: HWND, cmd: i32) -> i32;
+        pub fn DestroyWindow(hwnd: HWND) -> i32;
+        pub fn DefWindowProcW(hwnd: HWND, msg: u32, w: usize, l: isize) -> isize;
+        pub fn GetMessageW(msg: *mut MSG, hwnd: HWND, min: u32, max: u32) -> i32;
+        pub fn TranslateMessage(msg: *const MSG) -> i32;
+        pub fn DispatchMessageW(msg: *const MSG) -> isize;
+        pub fn PostMessageW(hwnd: HWND, msg: u32, w: usize, l: isize) -> i32;
+        pub fn PostQuitMessage(code: i32);
+        pub fn LoadCursorW(instance: isize, name: usize) -> isize;
+        pub fn AdjustWindowRectEx(rect: *mut RECT, style: u32, menu: i32, ex_style: u32) -> i32;
+        pub fn SystemParametersInfoW(action: u32, param: u32, data: *mut c_void, ini: u32) -> i32;
+        pub fn GetClientRect(hwnd: HWND, rect: *mut RECT) -> i32;
+        pub fn SetWindowLongPtrW(hwnd: HWND, index: i32, value: isize) -> isize;
+        pub fn GetWindowLongPtrW(hwnd: HWND, index: i32) -> isize;
+        pub fn SetWindowPos(hwnd: HWND, after: HWND, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32;
+        pub fn GetWindowRect(hwnd: HWND, rect: *mut RECT) -> i32;
+        pub fn ClientToScreen(hwnd: HWND, point: *mut [i32; 2]) -> i32;
+        pub fn GetAncestor(hwnd: HWND, flags: u32) -> HWND;
+        pub fn MonitorFromWindow(hwnd: HWND, flags: u32) -> isize;
+        pub fn GetMonitorInfoW(monitor: isize, info: *mut MONITORINFO) -> i32;
+        pub fn FindWindowExW(parent: HWND, after: HWND, class: *const u16, title: *const u16) -> HWND;
+        pub fn SendMessageTimeoutW(hwnd: HWND, msg: u32, w: usize, l: isize, flags: u32, ms: u32, result: *mut usize) -> isize;
+        pub fn SetWindowTextW(hwnd: HWND, text: *const u16) -> i32;
+        pub fn SetThreadDpiAwarenessContext(context: isize) -> isize;
+        pub fn GetKeyState(key: i32) -> i16;
+        pub fn SetCursor(cursor: isize) -> isize;
+        pub fn GetCursorPos(point: *mut POINT) -> i32;
+        pub fn WindowFromPoint(point: POINT) -> HWND;
+        pub fn SetTimer(hwnd: HWND, id: usize, ms: u32, f: *const c_void) -> usize;
+        pub fn KillTimer(hwnd: HWND, id: usize) -> i32;
+        pub fn FillRect(dc: isize, rect: *const RECT, brush: isize) -> i32;
+        pub fn InvalidateRect(hwnd: HWND, rect: *const RECT, erase: i32) -> i32;
+        pub fn LoadImageW(instance: isize, name: *const u16, kind: u32, cx: i32, cy: i32, flags: u32) -> isize;
+        pub fn GetSystemMetrics(index: i32) -> i32;
+        pub fn IsWindow(hwnd: HWND) -> i32;
+        pub fn IsWindowVisible(hwnd: HWND) -> i32;
+        pub fn IsIconic(hwnd: HWND) -> i32;
+        pub fn GetDpiForWindow(hwnd: HWND) -> u32;
+    }
 }
 
-#[link(name = "gdi32")]
-extern "system" {
-    pub fn GetStockObject(kind: i32) -> isize;
-    pub fn CreateSolidBrush(color: u32) -> isize;
-    pub fn DeleteObject(object: isize) -> i32;
+windows_api! {
+    #[link(name = "gdi32")]
+    extern "system" {
+        pub fn GetStockObject(kind: i32) -> isize;
+        pub fn CreateSolidBrush(color: u32) -> isize;
+        pub fn DeleteObject(object: isize) -> i32;
+    }
 }
 
-#[link(name = "advapi32")]
-extern "system" {
-    pub fn RegGetValueW(key: isize, sub: *const u16, value: *const u16, flags: u32, kind: *mut u32, data: *mut c_void, size: *mut u32) -> i32;
+windows_api! {
+    #[link(name = "advapi32")]
+    extern "system" {
+        pub fn RegGetValueW(key: isize, sub: *const u16, value: *const u16, flags: u32, kind: *mut u32, data: *mut c_void, size: *mut u32) -> i32;
+    }
 }
 
+windows_api! {
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub fn GetModuleHandleW(name: *const u16) -> isize;
+        pub fn LoadLibraryW(name: *const u16) -> isize;
+        pub fn GetProcAddress(module: isize, name: *const u8) -> *mut c_void;
+        pub fn QueryPerformanceCounter(count: *mut i64) -> i32;
+        pub fn QueryPerformanceFrequency(freq: *mut i64) -> i32;
+        pub fn EnumResourceNamesW(module: isize, kind: *const u16, f: unsafe extern "system" fn(isize, *const u16, *const u16, isize) -> i32, param: isize) -> i32;
+        pub fn CreatePipe(read: *mut isize, write: *mut isize, attributes: *const c_void, size: u32) -> i32;
+        pub fn CreateJobObjectW(attributes: *const c_void, name: *const u16) -> isize;
+        pub fn SetInformationJobObject(job: isize, class: i32, info: *const c_void, size: u32) -> i32;
+        pub fn AssignProcessToJobObject(job: isize, process: isize) -> i32;
+    }
+}
+
+// (elsewhere: waits.rs)
+#[cfg(windows)]
 #[link(name = "kernel32")]
 extern "system" {
-    pub fn GetModuleHandleW(name: *const u16) -> isize;
-    pub fn LoadLibraryW(name: *const u16) -> isize;
-    pub fn GetProcAddress(module: isize, name: *const u8) -> *mut c_void;
-    pub fn QueryPerformanceCounter(count: *mut i64) -> i32;
-    pub fn QueryPerformanceFrequency(freq: *mut i64) -> i32;
     pub fn CreateEventW(attributes: *const c_void, manual_reset: i32, initial: i32, name: *const u16) -> isize;
     pub fn SetEvent(event: isize) -> i32;
     pub fn CreateWaitableTimerExW(attributes: *const c_void, name: *const u16, flags: u32, access: u32) -> isize;
     pub fn SetWaitableTimer(timer: isize, due: *const i64, period: i32, routine: *const c_void, arg: *const c_void, resume: i32) -> i32;
     pub fn WaitForMultipleObjects(count: u32, handles: *const isize, all: i32, ms: u32) -> u32;
     pub fn CloseHandle(handle: isize) -> i32;
-    pub fn EnumResourceNamesW(module: isize, kind: *const u16, f: unsafe extern "system" fn(isize, *const u16, *const u16, isize) -> i32, param: isize) -> i32;
 }
+#[cfg(not(windows))]
+pub use crate::waits::{CloseHandle, CreateEventW, CreateWaitableTimerExW, SetEvent, SetWaitableTimer, WaitForMultipleObjects};
+
+/// JOBOBJECT_EXTENDED_LIMIT_INFORMATION (winnt.h), for JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.
+#[repr(C)]
+#[derive(Default)]
+pub struct JobLimits {
+    pub per_process_user_time: i64,
+    pub per_job_user_time: i64,
+    pub limit_flags: u32,
+    pub min_working_set: usize,
+    pub max_working_set: usize,
+    pub active_process_limit: u32,
+    pub affinity: usize,
+    pub priority_class: u32,
+    pub scheduling_class: u32,
+    pub io: [u64; 6],
+    pub process_memory_limit: usize,
+    pub job_memory_limit: usize,
+    pub peak_process_memory: usize,
+    pub peak_job_memory: usize,
+}
+
+pub const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
+pub const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
+/// A console program started without a console at all (no window, and no console host process beside it).
+pub const DETACHED_PROCESS: u32 = 0x0000_0008;
 
 pub const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x2;
 pub const TIMER_ALL_ACCESS: u32 = 0x1F_0003;
@@ -287,18 +332,42 @@ impl Drop for Timer {
 unsafe impl Send for Event {}
 unsafe impl Sync for Event {}
 
-#[link(name = "ole32")]
-extern "system" {
-    pub fn CoInitializeEx(reserved: *mut c_void, coinit: u32) -> i32;
-    pub fn CoCreateInstance(clsid: *const GUID, outer: *mut c_void, context: u32, iid: *const GUID, out: *mut *mut c_void) -> i32;
-    pub fn CoTaskMemFree(p: *mut c_void);
-    pub fn PropVariantClear(pv: *mut c_void) -> i32;
+windows_api! {
+    #[link(name = "ole32")]
+    extern "system" {
+        pub fn CoInitializeEx(reserved: *mut c_void, coinit: u32) -> i32;
+        pub fn CoCreateInstance(clsid: *const GUID, outer: *mut c_void, context: u32, iid: *const GUID, out: *mut *mut c_void) -> i32;
+        pub fn CoTaskMemFree(p: *mut c_void);
+        pub fn PropVariantClear(pv: *mut c_void) -> i32;
+    }
 }
 
 pub const COINIT_MULTITHREADED: u32 = 0;
 pub const CLSCTX_ALL: u32 = 0x17;
 
+/// Seconds on the system's steady clock, counted from where every other program counts them (Python's perf_counter
+/// reads the same clock), so a time handed out by reelport can be compared with one read outside it.
+#[cfg(not(windows))]
+pub fn qpc_seconds() -> f64 {
+    use std::ffi::{c_int, c_long};
+    #[repr(C)]
+    struct Time {
+        seconds: c_long,
+        nanos: c_long,
+    }
+    extern "C" {
+        fn clock_gettime(clock: c_int, out: *mut Time) -> c_int;
+    }
+    // CLOCK_UPTIME_RAW on a Mac, CLOCK_MONOTONIC on Linux
+    let clock = if cfg!(target_os = "macos") { 8 } else { 1 };
+    let mut t = Time { seconds: 0, nanos: 0 };
+    // SAFETY: one out-parameter of the documented shape (both fields are a C long on 64-bit systems)
+    unsafe { clock_gettime(clock, &mut t) };
+    t.seconds as f64 + t.nanos as f64 / 1e9
+}
+
 /// Seconds on the performance counter.
+#[cfg(windows)]
 pub fn qpc_seconds() -> f64 {
     let (mut c, mut f) = (0i64, 0i64);
     // SAFETY: two out-parameters
@@ -339,6 +408,9 @@ pub const AV1_VLD_PROFILE2: GUID = GUID(0x0c5f2aa1, 0xe541, 0x4089, [0xbb, 0x7b,
 /// specification, section 7).
 pub const VP9_VLD_PROFILE0: GUID = GUID(0x463707f8, 0xa1d0, 0x4585, [0x87, 0x6d, 0x83, 0xaa, 0x6d, 0x60, 0xb8, 0x9e]);
 pub const VP9_VLD_10BIT_PROFILE2: GUID = GUID(0xa4c749ef, 0x6ecf, 0x48aa, [0x84, 0x48, 0x50, 0xa7, 0xa1, 0x16, 0x5f, 0xf7]);
+/// D3D11_DECODER_PROFILE_MPEG2_VLD: MPEG-2 main profile, variable-length decoding on the accelerator (both
+/// adapters here offer it).
+pub const MPEG2_VLD: GUID = GUID(0xee27417f, 0x5e28, 0x4e65, [0xbe, 0xea, 0x1d, 0x26, 0xb5, 0x08, 0xad, 0xc9]);
 pub const CLSID_MMDEVICEENUMERATOR: GUID = GUID(0xbcde0395, 0xe52f, 0x467c, [0x8e, 0x3d, 0xc4, 0x57, 0x92, 0x91, 0x69, 0x2e]);
 pub const IID_IMMDEVICEENUMERATOR: GUID = GUID(0xa95664d2, 0x9614, 0x4f35, [0xa7, 0x46, 0xde, 0x8d, 0xb6, 0x36, 0x17, 0xe6]);
 pub const IID_IAUDIOCLIENT: GUID = GUID(0x1cb9ad4c, 0xdbfa, 0x4c32, [0xb1, 0x78, 0xc2, 0xf5, 0x68, 0xa7, 0x03, 0xb2]);
@@ -418,7 +490,6 @@ impl Drop for Com {
 // ---- Direct3D 11 and DXGI structures and constants ---------------------------------------------------------------
 pub const D3D_DRIVER_TYPE_UNKNOWN: u32 = 0;
 pub const D3D_DRIVER_TYPE_HARDWARE: u32 = 1;
-pub const D3D_DRIVER_TYPE_WARP: u32 = 5;
 pub const D3D_FEATURE_LEVEL_11_0: u32 = 0xb000;
 pub const D3D_FEATURE_LEVEL_11_1: u32 = 0xb100;
 pub const D3D11_SDK_VERSION: u32 = 7;
@@ -456,6 +527,89 @@ pub const D3D11_SRV_DIMENSION_TEXTURE2DARRAY: u32 = 5;
 pub const D3D11_VDOV_DIMENSION_TEXTURE2D: u32 = 1;
 pub const E_PENDING: i32 = 0x8000_000Au32 as i32;
 pub const DXGI_ERROR_WAS_STILL_DRAWING: i32 = 0x887A_000Au32 as i32;
+
+/// D3D11_VIDEO_PROCESSOR_CONTENT_DESC (d3d11.h).
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+    pub InputFrameFormat: u32,
+    pub InputFrameRate: [u32; 2],
+    pub InputWidth: u32,
+    pub InputHeight: u32,
+    pub OutputFrameRate: [u32; 2],
+    pub OutputWidth: u32,
+    pub OutputHeight: u32,
+    pub Usage: u32,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub struct D3D11_VIDEO_PROCESSOR_CAPS {
+    pub DeviceCaps: u32,
+    pub FeatureCaps: u32,
+    pub FilterCaps: u32,
+    pub InputFormatCaps: u32,
+    pub AutoStreamCaps: u32,
+    pub StereoCaps: u32,
+    pub RateConversionCapsCount: u32,
+    pub MaxInputStreams: u32,
+    pub MaxStreamStates: u32,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub struct D3D11_VIDEO_PROCESSOR_RATE_CONVERSION_CAPS {
+    pub PastFrames: u32,
+    pub FutureFrames: u32,
+    pub ProcessorCaps: u32,
+    pub ITelecineCaps: u32,
+    pub CustomRateCount: u32,
+}
+
+/// D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC with its Texture2D member (MipSlice, ArraySlice).
+#[repr(C)]
+pub struct D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+    pub FourCC: u32,
+    pub ViewDimension: u32,
+    pub MipSlice: u32,
+    pub ArraySlice: u32,
+}
+
+/// D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC with its Texture2D member (the union is three UINTs wide).
+#[repr(C)]
+pub struct D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+    pub ViewDimension: u32,
+    pub MipSlice: u32,
+    pub _rest: [u32; 2],
+}
+
+#[repr(C)]
+pub struct D3D11_VIDEO_PROCESSOR_STREAM {
+    pub Enable: i32,
+    pub OutputIndex: u32,
+    pub InputFrameOrField: u32,
+    pub PastFrames: u32,
+    pub FutureFrames: u32,
+    pub ppPastSurfaces: *const *mut c_void,
+    pub pInputSurface: *mut c_void,
+    pub ppFutureSurfaces: *const *mut c_void,
+    pub ppPastSurfacesRight: *const *mut c_void,
+    pub pInputSurfaceRight: *mut c_void,
+    pub ppFutureSurfacesRight: *const *mut c_void,
+}
+
+pub const D3D11_VIDEO_FRAME_FORMAT_INTERLACED_TOP_FIELD_FIRST: u32 = 1;
+pub const D3D11_VIDEO_FRAME_FORMAT_INTERLACED_BOTTOM_FIELD_FIRST: u32 = 2;
+pub const D3D11_VIDEO_USAGE_PLAYBACK_NORMAL: u32 = 0;
+pub const D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT: u32 = 1;
+pub const D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT: u32 = 2;
+pub const D3D11_VIDEO_PROCESSOR_PROCESSOR_CAPS_DEINTERLACE_BLEND: u32 = 1;
+pub const D3D11_VIDEO_PROCESSOR_PROCESSOR_CAPS_DEINTERLACE_BOB: u32 = 2;
+pub const D3D11_VIDEO_PROCESSOR_PROCESSOR_CAPS_DEINTERLACE_ADAPTIVE: u32 = 4;
+pub const D3D11_VIDEO_PROCESSOR_PROCESSOR_CAPS_DEINTERLACE_MOTION_COMPENSATION: u32 = 8;
+pub const D3D11_VIDEO_PROCESSOR_OUTPUT_RATE_NORMAL: u32 = 0;
+pub const D3D11_VPIV_DIMENSION_TEXTURE2D: u32 = 1;
+pub const D3D11_VPOV_DIMENSION_TEXTURE2D: u32 = 1;
 
 /// D3D11_VIDEO_DECODER_BUFFER_TYPE
 pub mod buffer {
@@ -529,6 +683,32 @@ pub struct D3D11_BUFFER_DESC {
     pub CPUAccessFlags: u32,
     pub MiscFlags: u32,
     pub StructureByteStride: u32,
+}
+
+pub const D3D11_BLEND_ZERO: u32 = 1;
+pub const D3D11_BLEND_ONE: u32 = 2;
+pub const D3D11_BLEND_INV_SRC_ALPHA: u32 = 6;
+pub const D3D11_BLEND_OP_ADD: u32 = 1;
+pub const D3D11_COLOR_WRITE_ENABLE_ALL: u8 = 0x0F;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct D3D11_RENDER_TARGET_BLEND_DESC {
+    pub BlendEnable: i32,
+    pub SrcBlend: u32,
+    pub DestBlend: u32,
+    pub BlendOp: u32,
+    pub SrcBlendAlpha: u32,
+    pub DestBlendAlpha: u32,
+    pub BlendOpAlpha: u32,
+    pub RenderTargetWriteMask: u8,
+}
+
+#[repr(C)]
+pub struct D3D11_BLEND_DESC {
+    pub AlphaToCoverageEnable: i32,
+    pub IndependentBlendEnable: i32,
+    pub RenderTarget: [D3D11_RENDER_TARGET_BLEND_DESC; 8],
 }
 
 #[repr(C)]
@@ -661,6 +841,7 @@ pub mod slot {
     pub const DEV_CREATE_RENDER_TARGET_VIEW: usize = 9;
     pub const DEV_CREATE_VERTEX_SHADER: usize = 12;
     pub const DEV_CREATE_PIXEL_SHADER: usize = 15;
+    pub const DEV_CREATE_BLEND_STATE: usize = 20;
     pub const DEV_CREATE_SAMPLER_STATE: usize = 23;
     pub const DEV_GET_DEVICE_REMOVED_REASON: usize = 39;
     pub const DXGIDEV3_TRIM: usize = 17;
@@ -677,8 +858,10 @@ pub mod slot {
     pub const CTX_IA_SET_INPUT_LAYOUT: usize = 17;
     pub const CTX_COPY_SUBRESOURCE_REGION: usize = 46;
     pub const CTX_COPY_RESOURCE: usize = 47;
+    pub const CTX_UPDATE_SUBRESOURCE: usize = 48;
     pub const CTX_IA_SET_PRIMITIVE_TOPOLOGY: usize = 24;
     pub const CTX_OM_SET_RENDER_TARGETS: usize = 33;
+    pub const CTX_OM_SET_BLEND_STATE: usize = 35;
     pub const CTX_RS_SET_VIEWPORTS: usize = 44;
     pub const CTX_CLEAR_RENDER_TARGET_VIEW: usize = 50;
     pub const CTX_CLEAR_STATE: usize = 110;
@@ -707,6 +890,14 @@ pub mod slot {
     // ID3D11VideoDevice
     pub const VDEV_CREATE_VIDEO_DECODER: usize = 3;
     pub const VDEV_CREATE_VIDEO_DECODER_OUTPUT_VIEW: usize = 7;
+    pub const VDEV_CREATE_VIDEO_PROCESSOR: usize = 4;
+    pub const VDEV_CREATE_VIDEO_PROCESSOR_INPUT_VIEW: usize = 8;
+    pub const VDEV_CREATE_VIDEO_PROCESSOR_OUTPUT_VIEW: usize = 9;
+    pub const VDEV_CREATE_VIDEO_PROCESSOR_ENUMERATOR: usize = 10;
+    // ID3D11VideoProcessorEnumerator
+    pub const VPE_CHECK_VIDEO_PROCESSOR_FORMAT: usize = 8;
+    pub const VPE_GET_VIDEO_PROCESSOR_CAPS: usize = 9;
+    pub const VPE_GET_VIDEO_PROCESSOR_RATE_CONVERSION_CAPS: usize = 10;
     pub const VDEV_GET_VIDEO_DECODER_PROFILE_COUNT: usize = 11;
     pub const VDEV_GET_VIDEO_DECODER_PROFILE: usize = 12;
     pub const VDEV_CHECK_VIDEO_DECODER_FORMAT: usize = 13;
@@ -718,6 +909,15 @@ pub mod slot {
     pub const VCTX_DECODER_BEGIN_FRAME: usize = 9;
     pub const VCTX_DECODER_END_FRAME: usize = 10;
     pub const VCTX_SUBMIT_DECODER_BUFFERS: usize = 11;
+    pub const VCTX_VP_SET_OUTPUT_TARGET_RECT: usize = 13;
+    pub const VCTX_VP_SET_OUTPUT_COLOR_SPACE: usize = 15;
+    pub const VCTX_VP_SET_STREAM_FRAME_FORMAT: usize = 27;
+    pub const VCTX_VP_SET_STREAM_COLOR_SPACE: usize = 28;
+    pub const VCTX_VP_SET_STREAM_OUTPUT_RATE: usize = 29;
+    pub const VCTX_VP_SET_STREAM_SOURCE_RECT: usize = 30;
+    pub const VCTX_VP_SET_STREAM_DEST_RECT: usize = 31;
+    pub const VCTX_VP_SET_STREAM_AUTO_PROCESSING_MODE: usize = 37;
+    pub const VCTX_VP_BLT: usize = 53;
     // IMMDeviceEnumerator, IMMDevice
     pub const MMENUM_GET_DEFAULT_AUDIO_ENDPOINT: usize = 4;
     pub const MMENUM_ENUM_AUDIO_ENDPOINTS: usize = 3;

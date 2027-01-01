@@ -5,16 +5,31 @@
 
 use std::sync::Mutex;
 
-#[link(name = "kernel32")]
-extern "system" {
-    fn GetCurrentProcess() -> isize;
-    fn GetProcessTimes(process: isize, creation: *mut u64, exit: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
-    fn GetSystemTimePreciseAsFileTime(time: *mut u64);
+windows_api! {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn GetProcessTimes(process: isize, creation: *mut u64, exit: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
+        fn GetSystemTimePreciseAsFileTime(time: *mut u64);
+    }
 }
 
 pub const FIRST_LINE: &str = "# reelport trace 1 (ms since process creation)";
 
+/// The first moment asked about (on Windows, when the process was created), in 100 ns units.
+#[cfg(not(windows))]
+pub fn process_created() -> u64 {
+    static START: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *START.get_or_init(now)
+}
+
+#[cfg(not(windows))]
+pub fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| (d.as_nanos() / 100) as u64)
+}
+
 /// FILETIME (100 ns units) the process was created.
+#[cfg(windows)]
 pub fn process_created() -> u64 {
     let (mut c, mut e, mut k, mut u) = (0u64, 0u64, 0u64, 0u64);
     // SAFETY: the pseudo handle of this process and four out-parameters
@@ -24,6 +39,7 @@ pub fn process_created() -> u64 {
     c
 }
 
+#[cfg(windows)]
 pub fn now() -> u64 {
     let mut t = 0u64;
     // SAFETY: one out-parameter
