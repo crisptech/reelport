@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- XSPF playlists saved on disk decode percent-encoded characters, such as `%20`, in relative file names.
 - AIFF and uncompressed AIFF-C sound files are read, played and searched without FFmpeg. Contributed by [@ccsdsg2001](https://github.com/ccsdsg2001) in [#7](https://github.com/crisptech/reelport/pull/7).
 - WebVTT and SAMI subtitles show the characters that HTML names such as `&eacute;` and `&hellip;` stand for. Contributed by [@langrenlibai](https://github.com/langrenlibai) in [#8](https://github.com/crisptech/reelport/pull/8).
 
