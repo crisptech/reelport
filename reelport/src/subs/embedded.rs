@@ -81,7 +81,11 @@ fn read_mkv<R: Read + Seek>(r: &mut R, id: u64) -> Result<Track, String> {
         for (i, (t, _, data)) in frames.iter().enumerate() {
             let text = utf8(data).replace("\r\n", "\n");
             let lines: Vec<&str> = text.lines().collect();
-            track.cues.push(cue(ms(*t), end_of(i), &lines, "", str::to_owned));
+            track.cues.push(if format == Format::WebVtt {
+                super::webvtt_cue(ms(*t), end_of(i), &lines, "")
+            } else {
+                cue(ms(*t), end_of(i), &lines, "", str::to_owned)
+            });
         }
     }
     Ok(track)

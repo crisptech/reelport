@@ -11,6 +11,7 @@ pub mod drawing;
 pub mod dvb;
 pub mod embedded;
 pub mod encoding;
+mod html_names;
 #[cfg(any(not(windows), test))]
 mod pages;
 pub mod ffi;
@@ -199,12 +200,17 @@ pub(crate) fn num(t: &str) -> Option<f64> {
 /// Removes HTML-like tags (`<i>`, `</font>`, WebVTT `<c.red>`, `<v Name>`, `<00:00:08.300>`),
 /// `{\an8}`-style ASS overrides, and decodes entities, keeping text that only looks like a tag
 /// (`a < b > c`, `<not a tag>` stays when it isn't one of the known tag names).
-pub(crate) fn strip_tags(s: &str) -> String {
+fn strip_tags(s: &str) -> String {
+    basic_entities(&strip_tags_with(s, String::push_str))
+}
+
+// A WebVTT tag separates text runs: `&co<i>py;</i>` is not a character reference.
+fn strip_tags_with(s: &str, append: fn(&mut String, &str)) -> String {
     const TAGS: &[&str] = &["i", "b", "u", "s", "font", "ruby", "rt", "c", "v", "lang", "span"];
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
     while let Some(i) = rest.find(['<', '{']) {
-        out.push_str(&rest[..i]);
+        append(&mut out, &rest[..i]);
         let tail = &rest[i..];
         if tail.starts_with("{\\") {
             if let Some(end) = tail.find('}') {
@@ -225,49 +231,68 @@ pub(crate) fn strip_tags(s: &str) -> String {
         out.push(tail.chars().next().unwrap_or(' '));
         rest = &tail[tail.chars().next().map_or(1, char::len_utf8)..];
     }
-    out.push_str(rest);
-    entities(&out)
+    append(&mut out, rest);
+    out
 }
 
-/// Decodes `&amp;` `&lt;` `&gt;` `&quot;` `&apos;` `&nbsp;` `&lrm;` `&rlm;` and `&#n;` / `&#xh;`
-/// in one pass (so `&amp;lt;` stays `&lt;`); anything else is left as written.
-pub(crate) fn entities(s: &str) -> String {
+enum References {
+    Basic,
+    Html,
+    HtmlToAss,
+}
+
+/// WebVTT and SAMI allow HTML names, some of which stand for two code points.
+fn entities(s: &str) -> String {
+    decode_entities(s, References::Html)
+}
+
+/// Keep the small set of names previously recognized in other formats.
+fn basic_entities(s: &str) -> String {
+    decode_entities(s, References::Basic)
+}
+
+/// Decode once, after stripping tags. Leave unknown or incomplete references as written.
+fn decode_entities(s: &str, mode: References) -> String {
+    use html_names::{LONGEST, NAMES};
     if !s.contains('&') {
         return s.to_owned();
     }
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
-    while let Some(i) = rest.find('&') {
-        out.push_str(&rest[..i]);
-        let tail = &rest[i..];
-        let named = tail.find(';').filter(|&e| e <= 10).and_then(|e| {
-            let name = &tail[1..e];
-            let c = match name {
-                "amp" => Some('&'),
-                "lt" => Some('<'),
-                "gt" => Some('>'),
-                "quot" => Some('"'),
-                "apos" => Some('\''),
-                "nbsp" => Some('\u{a0}'),
-                "lrm" => Some('\u{200e}'),
-                "rlm" => Some('\u{200f}'),
-                _ => name.strip_prefix('#').and_then(|n| match n.strip_prefix(['x', 'X']) {
+    while let Some((before, tail)) = rest.split_once('&') {
+        out.push_str(before);
+        // Stop at the longest name even if the input is a long run of ampersands.
+        if let Some(end) = tail.bytes().take(LONGEST + 1).position(|b| b == b';') {
+            let name = &tail[..end];
+            if let Some(n) = name.strip_prefix('#').filter(|_| end <= 9) {
+                let value = match n.strip_prefix(['x', 'X']) {
                     Some(h) => u32::from_str_radix(h, 16).ok(),
                     None => n.parse().ok(),
-                }).and_then(char::from_u32),
-            };
-            c.map(|c| (c, e))
-        });
-        match named {
-            Some((c, e)) => {
-                out.push(c);
-                rest = &tail[e + 1..];
-            }
-            None => {
-                out.push('&');
-                rest = &tail[1..];
+                };
+                if let Some(c) = value.and_then(char::from_u32) {
+                    out.push(c);
+                    rest = &tail[end + 1..];
+                    continue;
+                }
+            } else if !matches!(mode, References::Basic) || matches!(name, "amp" | "lt" | "gt" | "quot" | "apos" | "nbsp" | "lrm" | "rlm") {
+                if let Ok(i) = NAMES.binary_search_by_key(&name, |&(key, _)| key) {
+                    match (&mode, NAMES[i].1) {
+                        // ASS cannot quote braces or a backslash. Keep the reference as text
+                        // rather than turn a subtitle into a command or discard its contents.
+                        (References::HtmlToAss, "{" | "}" | "\\") => {
+                            out.push('&');
+                            out.push_str(&tail[..=end]);
+                        }
+                        (References::HtmlToAss, "\n") => out.push_str("\\N"),
+                        (_, value) => out.push_str(value),
+                    }
+                    rest = &tail[end + 1..];
+                    continue;
+                }
             }
         }
+        out.push('&');
+        rest = tail;
     }
     out.push_str(rest);
     out
@@ -276,8 +301,16 @@ pub(crate) fn entities(s: &str) -> String {
 /// A cue from its times and the text lines as written; `clean` turns one written line into
 /// plain text (after the common tags and entities are gone).
 pub(crate) fn cue(start_ms: f64, end_ms: f64, body: &[&str], settings: &str, clean: impl Fn(&str) -> String) -> Cue {
+    text_cue(start_ms, end_ms, body, settings, |line| clean(&strip_tags(line)))
+}
+
+fn webvtt_cue(start_ms: f64, end_ms: f64, body: &[&str], settings: &str) -> Cue {
+    text_cue(start_ms, end_ms, body, settings, |line| strip_tags_with(line, |out, s| out.push_str(&entities(s))))
+}
+
+fn text_cue(start_ms: f64, end_ms: f64, body: &[&str], settings: &str, clean: impl Fn(&str) -> String) -> Cue {
     let raw = body.join("\n");
-    let text = body.iter().map(|l| clean(&strip_tags(l)).trim().to_owned()).collect::<Vec<_>>().join("\n");
+    let text = body.iter().map(|l| clean(l).trim().to_owned()).collect::<Vec<_>>().join("\n");
     Cue { start_ms, end_ms, text, raw, settings: settings.trim().to_owned() }
 }
 
@@ -305,6 +338,41 @@ mod tests {
         assert_eq!(strip_tags("a < b > c"), "a < b > c");
         assert_eq!(strip_tags("<v Alice>Voice</v> and <00:00:08.300>a <c.red.big>time</c>"), "Voice and a time");
         assert_eq!(entities("&amp;lt; &#233;&#xE9; &bogus; & x"), "&lt; éé &bogus; & x");
+    }
+
+    #[test]
+    fn html_names_in_webvtt_and_sami() {
+        let vtt = "WEBVTT\n\n00:01.000 --> 00:02.000\nTom &amp; Ren&eacute;e&hellip; &copy; &#233;\n";
+        let sami = "<SAMI><BODY><SYNC Start=1000><P>Caf&eacute; &mdash; open&hellip;<SYNC Start=2000><P>&nbsp;</BODY></SAMI>";
+        let v = read(vtt.as_bytes(), &Options::default()).unwrap();
+        assert_eq!(v.cues[0].text, "Tom & Renée… © é");
+        assert_eq!(v.cues[0].raw, "Tom &amp; Ren&eacute;e&hellip; &copy; &#233;");
+        let s = read(sami.as_bytes(), &Options::default()).unwrap();
+        assert_eq!(s.cues.len(), 1);
+        assert_eq!(s.cues[0].text, "Café — open…");
+        assert_eq!(s.cues[0].end_ms, 2000.0);
+        assert!(modern::script(&v, 1280, 720).events[0].text.ends_with(&v.cues[0].text));
+        let srt = read(b"1\n00:00:01,000 --> 00:00:02,000\n&copy; &amp;\n", &Options::default()).unwrap();
+        assert_eq!(srt.cues[0].text, "&copy; &");
+    }
+
+    #[test]
+    fn html_names_are_exact_and_decoded_only_once() {
+        assert_eq!(entities("&CounterClockwiseContourIntegral; &NotEqualTilde;"), "∳ ≂\u{338}");
+        assert_eq!(entities("&amp;copy; &copycat; &Copy; &copy"), "&copy; &copycat; &Copy; &copy");
+        assert_eq!(entities("日&bad&copy;&#xE9;&#233; &#xD800;"), "日&bad©éé &#xD800;");
+    }
+
+    #[test]
+    fn html_names_do_not_cross_markup_or_create_ass_commands() {
+        let body = "&co<i>py;</i> &lbrace;word&rbrace; a&bsol;Nbc&NewLine;next";
+        for input in [format!("WEBVTT\n\n00:01.000 --> 00:02.000\n{body}\n"),
+                      format!("<SAMI><BODY><SYNC Start=1000><P>{body}</BODY></SAMI>")] {
+            let track = read(input.as_bytes(), &Options::default()).unwrap();
+            assert_eq!(track.cues[0].text, "&copy; {word} a\\Nbc\nnext");
+            let script = modern::script(&track, 1280, 720);
+            assert_eq!(ass::plain(&script.events[0].text, 0), "&copy; &lbrace;word&rbrace; a&bsol;Nbc\nnext");
+        }
     }
 
     #[test]

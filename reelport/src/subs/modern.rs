@@ -44,21 +44,27 @@ pub fn script(track: &Track, w: u32, h: u32) -> Script {
         side = (look::SIDE * w).round(), bottom = (look::BOTTOM * h).round());
     let mut s = ass::parse_script(&header);
     let soft = format!("{{\\blur{:.2}}}", look::SOFT * h / 720.0);
+    let html = matches!(track.format, super::Format::WebVtt | super::Format::Sami);
     s.events = track.cues.iter().filter(|c| c.end_ms > c.start_ms).map(|c| Event {
         layer: 0, start_ms: c.start_ms, end_ms: c.end_ms, style: "Modern".into(), name: String::new(),
         margin_l: 0, margin_r: 0, margin_v: 0, effect: String::new(),
-        text: format!("{soft}{}", to_ass(if c.raw.is_empty() { &c.text } else { &c.raw })),
+        text: format!("{soft}{}", to_ass_with(if c.raw.is_empty() { &c.text } else { &c.raw }, html)),
     }).collect();
     s
 }
 
 /// A plain cue's text with its simple markup as ASS override tags; other tags dropped, `{...}` blocks kept.
 pub fn to_ass(raw: &str) -> String {
+    to_ass_with(raw, false)
+}
+
+fn to_ass_with(raw: &str, html: bool) -> String {
     let mut out = String::with_capacity(raw.len() + 16);
     // text between tags, its entities (&amp; &lt; ...) decoded once the tags are out, so `&lt;x&gt;` stays text
     let mut text = String::new();
     let flush = |text: &mut String, out: &mut String| {
-        out.push_str(&super::entities(text));
+        let mode = if html { super::References::HtmlToAss } else { super::References::Basic };
+        out.push_str(&super::decode_entities(text, mode));
         text.clear();
     };
     let mut rest = raw;

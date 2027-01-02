@@ -8,7 +8,7 @@
 //!   (`00:00:04:05` with `ttp:frameRate` and `ttp:frameRateMultiplier`), and offsets (`2.2s`,
 //!   `7600ms`, `1.5m`, `1h`, `30f`, `60000000t` with `ttp:tickRate`). `<br/>` breaks a line.
 
-use super::{clock, entities, Cue};
+use super::{basic_entities, clock, entities, Cue};
 
 enum Token<'a> {
     Open { name: String, attrs: Vec<(String, String)>, closed: bool },
@@ -86,7 +86,7 @@ fn attributes(s: &str) -> Vec<(String, String)> {
                 }
             };
             rest = after.trim_start();
-            entities(v)
+            basic_entities(v)
         } else {
             String::new()
         };
@@ -104,7 +104,7 @@ fn attr<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a str> {
 /// Text the way HTML and XML show it: runs of white space are one space, `\n` (from `<br>`) is
 /// a line break, lines trimmed.
 fn tidy(s: &str) -> String {
-    let lines: Vec<String> = entities(s).split('\n').map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).collect();
+    let lines: Vec<String> = s.split('\n').map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).collect();
     lines.join("\n").trim_matches('\n').to_owned()
 }
 
@@ -174,7 +174,7 @@ pub fn parse_sami(text: &str) -> Vec<Cue> {
             }
             Token::Text(s) => {
                 if let (Some((_, _, t)), false) = (current.as_mut(), skipping) {
-                    t.push_str(&s.replace(['\n', '\t'], " ")); // only <br> breaks a line
+                    t.push_str(&entities(&s.replace(['\n', '\t'], " ")));
                 }
             }
             _ => {}
@@ -273,7 +273,7 @@ pub fn parse_ttml(text: &str) -> Vec<Cue> {
                         depth_in_p -= 1;
                     } else if name == "p" {
                         if let Some((b, e, from, t, region)) = para.take() {
-                            let t = tidy(&t);
+                            let t = tidy(&basic_entities(&t));
                             if let (Some(e), false) = (e, t.is_empty()) {
                                 cues.push(Cue { start_ms: b, end_ms: e, text: t, raw: text[from..*pos].trim().to_owned(), settings: region });
                             }

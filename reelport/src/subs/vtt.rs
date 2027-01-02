@@ -5,7 +5,7 @@
 //! `[h:]mm:ss.ttt`; text has `<b> <i> <u> <c.class> <v Name> <lang> <ruby> <rt>` and
 //! `<hh:mm:ss.ttt>` karaoke stamps, and entities.
 
-use super::{cue, srt::timing, Cue};
+use super::{srt::timing, webvtt_cue, Cue};
 
 /// Whether the text is WebVTT: it starts with `WEBVTT`, then a space, a tab or the line's end.
 pub fn sniff(text: &str) -> bool {
@@ -25,7 +25,7 @@ pub fn parse(text: &str) -> Vec<Cue> {
         // a later "-->" line inside a block starts another cue (a missing blank line)
         while let Some((s, e, settings)) = block.get(i).and_then(|l| timing(l)) {
             let end = block[i + 1..].iter().position(|l| l.contains("-->")).map_or(block.len(), |p| i + 1 + p);
-            cues.push(cue(s, e, &block[i + 1..end], settings, str::to_owned));
+            cues.push(webvtt_cue(s, e, &block[i + 1..end], settings));
             i = end;
         }
     }
