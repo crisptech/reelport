@@ -215,6 +215,20 @@ fn push(base: &str, url: &str, mut e: Entry, out: &mut List) {
     } else if lower.starts_with("file://") {
         // file://server/share/...: the share \\server\share\...
         crate::elsewhere::slashes(&format!("//{}", percent_decode(&u[7..])))
+    } else if out.kind == "XSPF"
+        && !is_address(base)
+        && !is_address(u)
+        && !is_local_form(u)
+        && !u.starts_with("//")
+        && u.contains('%')
+    {
+        // XSPF locations are URIs; a relative one beside a local playlist names a local file
+        let decoded = percent_decode(u);
+        if decoded.contains("://") || decoded.contains('\0') {
+            out.skipped += 1;
+            return;
+        }
+        decoded
     } else {
         u.to_string()
     };

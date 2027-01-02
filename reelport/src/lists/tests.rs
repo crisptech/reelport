@@ -459,3 +459,40 @@ fn iptv_mutation_loop_never_panics_or_hangs() {
     assert!(e.contains("8 deep") && t0.elapsed() < std::time::Duration::from_secs(2), "{e}");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn xspf_decodes_relative_local_entries_and_leaves_other_lists_and_web_addresses() {
+    let text = r#"<?xml version="1.0"?><playlist version="1" xmlns="http://xspf.org/ns/0/"><trackList>
+<track><location>my%20song.mp3</location></track>
+<track><location>file:///C:/Music/my%20song.mp3</location></track>
+<track><location>../%E4%B8%AD%E6%96%87/Track%20%231.mp3</location></track>
+<track><location>100%2520.mp3</location></track>
+<track><location>50%ZZ.mp3</location></track>
+<track><location>https://example.com/my%20song.mp3?x=a%20b</location></track>
+</trackList></playlist>"#;
+    let (base, folder, parent) = if cfg!(windows) {
+        (r"C:\lists\sub\list.xspf", r"C:\lists\sub\", r"C:\lists\")
+    } else {
+        ("/lists/sub/list.xspf", "/lists/sub/", "/lists/")
+    };
+    let sep = std::path::MAIN_SEPARATOR;
+    let l = parse(text.as_bytes(), base).unwrap();
+    assert_eq!(l.entries.len(), 6);
+    assert_eq!(l.entries[0].url, format!("{folder}my song.mp3"));
+    assert!(l.entries[1].url.ends_with("my song.mp3"));
+    assert_eq!(l.entries[2].url, format!("{parent}中文{sep}Track #1.mp3"));
+    assert_eq!(l.entries[3].url, format!("{folder}100%20.mp3"));
+    assert_eq!(l.entries[4].url, format!("{folder}50%ZZ.mp3"));
+    assert_eq!(l.entries[5].url, "https://example.com/my%20song.mp3?x=a%20b");
+
+    let literal = format!("{folder}my%20song.mp3");
+    let m3u = parse(b"#EXTM3U\nmy%20song.mp3\n", base).unwrap();
+    assert_eq!(urls(&m3u), [literal.as_str()]);
+    let pls = parse(b"[playlist]\nFile1=my%20song.mp3\n", base).unwrap();
+    assert_eq!(urls(&pls), [literal.as_str()]);
+
+    let web = parse(text.as_bytes(), "http://127.0.0.1:9/lists/list.xspf").unwrap();
+    assert_eq!(web.entries[0].url, "http://127.0.0.1:9/lists/my%20song.mp3");
+    assert_eq!(web.local_left_out, 1);
+    assert!(web.entries.iter().all(|e| e.url.starts_with("http")));
+}
